@@ -36,10 +36,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CallNextHookEx, FindWindowW, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowTextW, GetWindowThreadProcessId, PostThreadMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, GUITHREADINFO,
-    GWL_EXSTYLE, KBDLLHOOKSTRUCT, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 fn detect_cursor_anchor_physical() -> Option<LogicalRect> {
@@ -147,21 +150,95 @@ pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
     }
 }
 
+fn ensure_overlay_win32_styles(hwnd: HWND, force_frame_changed: bool) {
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let strip_style = (WS_CAPTION.0
+            | WS_THICKFRAME.0
+            | WS_SYSMENU.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_BORDER.0
+            | WS_DLGFRAME.0) as isize;
+        let desired_style = (style & !strip_style) | (WS_POPUP.0 as isize);
+        let mut style_changed = false;
+        if desired_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style);
+            style_changed = true;
+        }
+
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let desired_ex = (ex_style & !(WS_EX_APPWINDOW.0 as isize))
+            | (WS_EX_NOACTIVATE.0 as isize)
+            | (WS_EX_TOOLWINDOW.0 as isize)
+            | (WS_EX_TOPMOST.0 as isize);
+        if desired_ex != ex_style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired_ex);
+            style_changed = true;
+        }
+
+        if force_frame_changed || style_changed {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
 pub fn configure_overlay_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.set_decorations(false);
     let _ = window.set_shadow(false);
+    let _ = window.set_skip_taskbar(true);
+    let _ = window.set_focusable(false);
+    let _ = window.set_always_on_top(true);
     let _ = window.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
 
     let raw_hwnd = window
         .hwnd()
         .map_err(|e| format!("failed to read overlay HWND: {e}"))?;
-    let hwnd = HWND(raw_hwnd.0 as _);
-
-    unsafe {
-        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = ex_style | WS_EX_NOACTIVATE.0 as isize | WS_EX_TOOLWINDOW.0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
-    }
+    ensure_overlay_win32_styles(HWND(raw_hwnd.0 as _), true);
     Ok(())
+}
+
+pub fn show_overlay_window(window: &tauri::WebviewWindow, reposition: bool) {
+    let already_visible = window.is_visible().unwrap_or(false);
+    if let Ok(raw_hwnd) = window.hwnd() {
+        ensure_overlay_win32_styles(HWND(raw_hwnd.0 as _), false);
+    }
+    if reposition || !already_visible {
+        position_overlay_near_cursor(window);
+    }
+    if !already_visible {
+        let _ = window.show();
+    }
+    if let Ok(raw_hwnd) = window.hwnd() {
+        unsafe {
+            let _ = SetWindowPos(
+                HWND(raw_hwnd.0 as _),
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+pub fn hide_overlay_window(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+    if let Ok(raw_hwnd) = window.hwnd() {
+        unsafe {
+            let _ = ShowWindow(HWND(raw_hwnd.0 as _), SW_HIDE);
+        }
+    }
 }
 
 fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {

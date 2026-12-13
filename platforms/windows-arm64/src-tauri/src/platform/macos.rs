@@ -349,6 +349,20 @@ pub fn configure_overlay_window(window: &tauri::WebviewWindow) -> Result<(), Str
     Ok(())
 }
 
+pub fn show_overlay_window(window: &tauri::WebviewWindow, reposition: bool) {
+    let already_visible = window.is_visible().unwrap_or(false);
+    if reposition || !already_visible {
+        position_overlay_near_cursor(window);
+    }
+    if !already_visible {
+        let _ = window.show();
+    }
+}
+
+pub fn hide_overlay_window(window: &tauri::WebviewWindow) {
+    let _ = window.hide();
+}
+
 pub fn get_foreground_hwnd() -> isize {
     0
 }

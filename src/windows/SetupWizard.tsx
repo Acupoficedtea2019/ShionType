@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getMessages, resolveUiLanguage } from "../i18n";
 import { AppIcon, SHION_AVATAR, SHION_POSES } from "../components/AppIcon";
+import { ShionSprite } from "../components/ShionSprite";
 import pkg from "../../package.json";
 import type {
   AppConfig,
@@ -362,6 +363,7 @@ export function SetupWizard({
           {!inProgressView ? (
             <>
               <div className="shion-hero" style={{ minHeight: 136 }}>
+                <div className="shion-hero-bg" aria-hidden="true" />
                 <div className="shion-hero-content">
                   <h1 className="shion-hero-title">{t.pageSelectTitle}</h1>
                   <p className="shion-hero-desc">
@@ -375,11 +377,11 @@ export function SetupWizard({
                   </p>
                 </div>
                 <AppIcon name="spark" size={18} className="shion-hero-spark" />
-                <img
-                  src={engineSource === "cloud" ? SHION_POSES.vibeCode : SHION_POSES.think}
-                  alt="Shion"
-                  className={`shion-hero-art ${engineSource === "cloud" ? "no-flip" : ""}`}
-                  style={{ width: 136, height: 136 }}
+                <ShionSprite
+                  pose={engineSource === "cloud" ? "vibeCode" : "think"}
+                  size={136}
+                  mirror={engineSource !== "cloud"}
+                  className="shion-hero-art"
                 />
               </div>
 
@@ -935,6 +937,7 @@ export function SetupWizard({
           ) : (
             <>
               <div className="shion-hero" style={{ minHeight: 110, marginBottom: 12 }}>
+                <div className="shion-hero-bg" aria-hidden="true" />
                 <div className="shion-hero-content">
                   <h1 className="wx-page-title" style={{ marginBottom: 4 }}>
                     {allSuccess
@@ -947,11 +950,11 @@ export function SetupWizard({
                     {t.targetDirLabel(modelsDir)}
                   </p>
                 </div>
-                <img
-                  src={allSuccess ? SHION_POSES.success : SHION_POSES.writeB}
-                  alt="Shion"
+                <ShionSprite
+                  pose={allSuccess ? "success" : "writeB"}
+                  size={112}
+                  mirror
                   className="shion-hero-art"
-                  style={{ width: 108, height: 108 }}
                 />
               </div>
 

@@ -96,14 +96,13 @@ fn emit_snapshot(app: &AppHandle, state: &AppState) {
     }
 }
 
-fn show_overlay(app: &AppHandle) -> u64 {
+fn show_overlay(app: &AppHandle, reposition: bool) -> u64 {
     let seq = app
         .try_state::<AppState>()
         .map(|st| st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1)
         .unwrap_or(0);
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = platform::configure_overlay_window(&win);
-        let _ = win.show();
+        platform::show_overlay_window(&win, reposition);
     }
     seq
 }
@@ -130,12 +129,12 @@ fn hide_overlay_win(app: &AppHandle) {
         }
     }
     if let Some(win) = app.get_webview_window("overlay") {
-        let _ = win.hide();
+        platform::hide_overlay_window(&win);
     }
 }
 
 fn schedule_overlay_toast_hide(app: &AppHandle, payload: serde_json::Value, delay_ms: u64) {
-    let seq = show_overlay(app);
+    let seq = show_overlay(app, false);
     let _ = app.emit("overlay-toast", payload);
     let app_hide = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -332,6 +331,7 @@ async fn commit_quick_segment(
             if let Ok(mut rt) = state.runtime.lock() {
                 rt.phase = AppPhase::Idle;
                 rt.active_trigger_mode = None;
+                rt.partial_text.clear();
             }
             emit_snapshot(&app, &state);
             hide_overlay_win(&app);
@@ -668,14 +668,15 @@ async fn commit_quick_segment(
                 if finish_session {
                     rt.phase = AppPhase::Idle;
                     rt.active_trigger_mode = None;
+                    rt.partial_text.clear();
                 }
                 if let Some(p) = log_path {
                     rt.today_log_path = p;
                 }
             }
-            emit_snapshot(&app, &st);
 
             if cleaned_was_empty && finish_session {
+                emit_snapshot(&app, &st);
                 hide_overlay_win(&app);
             } else if copied_fallback {
                 schedule_overlay_toast_hide(
@@ -683,12 +684,16 @@ async fn commit_quick_segment(
                     serde_json::json!({ "kind": "copied_to_clipboard" }),
                     1800,
                 );
+                emit_snapshot(&app, &st);
             } else if finish_session {
                 schedule_overlay_toast_hide(
                     &app,
                     serde_json::json!({ "kind": "inserted_ok" }),
                     950,
                 );
+                emit_snapshot(&app, &st);
+            } else {
+                emit_snapshot(&app, &st);
             }
         }
         SegmentOutcome::Err(err) => {
@@ -715,9 +720,9 @@ async fn commit_quick_segment(
                 if finish_session {
                     rt.phase = AppPhase::Idle;
                     rt.active_trigger_mode = None;
+                    rt.partial_text.clear();
                 }
             }
-            emit_snapshot(&app, &st);
             if finish_session {
                 schedule_overlay_toast_hide(
                     &app,
@@ -725,6 +730,7 @@ async fn commit_quick_segment(
                     1600,
                 );
             }
+            emit_snapshot(&app, &st);
         }
     }
 }
@@ -1125,7 +1131,7 @@ fn begin_listening_internal(
     };
 
     if mode == InputMode::Quick {
-        show_overlay(app);
+        show_overlay(app, true);
     }
     let _ = app.emit("state-changed", &snapshot);
     Ok(snapshot)
@@ -1209,6 +1215,24 @@ fn finish_listening_internal(
             duration_ms: 0,
         },
     };
+
+    if auto_polish_and_paste {
+        let should_mark_polishing = state
+            .runtime
+            .lock()
+            .map(|mut rt| {
+                if rt.config.mode == InputMode::Quick && rt.phase == AppPhase::Listening {
+                    rt.phase = AppPhase::Polishing;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_mark_polishing {
+            emit_snapshot(app, &state);
+        }
+    }
 
     let worker = {
         let mut worker_guard = state
@@ -1536,7 +1560,9 @@ async fn refresh_weather_cache(app: AppHandle) -> Result<Option<String>, String>
 }
 
 #[tauri::command]
-fn detect_system_hardware(state: State<'_, AppState>) -> Result<installer::SystemHardwareInfo, String> {
+async fn detect_system_hardware(
+    state: State<'_, AppState>,
+) -> Result<installer::SystemHardwareInfo, String> {
     let current_root = state
         .runtime
         .lock()
@@ -1544,7 +1570,9 @@ fn detect_system_hardware(state: State<'_, AppState>) -> Result<installer::Syste
         .config
         .models_root_dir
         .clone();
-    Ok(installer::detect_system_hardware(&current_root))
+    tauri::async_runtime::spawn_blocking(move || installer::detect_system_hardware(&current_root))
+        .await
+        .map_err(|e| format!("hardware probe task failed: {e}"))
 }
 
 #[tauri::command]
@@ -4202,10 +4230,37 @@ fn reload_asr_engine(app: AppHandle, state: State<'_, AppState>) -> Result<AppSn
 fn toggle_overlay(app: AppHandle) {
     if let Some(win) = app.get_webview_window("overlay") {
         if win.is_visible().unwrap_or(false) {
-            let _ = win.hide();
+            hide_overlay_win(&app);
         } else {
-            let _ = platform::configure_overlay_window(&win);
-            let _ = win.show();
+            let is_idle = app
+                .try_state::<AppState>()
+                .and_then(|st| st.runtime.lock().ok().map(|rt| rt.phase == AppPhase::Idle))
+                .unwrap_or(false);
+            if is_idle {
+                let seq = show_overlay(&app, true);
+                let _ = app.emit("overlay-toast", serde_json::json!({ "kind": "preview" }));
+                let app_hide = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+                    let should_hide = app_hide
+                        .try_state::<AppState>()
+                        .map(|s| {
+                            let same_seq = s.overlay_seq.load(Ordering::SeqCst) == seq;
+                            let still_idle = s
+                                .runtime
+                                .lock()
+                                .map(|rt| rt.phase == AppPhase::Idle)
+                                .unwrap_or(false);
+                            same_seq && still_idle
+                        })
+                        .unwrap_or(false);
+                    if should_hide {
+                        hide_overlay_win(&app_hide);
+                    }
+                });
+            } else {
+                show_overlay(&app, true);
+            }
         }
     }
 }
@@ -4428,7 +4483,7 @@ fn start_meeting_internal(app: &AppHandle, mode: MeetingMode) -> Result<MeetingL
     };
 
     emit_meeting_state(app, &st);
-    show_overlay(app);
+    show_overlay(app, true);
     Ok(live)
 }
 

@@ -54,6 +54,7 @@ pub fn compute_overlay_anchor_pos(
     (x, y)
 }
 
+#[allow(dead_code)]
 pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     windows::position_overlay_near_cursor(window);
@@ -76,8 +77,39 @@ pub fn configure_overlay_window(window: &tauri::WebviewWindow) -> Result<(), Str
     {
         macos::configure_overlay_window(window)?;
     }
-    position_overlay_near_cursor(window);
     Ok(())
+}
+
+pub fn show_overlay_window(window: &tauri::WebviewWindow, reposition: bool) {
+    #[cfg(target_os = "windows")]
+    windows::show_overlay_window(window, reposition);
+
+    #[cfg(target_os = "macos")]
+    macos::show_overlay_window(window, reposition);
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let already_visible = window.is_visible().unwrap_or(false);
+        if reposition || !already_visible {
+            position_overlay_near_cursor(window);
+        }
+        if !already_visible {
+            let _ = window.show();
+        }
+    }
+}
+
+pub fn hide_overlay_window(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    windows::hide_overlay_window(window);
+
+    #[cfg(target_os = "macos")]
+    macos::hide_overlay_window(window);
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window.hide();
+    }
 }
 
 pub fn get_foreground_hwnd() -> isize {

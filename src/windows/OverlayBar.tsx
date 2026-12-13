@@ -17,7 +17,7 @@ import type {
   UiLanguage,
 } from "../types";
 
-const SPEECH_RMS_THRESHOLD = 0.010;
+const SPEECH_RMS_THRESHOLD = 0.008;
 const SILENCE_HANGOVER_MS = 650;
 const LONG_SPEECH_MS = 2500;
 const LONG_SPEECH_CHARS = 18;
@@ -25,7 +25,8 @@ const LONG_SPEECH_CHARS = 18;
 type OverlayTransientToast =
   | { kind: "copied_to_clipboard" }
   | { kind: "inserted_ok" }
-  | { kind: "error"; message?: string };
+  | { kind: "error"; message?: string }
+  | { kind: "preview" };
 
 function formatMeetingClock(totalSec: number): string {
   const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
@@ -37,7 +38,6 @@ export function OverlayBar() {
   const [phase, setPhase] = useState<AppPhase>("idle");
   const [triggerMode, setTriggerMode] = useState<TriggerMode | null>(null);
   const [partialText, setPartialText] = useState<string>("");
-  const [inlineOverride, setInlineOverride] = useState<boolean>(true);
   const [overlayStyle, setOverlayStyle] = useState<OverlayStyle>("shion");
   const [uiLangPref, setUiLangPref] = useState<UiLanguage>("auto");
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
@@ -87,7 +87,6 @@ export function OverlayBar() {
       setPhase(snap.phase);
       setTriggerMode(snap.active_trigger_mode);
       setPartialText(snap.partial_text);
-      setInlineOverride(snap.config.inline_override_experimental);
       setOverlayStyle(snap.config.overlay_style ?? "shion");
       setUiLangPref(snap.config.ui_language ?? "auto");
       setMeeting(snap.meeting ?? null);
@@ -116,7 +115,6 @@ export function OverlayBar() {
       } else {
         lastPartialLenRef.current = trimmedLen;
       }
-      setInlineOverride(snap.config.inline_override_experimental);
       setOverlayStyle(snap.config.overlay_style ?? "shion");
       setUiLangPref(snap.config.ui_language ?? "auto");
       if (snap.meeting) {
@@ -143,11 +141,13 @@ export function OverlayBar() {
         window.clearTimeout(toastTimerRef.current);
       }
       const timeoutMs =
-        payload.kind === "copied_to_clipboard"
-          ? 1850
-          : payload.kind === "error"
-            ? 1650
-            : 1000;
+        payload.kind === "preview"
+          ? 2200
+          : payload.kind === "copied_to_clipboard"
+            ? 1850
+            : payload.kind === "error"
+              ? 1650
+              : 1000;
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
         toastTimerRef.current = null;
@@ -240,6 +240,10 @@ export function OverlayBar() {
       setPose("confused");
       return;
     }
+    if (toast?.kind === "preview") {
+      setPose("listen");
+      return;
+    }
     if (phase === "polishing" || isMeetingProcessing) {
       let stepTimer: number | null = null;
       let cycleTimer: number | null = null;
@@ -321,6 +325,7 @@ export function OverlayBar() {
 
   const activeLang = resolveUiLanguage(uiLangPref, systemLang);
   const ot = getMessages(activeLang).overlay;
+  const isIdleHidden = phase === "idle" && !toast && !isMeetingRecording && !isMeetingProcessing;
 
   let kind: OverlayVisualKind = "listening";
   let displayText = ot.listeningHint;
@@ -347,19 +352,19 @@ export function OverlayBar() {
   } else if (toast?.kind === "error" && phase === "idle") {
     kind = "error";
     displayText = toast.message?.slice(0, 34) || ot.errorToast;
+  } else if (toast?.kind === "preview" && phase === "idle") {
+    kind = "listening";
+    displayText = ot.listeningHint;
   } else if (phase === "polishing") {
     kind = "polishing";
     displayText = ot.polishingShort;
-  } else {
+  } else if (phase === "listening") {
     const isContinuous = triggerMode === "toggle";
     const hasDraft = Boolean(partialText.trim());
-    if (hasDraft && (!inlineOverride || isContinuous)) {
+    if (hasDraft) {
       kind = "recording";
       displayText = partialText.trim();
-      badgeText = isContinuous ? ot.tagContinuous : ot.tagDraft;
-    } else if (hasDraft && inlineOverride) {
-      kind = "recording";
-      displayText = ot.liveTypingHint;
+      badgeText = isContinuous ? ot.tagContinuous : undefined;
     } else if (isContinuous) {
       kind = "listening";
       displayText = ot.continuousPlaceholder;
@@ -367,6 +372,9 @@ export function OverlayBar() {
       kind = "listening";
       displayText = ot.listeningHint;
     }
+  } else {
+    kind = "listening";
+    displayText = "";
   }
 
   useEffect(() => {
@@ -374,6 +382,10 @@ export function OverlayBar() {
       scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
     }
   }, [displayText]);
+
+  if (isIdleHidden) {
+    return null;
+  }
 
   return (
     <div className="orb-stage">

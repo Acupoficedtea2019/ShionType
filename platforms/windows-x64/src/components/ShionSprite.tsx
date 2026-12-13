@@ -36,40 +36,77 @@ const BLINK_POSES: ReadonlySet<ShionPoseKey> = new Set([
 const SUCCESS_POSES: ReadonlySet<ShionPoseKey> = new Set(["success", "catch"]);
 
 const textureCache = new Map<ShionPoseKey, DecodedTexture>();
+const loadingPoses = new Set<ShionPoseKey>();
+const textureReadyListeners = new Set<() => void>();
 let preloadStarted = false;
 
-function loadSingleTexture(pose: ShionPoseKey): void {
-  if (typeof window === "undefined" || textureCache.has(pose)) return;
+function notifyTextureReady(): void {
+  textureReadyListeners.forEach((listener) => {
+    try {
+      listener();
+    } catch {
+      // Ignore stale listener errors.
+    }
+  });
+}
+
+function loadSingleTexture(pose: ShionPoseKey, highPriority = false): void {
+  if (typeof window === "undefined" || textureCache.has(pose) || loadingPoses.has(pose)) return;
+  loadingPoses.add(pose);
+
   const img = new Image();
-  img.decoding = "async";
-  img.src = SHION_POSES[pose];
-  const finalize = () => {
+  img.decoding = highPriority ? "sync" : "async";
+
+  const onLoaded = () => {
+    loadingPoses.delete(pose);
+    if (!textureCache.has(pose)) {
+      textureCache.set(pose, img);
+      notifyTextureReady();
+    }
     if (typeof createImageBitmap === "function") {
       void createImageBitmap(img)
         .then((bmp) => {
           textureCache.set(pose, bmp);
+          notifyTextureReady();
         })
-        .catch(() => {
-          textureCache.set(pose, img);
-        });
-    } else {
-      textureCache.set(pose, img);
+        .catch(() => {});
     }
   };
-  if (typeof img.decode === "function") {
-    void img.decode().then(finalize).catch(() => {
-      if (img.complete && img.naturalWidth > 0) finalize();
-    });
-  } else {
-    img.onload = finalize;
+
+  img.onload = onLoaded;
+  img.onerror = () => {
+    loadingPoses.delete(pose);
+  };
+  img.src = SHION_POSES[pose];
+
+  if (img.complete && img.naturalWidth > 0) {
+    onLoaded();
   }
 }
 
-/** Preload & GPU-decode all 23 Shion sprite bitmaps once for hitch-free 60fps drawing. */
+const PRIORITY_POSES: readonly ShionPoseKey[] = ["faceLeft", "vibeCode", "think", "listen"];
+
+/** Preload & GPU-decode Shion sprite bitmaps with priority poses first for instant hero paint. */
 export function preloadShionPoses(): void {
   if (preloadStarted || typeof window === "undefined") return;
   preloadStarted = true;
-  (Object.keys(SHION_POSES) as ShionPoseKey[]).forEach(loadSingleTexture);
+
+  PRIORITY_POSES.forEach((pose) => loadSingleTexture(pose, true));
+
+  const remaining = (Object.keys(SHION_POSES) as ShionPoseKey[]).filter(
+    (pose) => !PRIORITY_POSES.includes(pose),
+  );
+  const loadRemaining = () => {
+    remaining.forEach((pose) => loadSingleTexture(pose, false));
+  };
+
+  const ric = (window as Window & { requestIdleCallback?: (cb: () => void) => number })
+    .requestIdleCallback;
+  if (typeof ric === "function") {
+    ric(loadRemaining);
+  } else {
+    window.setTimeout(loadRemaining, 180);
+  }
 }
 
 preloadShionPoses();
@@ -126,7 +163,7 @@ export const ShionSprite = memo(function ShionSprite({
 
   useEffect(() => {
     preloadShionPoses();
-    loadSingleTexture(pose);
+    loadSingleTexture(pose, true);
     if (poseRef.current !== pose) {
       const prevWasBlink = BLINK_POSES.has(poseRef.current);
       const nextIsBlink = BLINK_POSES.has(pose);
@@ -326,10 +363,19 @@ export const ShionSprite = memo(function ShionSprite({
       }
     };
 
+    const onTextureReady = () => {
+      if (!document.hidden) {
+        drawFrame(performance.now(), Boolean(media?.matches));
+        start();
+      }
+    };
+    textureReadyListeners.add(onTextureReady);
+
     start();
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      textureReadyListeners.delete(onTextureReady);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", onVisibility);
     };

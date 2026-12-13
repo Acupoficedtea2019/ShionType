@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import type { OverlayStyle } from "../types";
 import {
   AppIcon,
@@ -28,7 +28,7 @@ interface OverlayBubbleViewProps {
   scrollRef?: RefObject<HTMLDivElement | null>;
 }
 
-const WAVE_WEIGHTS = [0.42, 0.72, 1.0, 0.86, 0.56, 0.92, 0.64, 0.4];
+const WAVE_PROFILE = [0.46, 0.72, 0.92, 1.0, 0.88, 1.0, 0.9, 0.7, 0.44];
 
 function IceWaveBars({
   speakingActive,
@@ -37,15 +37,83 @@ function IceWaveBars({
   speakingActive: boolean;
   audioLevel: number;
 }) {
-  const boost = speakingActive ? Math.min(1.45, 0.75 + audioLevel * 3.8) : 0.45;
+  const barRefs = useRef<(HTMLElement | null)[]>([]);
+  const levelRef = useRef<number>(audioLevel);
+  const speakingRef = useRef<boolean>(speakingActive);
+
+  levelRef.current = audioLevel;
+  speakingRef.current = speakingActive;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    if (reduced) {
+      WAVE_PROFILE.forEach((profile, idx) => {
+        const el = barRefs.current[idx];
+        if (!el) return;
+        const perceptual = Math.min(1, Math.log1p(Math.max(0, levelRef.current) * 34) / Math.log1p(5.2));
+        const scale = speakingRef.current
+          ? Math.min(1, 0.28 + profile * (0.25 + 0.47 * perceptual))
+          : 0.16 + profile * 0.16;
+        el.style.transform = `scaleY(${scale.toFixed(3)}) translateZ(0)`;
+      });
+      return;
+    }
+
+    let rafId: number | null = null;
+    let smoothed = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) * 0.001));
+      lastTs = now;
+      const t = now * 0.001;
+
+      const raw = Math.max(0, levelRef.current);
+      const perceptual = Math.min(1, Math.log1p(raw * 34) / Math.log1p(5.2));
+      const target = speakingRef.current ? Math.max(0.32, perceptual) : Math.max(0.06, perceptual * 0.6);
+      const rate = target > smoothed ? 0.38 : 0.14;
+      smoothed += (target - smoothed) * Math.min(1, rate * (dt * 60));
+
+      for (let i = 0; i < WAVE_PROFILE.length; i += 1) {
+        const el = barRefs.current[i];
+        if (!el) continue;
+        const profile = WAVE_PROFILE[i];
+        let scale: number;
+        if (speakingRef.current) {
+          const waveA = 0.5 + 0.5 * Math.sin(t * 11.5 - i * 0.85);
+          const waveB = 0.5 + 0.5 * Math.cos(t * 7.2 + i * 1.15);
+          const ripple = 0.62 * waveA + 0.38 * waveB;
+          const energy = Math.min(1, 0.24 + smoothed * (0.45 + 0.65 * ripple));
+          scale = Math.max(0.18, Math.min(1.0, energy * profile));
+        } else {
+          const idleWave = 0.5 + 0.5 * Math.sin(t * 3.1 - i * 0.55);
+          const idleBoost = smoothed * 0.55;
+          scale = Math.max(0.14, Math.min(0.46, 0.14 + (0.14 + 0.12 * idleWave + idleBoost) * profile));
+        }
+        el.style.transform = `scaleY(${scale.toFixed(3)}) translateZ(0)`;
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
   return (
     <span className={`shion-wave ${speakingActive ? "active" : ""}`} aria-hidden="true">
-      {WAVE_WEIGHTS.map((w, idx) => {
-        const h = speakingActive ? Math.round(6 + w * 12 * boost) : Math.round(4 + w * 4);
-        const clampedH = Math.min(20, Math.max(4, h));
-        const scale = clampedH / 20;
-        return <i key={idx} style={{ transform: `scaleY(${scale.toFixed(3)}) translateZ(0)` }} />;
-      })}
+      {WAVE_PROFILE.map((w, idx) => (
+        <i
+          key={idx}
+          ref={(el) => {
+            barRefs.current[idx] = el;
+          }}
+          style={{ transform: `scaleY(${(0.16 + w * 0.18).toFixed(3)}) translateZ(0)` }}
+        />
+      ))}
     </span>
   );
 }
@@ -101,7 +169,7 @@ export function OverlayBubbleView({
 
   if (overlayStyle === "minimal") {
     return (
-      <div className={`minimal-bubble kind-${kind}`} title={text}>
+      <div className={`minimal-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`} title={text}>
         {bubbleContent}
       </div>
     );
@@ -110,7 +178,9 @@ export function OverlayBubbleView({
   return (
     <div className={`shion-stage kind-${kind}`} title={text}>
       <ShionSprite pose={pose} size={84} mirror={false} className="shion-sprite" />
-      <div className={`shion-bubble kind-${kind}`}>{bubbleContent}</div>
+      <div className={`shion-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`}>
+        {bubbleContent}
+      </div>
     </div>
   );
 }
