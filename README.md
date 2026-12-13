@@ -38,12 +38,24 @@ flowchart LR
 - **强锚定原始时间戳，忠实不编造**：时间轴上的每一条工作结论都严格对应真实发言的 `[HH:MM:SS]` 时间点，随时可对照原始流水核查细节，杜绝脑补不存在的任务进度。
 - **一键导出复盘记录**：支持按日导出标准 Markdown 复盘档案，轻松衔接每日站会、周报总结与个人知识库沉淀。
 
+<p align="center">
+  <img src="./docs/screenshots/zh/timeline-review.png" width="840" alt="ShionType 历史记录时间轴与每日项目工作复盘界面">
+  <br>
+  <sub>历史记录时间轴：按日期回顾当天完成的事项与对应原始时间戳，支持本地与云端独立复盘</sub>
+</p>
+
 ## 本地与云端双引擎
 
 - **纯离线本地模式**：语音识别、文本整理与历史工作复盘可完全在本机独立完成，无网络也可顺畅使用，数据全程不出设备，并原生适配 NVIDIA GPU、Apple Silicon Metal 与骁龙 X NPU 等硬件加速。
 - **云端引擎灵活接入**：兼容 DeepSeek、OpenAI、Anthropic 等主流云端大模型接口，零本地算力门槛即可获得高速、高质量的转写整理与每日时间轴复盘体验。
 - **本地与云端物理隔离**：历史记录按引擎作用域严格分域存储与复盘——本地工作日志仅允许本地大模型读取与整理，云端模型绝不会触碰或回溯本地记录。
 - **隐私加密锁保护**：支持为历史日志与会议文字档案设置 6 位加密锁，为个人工作记录提供额外安全屏障。
+
+<p align="center">
+  <img src="./docs/screenshots/zh/dual-engine.png" width="840" alt="ShionType ASR 语音识别与本地/云端大模型双引擎配置界面">
+  <br>
+  <sub>双引擎架构：本地离线识别配合本地大模型或云端 API，兼顾离线隐私与云端高质量整理</sub>
+</p>
 
 ## 多场景特色体验
 
@@ -53,6 +65,25 @@ flowchart LR
 | **自然口述，秒变书面稿** | <img src="./src/assets/shion/poses/15-vibe-code.png" width="76" alt="时音口述整理"> | 实时去除口头禅、纠正同音错字、处理中英混排并自动分段，支持专有热词与常用语口令。 |
 | **会议多说话人纪要** | <img src="./src/assets/shion/poses/03-write-a.png" width="76" alt="时音记录会议"> | 自动区分不同参会人，沉淀带时间戳的逐字稿与结构化会议纪要，直接汇入个人工作档案。 |
 | **时音（Shion）桌面轻陪伴** | <img src="./src/assets/shion/poses/12-success.png" width="76" alt="时音桌面陪伴"> | 提供灵动角色与极简字幕气泡两种桌面外观，边说边看实时识别文字与声纹波动，专注不被打断。 |
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/zh/voice-input.png" alt="语音输入界面展示"><br>
+      <sub><b>语音输入</b> · 即说即写与自动语境润色</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/screenshots/zh/meeting-minutes.png" alt="会议模式界面展示"><br>
+      <sub><b>会议模式</b> · 自动区分发言人与结构化纪要</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="./docs/screenshots/zh/appearance-overlay.png" width="760" alt="ShionType 桌面悬浮陪伴与实时字幕预览">
+  <br>
+  <sub><b>桌面悬浮陪伴</b> · 时音动态形象与极简实时识别字幕气泡自由切换</sub>
+</p>
 
 ## 跨平台支持
 
