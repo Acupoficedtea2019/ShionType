@@ -349,6 +349,7 @@ export function MainWorkbench({
   const wheelLockRef = useRef<number>(0);
   const [historyScope, setHistoryScope] = useState<RecordScope>("local");
   const [historySubTab, setHistorySubTab] = useState<"timeline" | "memory">("timeline");
+  const [termsExpanded, setTermsExpanded] = useState<boolean>(false);
   const [personalMemory, setPersonalMemory] = useState<PersonalMemoryStore | null>(null);
   const [analyzingMemory, setAnalyzingMemory] = useState<boolean>(false);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
@@ -3017,6 +3018,7 @@ export function MainWorkbench({
                                 setHistoryScope("local");
                                 setHoveredDate(null);
                                 setEditingEntryId(null);
+                                setTermsExpanded(false);
                                 setLastLearnedNotice("");
                                 void refreshHistoryTimeline(null, "local");
                               }
@@ -3033,6 +3035,7 @@ export function MainWorkbench({
                                 setHistoryScope("cloud");
                                 setHoveredDate(null);
                                 setEditingEntryId(null);
+                                setTermsExpanded(false);
                                 setLastLearnedNotice("");
                                 void refreshHistoryTimeline(null, "cloud");
                               }
@@ -3530,15 +3533,42 @@ export function MainWorkbench({
                     ) : (
                       <>
                         {/* Personal Learning & Memory Center */}
-                        <div className="wx-card-pad" style={{ gap: 12 }}>
-                          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-                            <div>
-                              <div className="wx-row-title">{wt.logs.subTabMemory}</div>
-                              <div className="wx-row-desc" style={{ marginTop: 3 }}>
-                                {wt.logs.memoryIntro}
-                              </div>
+                        <div className="wx-card-pad" style={{ gap: 10 }}>
+                          <div className="memory-card-head">
+                            <div className="memory-card-head-title">
+                              <span className="wx-row-title">{wt.logs.subTabMemory}</span>
+                              {personalMemory && (
+                                <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                                  {wt.logs.memoryStats(
+                                    personalMemory.style_profile.total_edits_learned,
+                                    personalMemory.style_profile.total_entries_analyzed,
+                                  )}
+                                </span>
+                              )}
                             </div>
-                            <div className="wx-row-actions">
+                            <div className="wx-row-actions" style={{ alignItems: "center" }}>
+                              {personalMemory && (
+                                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginRight: 4 }}>
+                                  <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                                    {wt.logs.autoLearnTitle}
+                                  </span>
+                                  <Switch
+                                    checked={personalMemory.style_profile.auto_learn_enabled}
+                                    ariaLabel={wt.logs.autoLearnTitle}
+                                    onToggle={async () => {
+                                      const nextStyle: PersonalStyleProfile = {
+                                        ...personalMemory.style_profile,
+                                        auto_learn_enabled: !personalMemory.style_profile.auto_learn_enabled,
+                                      };
+                                      const updated = await invoke<PersonalMemoryStore>("update_personal_style_profile", {
+                                        scope: historyScope,
+                                        styleProfile: nextStyle,
+                                      }).catch(() => null);
+                                      if (updated) setPersonalMemory(updated);
+                                    }}
+                                  />
+                                </label>
+                              )}
                               <button
                                 type="button"
                                 className="wx-btn primary"
@@ -3576,53 +3606,27 @@ export function MainWorkbench({
                               </button>
                             </div>
                           </div>
-
-                          {personalMemory && (
-                            <div className="wx-row" style={{ padding: "8px 0 0", borderTop: "1px solid var(--border)" }}>
-                              <div className="wx-row-text">
-                                <div className="wx-row-title">{wt.logs.autoLearnTitle}</div>
-                                <div className="wx-row-desc">
-                                  {wt.logs.autoLearnDesc} ({personalMemory.style_profile.total_edits_learned} edits / {personalMemory.style_profile.total_entries_analyzed} entries)
-                                </div>
-                              </div>
-                              <Switch
-                                checked={personalMemory.style_profile.auto_learn_enabled}
-                                ariaLabel={wt.logs.autoLearnTitle}
-                                onToggle={async () => {
-                                  const nextStyle: PersonalStyleProfile = {
-                                    ...personalMemory.style_profile,
-                                    auto_learn_enabled: !personalMemory.style_profile.auto_learn_enabled,
-                                  };
-                                  const updated = await invoke<PersonalMemoryStore>("update_personal_style_profile", {
-                                    scope: historyScope,
-                                    styleProfile: nextStyle,
-                                  }).catch(() => null);
-                                  if (updated) setPersonalMemory(updated);
-                                }}
-                              />
-                            </div>
-                          )}
                         </div>
 
                         {personalMemory && (
                           <>
                             {/* 1. Learned Correction Rules */}
                             <div className="wx-card-pad" style={{ gap: 10 }}>
-                              <div>
-                                <div className="wx-row-title">{wt.logs.corrCardTitle}</div>
-                                <div className="wx-row-desc">{wt.logs.corrCardDesc}</div>
+                              <div className="memory-card-head-title">
+                                <span className="wx-row-title">{wt.logs.corrCardTitle}</span>
+                                <span className="wx-row-desc" style={{ marginTop: 0 }}>{wt.logs.corrCardDesc}</span>
                               </div>
                               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                 <input
                                   className="wx-input"
-                                  style={{ flex: "1 1 160px" }}
+                                  style={{ flex: "1 1 150px" }}
                                   placeholder={wt.logs.corrWrongPlaceholder}
                                   value={newRuleWrong}
                                   onChange={(e) => setNewRuleWrong(e.target.value)}
                                 />
                                 <input
                                   className="wx-input"
-                                  style={{ flex: "1 1 160px" }}
+                                  style={{ flex: "1 1 150px" }}
                                   placeholder={wt.logs.corrRightPlaceholder}
                                   value={newRuleRight}
                                   onChange={(e) => setNewRuleRight(e.target.value)}
@@ -3732,62 +3736,82 @@ export function MainWorkbench({
                               )}
                             </div>
 
-                            {/* 2. Auto-Discovered High-Frequency Proper Nouns */}
-                            <div className="wx-card-pad" style={{ gap: 10 }}>
-                              <div>
-                                <div className="wx-row-title">{wt.logs.termsCardTitle}</div>
-                                <div className="wx-row-desc">{wt.logs.termsCardDesc}</div>
-                              </div>
-                              {personalMemory.discovered_terms.filter((t) => t.status !== "dismissed").length === 0 ? (
-                                <div className="wx-row-desc">{wt.logs.emptyTerms}</div>
-                              ) : (
-                                <div className="memory-list-stack">
-                                  {personalMemory.discovered_terms
-                                    .filter((t) => t.status !== "dismissed")
-                                    .slice(0, 30)
-                                    .map((term) => (
-                                      <div
-                                        key={term.id}
-                                        className="memory-item-row"
-                                      >
-                                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                          <span className="memory-status-pill active">
-                                            {wt.logs.statusAutoLearned}
-                                          </span>
-                                          <strong>{term.term}</strong>
-                                          <span className="wx-row-desc" style={{ marginTop: 0 }}>
-                                            {term.category} · ×{term.frequency} ({term.days_seen.length}d)
-                                          </span>
-                                        </div>
-                                        <div className="wx-row-actions">
-                                          <button
-                                            type="button"
-                                            className="wx-btn"
-                                            style={{ padding: "3px 10px", fontSize: 12 }}
-                                            onClick={async () => {
-                                              const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
-                                                scope: historyScope,
-                                                termId: term.id,
-                                                status: "dismissed" as MemoryItemStatus,
-                                                delete: false,
-                                              }).catch(() => null);
-                                              if (u) setPersonalMemory(u);
-                                            }}
+                            {/* 2. Autonomous High-Frequency Terms (Collapsible Tag Cloud) */}
+                            {(() => {
+                              const visibleTerms = personalMemory.discovered_terms.filter(
+                                (t) => t.status !== "dismissed",
+                              );
+                              return (
+                                <div className="wx-card-pad" style={{ gap: 10 }}>
+                                  <div className="memory-card-head">
+                                    <div className="memory-card-head-title">
+                                      <span className="wx-row-title">{wt.logs.termsCardTitle}</span>
+                                      <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                                        {wt.logs.termsCardDesc}
+                                      </span>
+                                    </div>
+                                    <div className="wx-row-actions" style={{ alignItems: "center" }}>
+                                      <span className="memory-status-pill active">
+                                        {wt.logs.termsCountBadge(visibleTerms.length)}
+                                      </span>
+                                      {visibleTerms.length > 0 && (
+                                        <button
+                                          type="button"
+                                          className="wx-btn"
+                                          style={{ padding: "3px 10px", fontSize: 12 }}
+                                          onClick={() => setTermsExpanded((v) => !v)}
+                                        >
+                                          {termsExpanded ? wt.logs.collapseBtn : wt.logs.expandBtn}
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                  {termsExpanded && (
+                                    visibleTerms.length === 0 ? (
+                                      <div className="wx-row-desc">{wt.logs.emptyTerms}</div>
+                                    ) : (
+                                      <div className="memory-chip-cloud">
+                                        {visibleTerms.slice(0, 60).map((term) => (
+                                          <span
+                                            key={term.id}
+                                            className="memory-term-chip"
+                                            title={`${term.category} · ${term.days_seen.length}d`}
                                           >
-                                            {wt.logs.deleteBtn}
-                                          </button>
-                                        </div>
+                                            <strong>{term.term}</strong>
+                                            <span className="memory-term-freq">×{term.frequency}</span>
+                                            <button
+                                              type="button"
+                                              className="memory-term-del"
+                                              aria-label={wt.logs.deleteBtn}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>(
+                                                  "update_discovered_term_status",
+                                                  {
+                                                    scope: historyScope,
+                                                    termId: term.id,
+                                                    status: "dismissed" as MemoryItemStatus,
+                                                    delete: false,
+                                                  },
+                                                ).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              ×
+                                            </button>
+                                          </span>
+                                        ))}
                                       </div>
-                                    ))}
+                                    )
+                                  )}
                                 </div>
-                              )}
-                            </div>
+                              );
+                            })()}
 
                             {/* 3. Per-App Expression Profiles */}
                             <div className="wx-card-pad" style={{ gap: 10 }}>
-                              <div>
-                                <div className="wx-row-title">{wt.logs.appCardTitle}</div>
-                                <div className="wx-row-desc">{wt.logs.appCardDesc}</div>
+                              <div className="memory-card-head-title">
+                                <span className="wx-row-title">{wt.logs.appCardTitle}</span>
+                                <span className="wx-row-desc" style={{ marginTop: 0 }}>{wt.logs.appCardDesc}</span>
                               </div>
                               {personalMemory.app_profiles.length === 0 ? (
                                 <div className="wx-row-desc">{wt.logs.emptyApps}</div>
@@ -3799,7 +3823,7 @@ export function MainWorkbench({
                                         <div>
                                           <strong>{prof.display_name}</strong>
                                           <div className="wx-row-desc" style={{ marginTop: 2 }}>
-                                            {prof.sample_count} samples · {prof.tone_hint}
+                                            {wt.logs.appSamplesUnit(prof.sample_count)} · {prof.tone_hint} · {prof.punctuation_pref}
                                           </div>
                                         </div>
                                         <Switch
@@ -3814,9 +3838,6 @@ export function MainWorkbench({
                                             if (u) setPersonalMemory(u);
                                           }}
                                         />
-                                      </div>
-                                      <div className="wx-row-desc" style={{ marginTop: 0 }}>
-                                        {prof.punctuation_pref} · {prof.formatting_pref}
                                       </div>
                                       <div style={{ display: "flex", gap: 6 }}>
                                         <input
@@ -3848,7 +3869,7 @@ export function MainWorkbench({
                                             }
                                           }}
                                         >
-                                          {wt.logs.saveStyleBtn}
+                                          {wt.logs.saveBtn}
                                         </button>
                                       </div>
                                     </div>
@@ -3859,21 +3880,21 @@ export function MainWorkbench({
 
                             {/* 4. Per-Project Glossaries & Active Focus */}
                             <div className="wx-card-pad" style={{ gap: 10 }}>
-                              <div>
-                                <div className="wx-row-title">{wt.logs.projCardTitle}</div>
-                                <div className="wx-row-desc">{wt.logs.projCardDesc}</div>
+                              <div className="memory-card-head-title">
+                                <span className="wx-row-title">{wt.logs.projCardTitle}</span>
+                                <span className="wx-row-desc" style={{ marginTop: 0 }}>{wt.logs.projCardDesc}</span>
                               </div>
                               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                 <input
                                   className="wx-input"
-                                  style={{ flex: "1 1 160px" }}
+                                  style={{ flex: "1 1 150px" }}
                                   placeholder={wt.logs.projNamePlaceholder}
                                   value={newProjName}
                                   onChange={(e) => setNewProjName(e.target.value)}
                                 />
                                 <input
                                   className="wx-input"
-                                  style={{ flex: "2 1 220px" }}
+                                  style={{ flex: "2 1 210px" }}
                                   placeholder={wt.logs.projGlossaryPlaceholder}
                                   value={newProjGlossary}
                                   onChange={(e) => setNewProjGlossary(e.target.value)}
@@ -3995,7 +4016,7 @@ export function MainWorkbench({
                                               }
                                             }}
                                           >
-                                            {wt.logs.saveStyleBtn}
+                                            {wt.logs.saveBtn}
                                           </button>
                                         </div>
                                       </div>
@@ -4007,10 +4028,7 @@ export function MainWorkbench({
 
                             {/* 5. Personal Formatting & Tone Habit Card */}
                             <div className="wx-card-pad" style={{ gap: 10 }}>
-                              <div>
-                                <div className="wx-row-title">{wt.logs.styleCardTitle}</div>
-                                <div className="wx-row-desc">{wt.logs.styleCardDesc}</div>
-                              </div>
+                              <div className="wx-row-title">{wt.logs.styleCardTitle}</div>
                               <div className="memory-check-grid">
                                 {(
                                   [
@@ -4069,7 +4087,7 @@ export function MainWorkbench({
                                       }
                                     }}
                                   >
-                                    {wt.logs.saveStyleBtn}
+                                    {wt.logs.saveBtn}
                                   </button>
                                 </div>
                               </div>

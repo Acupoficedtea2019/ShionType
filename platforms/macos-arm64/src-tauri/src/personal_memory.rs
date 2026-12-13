@@ -206,54 +206,54 @@ pub fn classify_app_context(raw_ctx: &str) -> Option<(String, String, String, St
         return Some((
             "wechat".to_string(),
             "微信 WeChat".to_string(),
-            "轻松口语化、自然简短，像真人聊天沟通".to_string(),
-            "句中适当逗号，句末倾向轻快少句号".to_string(),
-            "自然整段、避免死板公文分点".to_string(),
+            "口语轻快".to_string(),
+            "少句号".to_string(),
+            "自然整段".to_string(),
         ));
     }
     if lower.contains("feishu") || lower.contains("lark") || trimmed.contains("飞书") {
         return Some((
             "feishu".to_string(),
             "飞书 Feishu".to_string(),
-            "清晰高效、协作友好、结论明确".to_string(),
-            "标准规范标点".to_string(),
-            "较长讨论或汇报时按要点分条".to_string(),
+            "高效清晰".to_string(),
+            "标准标点".to_string(),
+            "长文分点".to_string(),
         ));
     }
     if lower.contains("dingtalk") || trimmed.contains("钉钉") {
         return Some((
             "dingtalk".to_string(),
             "钉钉 DingTalk".to_string(),
-            "职场务实、条理清晰、对齐事项明确".to_string(),
-            "标准规范标点".to_string(),
-            "事项超过两条时优先分点".to_string(),
+            "职场务实".to_string(),
+            "标准标点".to_string(),
+            "多事分点".to_string(),
         ));
     }
     if lower.contains("cursor") {
         return Some((
             "cursor".to_string(),
             "Cursor IDE".to_string(),
-            "精准技术表达、严保代码/变量/文件名原样".to_string(),
-            "半角英文标点优先、代码词不乱加中文空格".to_string(),
-            "面向 AI Prompt / 代码注释的结构化清晰表达".to_string(),
+            "技术精准".to_string(),
+            "保留标识符".to_string(),
+            "结构清晰".to_string(),
         ));
     }
     if lower.contains("visual studio code") || lower.starts_with("code") || lower.contains("vscode") {
         return Some((
             "vscode".to_string(),
             "VS Code".to_string(),
-            "精准工程术语、严保标识符与路径".to_string(),
-            "规范标点、代码标识符严格原样".to_string(),
-            "简洁工程注释与指令风格".to_string(),
+            "工程精准".to_string(),
+            "保留标识符".to_string(),
+            "简洁工程风".to_string(),
         ));
     }
     if lower.contains("antigravity") || lower.contains("windsurf") || lower.contains("trae") || lower.contains("zed") {
         return Some((
             "ai_ide".to_string(),
             "AI 编程工作台".to_string(),
-            "极度精确的技术诉求、保留文件路径与函数名".to_string(),
-            "技术符号严格半角原样".to_string(),
-            "指令/需求分点清晰，便于编码模型执行".to_string(),
+            "技术严谨".to_string(),
+            "半角技术符号".to_string(),
+            "指令分点".to_string(),
         ));
     }
     if lower.contains("outlook")
@@ -267,27 +267,27 @@ pub fn classify_app_context(raw_ctx: &str) -> Option<(String, String, String, St
         return Some((
             "mail".to_string(),
             "邮件客户端".to_string(),
-            "正式得体、礼貌克制、逻辑严密".to_string(),
-            "完整规范书面标点".to_string(),
-            "按称呼/正文/待办分段或分点排版".to_string(),
+            "正式得体".to_string(),
+            "规范标点".to_string(),
+            "分段排版".to_string(),
         ));
     }
     if lower.contains("notion") || lower.contains("obsidian") || lower.contains("typora") || lower.contains("wps") || lower.contains("winword") || lower.contains("word") {
         return Some((
             "docs".to_string(),
             "文档与笔记".to_string(),
-            "书面沉淀、条理结构化、概念准确".to_string(),
-            "完整规范书面标点".to_string(),
-            "Markdown 段落/标题/要点层级清晰".to_string(),
+            "书面沉淀".to_string(),
+            "规范标点".to_string(),
+            "层级清晰".to_string(),
         ));
     }
     if lower.contains("powershell") || lower.contains("windowsterminal") || lower.contains("terminal") || lower.contains("iterm") || lower.contains("cmd") {
         return Some((
             "terminal".to_string(),
             "终端命令行".to_string(),
-            "直出精炼技术指令与参数".to_string(),
-            "命令与参数原样保留".to_string(),
-            "单行精准指令".to_string(),
+            "精炼指令".to_string(),
+            "参数原样".to_string(),
+            "单行直出".to_string(),
         ));
     }
 
@@ -312,9 +312,9 @@ pub fn classify_app_context(raw_ctx: &str) -> Option<(String, String, String, St
     Some((
         key,
         head.chars().take(28).collect(),
-        "自然流畅、忠实原意".to_string(),
-        "智能适度标点".to_string(),
-        "按语境自然排版".to_string(),
+        "自然流畅".to_string(),
+        "智能标点".to_string(),
+        "自然排版".to_string(),
     ))
 }
 
@@ -730,15 +730,15 @@ pub fn learn_from_manual_edit(
         profile.edit_signals = profile.edit_signals.saturating_add(1);
         profile.updated_at = now_ts();
         if removed_trailing_period {
-            profile.punctuation_pref = "句末倾向省略句号“。”，保持聊天轻快感".to_string();
-            summary.style_notes.push(format!("{} 偏好句末不加句号", profile.display_name));
+            profile.punctuation_pref = "句末少句号".to_string();
+            summary.style_notes.push(format!("{} 句末少句号", profile.display_name));
             if is_chat_app_key(&profile.app_key) {
                 set_no_period_in_chat = true;
             }
         }
         if added_bullets {
-            profile.formatting_pref = "较长内容偏好清晰编号/分点列表".to_string();
-            summary.style_notes.push(format!("{} 偏好分点列表排版", profile.display_name));
+            profile.formatting_pref = "长文分点".to_string();
+            summary.style_notes.push(format!("{} 偏好分点", profile.display_name));
         }
         summary.updated_app_key = Some(profile.app_key.clone());
     } else if removed_trailing_period {
@@ -821,10 +821,10 @@ pub fn ingest_daily_summary(
         if let Some(profile) = ensure_app_profile(store, &raw_ctx) {
             profile.sample_count = profile.sample_count.saturating_add(count);
             if count >= 3 && no_period * 2 > count as usize && is_chat_app_key(&profile.app_key) {
-                profile.punctuation_pref = "句中适度逗号，句末常省略句号“。”".to_string();
+                profile.punctuation_pref = "句末少句号".to_string();
             }
             if count >= 3 && bullets * 2 > count as usize {
-                profile.formatting_pref = "偏好多要点分条输出".to_string();
+                profile.formatting_pref = "多要点分点".to_string();
             }
             profile.updated_at = now.clone();
         }
@@ -926,12 +926,27 @@ pub fn ingest_daily_summary(
     refresh_style_summaries(&mut store.style_profile);
 }
 
-/// Promotes any legacy pending discovered terms to Active when loading persisted memory.
+/// Promotes any legacy pending discovered terms to Active and refreshes concise preset labels.
 pub fn normalize_loaded_memory(store: &mut PersonalMemoryStore) {
     for term in &mut store.discovered_terms {
         if term.status == MemoryItemStatus::Pending {
             term.status = MemoryItemStatus::Active;
             term.confidence = term.confidence.max(0.90);
+        }
+    }
+    for prof in &mut store.app_profiles {
+        if prof.edit_signals == 0 {
+            if let Some((_, _, tone, punct, fmt)) = classify_app_context(&prof.display_name) {
+                if prof.tone_hint.chars().count() > 12 {
+                    prof.tone_hint = tone;
+                }
+                if prof.punctuation_pref.chars().count() > 10 {
+                    prof.punctuation_pref = punct;
+                }
+                if prof.formatting_pref.chars().count() > 10 {
+                    prof.formatting_pref = fmt;
+                }
+            }
         }
     }
 }
