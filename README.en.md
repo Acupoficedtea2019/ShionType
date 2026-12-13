@@ -15,24 +15,24 @@
   <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License">
 </p>
 
-<p align="center"><strong>Turn your daily spoken work into a clear, timeline-organized personal review.</strong></p>
+<p align="center"><strong>Speech has far higher bandwidth than typing.</strong></p>
 
 <p align="center">
   <a href="#core-positioning">Core Positioning</a> ·
-  <a href="#product-walkthrough--real-world-scenarios">Product Walkthrough</a> ·
+  <a href="#real-world-scenarios">Real-World Scenarios</a> ·
   <a href="#architecture--end-to-end-workflow">Architecture &amp; Workflow</a> ·
   <a href="#cross-platform-support--downloads">Cross-Platform &amp; Downloads</a>
 </p>
 
 ## Core Positioning
 
-ShionType is a voice input and speech recognition app powered by on-device ASR models combined with local and cloud LLMs, designed from the ground up as a **personal work review tool** for daily productivity and reflection.
+ShionType is a voice input method powered by ASR models combined with local and cloud LLMs, and also a **personal work review tool** built for daily productivity and reflection.
 
 Requirements dictated while coding, quick updates, fleeting thoughts, and meeting discussions usually vanish once spoken. ShionType captures what you say into any active window while preserving every thread in **History**—whether you choose an **offline local LLM** or a **cloud LLM**, it transcribes daily speech into clean prose, **organizes completed tasks by project along a daily timeline**, and continuously learns your vocabulary and style from every correction.
 
 ---
 
-## Product Walkthrough & Real-World Scenarios
+## Real-World Scenarios
 
 ### 1. History Timeline & Daily Work Review
 
