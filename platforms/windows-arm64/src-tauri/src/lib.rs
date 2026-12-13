@@ -2942,6 +2942,11 @@ async fn summarize_history_day_now(
         serde_json::to_vec(&summary).map_err(|e| format!("序列化总结失败: {e}"))?;
     vault::save_summary_encrypted_or_plain_scoped(&state.logs_dir, scope, &date, &json_bytes)?;
     let _ = app.emit("history-projects-updated", &date);
+    emit_history_worker_status(
+        &app,
+        &state,
+        HistoryWorkerStatus::idle("历史项目已同步整理"),
+    );
     Ok(summary)
 }
 
@@ -5526,7 +5531,11 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let mut last_local_buf_fp: Option<String> = None;
                 let mut last_cloud_buf_fp: Option<String> = None;
-                let mut last_emitted_state = String::new();
+                let mut last_emitted_sig = String::new();
+                let mut retry_cooldowns: std::collections::HashMap<
+                    (&'static str, String),
+                    (String, u32, std::time::Instant),
+                > = std::collections::HashMap::new();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     let st = idle_app.state::<AppState>();
@@ -5561,26 +5570,35 @@ pub fn run() {
                         continue;
                     }
                     if busy || idle_ms < 22_000 {
-                        if busy && last_emitted_state != "paused_busy" {
+                        if busy {
                             let s = HistoryWorkerStatus::paused_busy();
-                            last_emitted_state = s.state.clone();
-                            emit_history_worker_status(&idle_app, &st, s);
-                        } else if !busy && last_emitted_state != "idle" {
+                            let sig = format!("{}|{}", s.state, s.message);
+                            if last_emitted_sig != sig {
+                                last_emitted_sig = sig;
+                                emit_history_worker_status(&idle_app, &st, s);
+                            }
+                        } else {
                             let s = HistoryWorkerStatus::idle("等待空闲时段整理");
-                            last_emitted_state = s.state.clone();
-                            emit_history_worker_status(&idle_app, &st, s);
+                            let sig = format!("{}|{}", s.state, s.message);
+                            if !last_emitted_sig.starts_with("idle|") {
+                                last_emitted_sig = sig;
+                                emit_history_worker_status(&idle_app, &st, s);
+                            }
                         }
                         continue;
                     }
 
                     let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let now_inst = std::time::Instant::now();
                     let scopes_to_check = [
-                        (RecordScope::Local, local_ep_opt),
-                        (RecordScope::Cloud, cloud_ep_opt),
+                        (RecordScope::Local, "local", local_ep_opt),
+                        (RecordScope::Cloud, "cloud", cloud_ep_opt),
                     ];
 
+                    let mut any_in_cooldown = false;
                     let mut chosen: Option<(
                         RecordScope,
+                        &'static str,
                         llm::LlmEndpoint,
                         String,
                         Vec<vault::StoredLogEntry>,
@@ -5588,7 +5606,7 @@ pub fn run() {
                         bool,
                     )> = None;
 
-                    for (scope, ep_opt) in scopes_to_check {
+                    for (scope, scope_key, ep_opt) in scopes_to_check {
                         let Some(ep) = ep_opt else {
                             continue;
                         };
@@ -5621,6 +5639,14 @@ pub fn run() {
                                         })
                                         .map(|s| s.source_fingerprint);
                                     if cached_fp.as_deref() != Some(fp.as_str()) {
+                                        if let Some((prev_fp, _, retry_at)) =
+                                            retry_cooldowns.get(&(scope_key, date.clone()))
+                                        {
+                                            if prev_fp == &fp && now_inst < *retry_at {
+                                                any_in_cooldown = true;
+                                                continue;
+                                            }
+                                        }
                                         picked = Some((date, entries, fp, false));
                                         break;
                                     }
@@ -5634,7 +5660,18 @@ pub fn run() {
                                     let fp =
                                         history_projects::compute_entries_fingerprint(&buf_entries);
                                     if last_fp_ref != Some(fp.as_str()) {
-                                        Some((today_str.clone(), buf_entries, fp, true))
+                                        if let Some((prev_fp, _, retry_at)) =
+                                            retry_cooldowns.get(&(scope_key, today_str.clone()))
+                                        {
+                                            if prev_fp == &fp && now_inst < *retry_at {
+                                                any_in_cooldown = true;
+                                                None
+                                            } else {
+                                                Some((today_str.clone(), buf_entries, fp, true))
+                                            }
+                                        } else {
+                                            Some((today_str.clone(), buf_entries, fp, true))
+                                        }
                                     } else {
                                         None
                                     }
@@ -5644,18 +5681,28 @@ pub fn run() {
                             None
                         };
                         if let Some((d, e, fp, from_buf)) = found_for_scope {
-                            chosen = Some((scope, ep, d, e, fp, from_buf));
+                            chosen = Some((scope, scope_key, ep, d, e, fp, from_buf));
                             break;
                         }
                     }
 
-                    let Some((target_scope, endpoint, target_date, entries, fp, from_today_buf)) =
-                        chosen
+                    let Some((
+                        target_scope,
+                        target_scope_key,
+                        endpoint,
+                        target_date,
+                        entries,
+                        fp,
+                        from_today_buf,
+                    )) = chosen
                     else {
-                        if last_emitted_state != "idle" {
+                        if !any_in_cooldown {
                             let s = HistoryWorkerStatus::idle("历史项目已同步整理");
-                            last_emitted_state = s.state.clone();
-                            emit_history_worker_status(&idle_app, &st, s);
+                            let sig = format!("{}|{}", s.state, s.message);
+                            if last_emitted_sig != sig {
+                                last_emitted_sig = sig;
+                                emit_history_worker_status(&idle_app, &st, s);
+                            }
                         }
                         continue;
                     };
@@ -5674,6 +5721,7 @@ pub fn run() {
                     .await
                     {
                         Ok(summary) => {
+                            retry_cooldowns.remove(&(target_scope_key, target_date.clone()));
                             if let Ok(json_bytes) = serde_json::to_vec(&summary) {
                                 if vault::save_summary_encrypted_or_plain_scoped(
                                     &st.logs_dir,
@@ -5693,20 +5741,41 @@ pub fn run() {
                                 }
                             }
                             let done_st = HistoryWorkerStatus::idle("历史项目已同步整理");
-                            last_emitted_state = done_st.state.clone();
+                            last_emitted_sig = format!("{}|{}", done_st.state, done_st.message);
                             emit_history_worker_status(&idle_app, &st, done_st);
                         }
                         Err(e) => {
                             if e.contains("让位") {
                                 let paused = HistoryWorkerStatus::paused_busy();
-                                last_emitted_state = paused.state.clone();
+                                last_emitted_sig = format!("{}|{}", paused.state, paused.message);
                                 emit_history_worker_status(&idle_app, &st, paused);
                             } else {
+                                let prev_fails = retry_cooldowns
+                                    .get(&(target_scope_key, target_date.clone()))
+                                    .filter(|(prev_fp, _, _)| prev_fp == &fp)
+                                    .map(|(_, c, _)| *c)
+                                    .unwrap_or(0);
+                                let fail_count = prev_fails.saturating_add(1);
+                                let backoff_secs = match fail_count {
+                                    1 => 30,
+                                    2 => 120,
+                                    3 => 300,
+                                    _ => 900,
+                                };
+                                retry_cooldowns.insert(
+                                    (target_scope_key, target_date.clone()),
+                                    (
+                                        fp,
+                                        fail_count,
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(backoff_secs),
+                                    ),
+                                );
                                 let err_st =
                                     HistoryWorkerStatus::idle(format!("等待重试: {e}"));
-                                last_emitted_state = err_st.state.clone();
+                                last_emitted_sig = format!("{}|{}", err_st.state, err_st.message);
                                 emit_history_worker_status(&idle_app, &st, err_st);
-                                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                             }
                         }
                     }

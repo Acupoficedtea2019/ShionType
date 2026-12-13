@@ -1,9 +1,10 @@
 use crate::llm::{
-    compose_system_prompt, default_system_prompts, send_completion_via_endpoint,
+    compose_system_prompt, default_system_prompts, send_json_completion_via_endpoint,
     strip_thinking_tags, LlmEndpoint,
 };
 use crate::vault::StoredLogEntry;
 use chrono::Local;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -92,41 +93,108 @@ impl HistoryWorkerStatus {
     }
 }
 
+fn value_to_lossy_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn de_string_or_null<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.as_ref().map(value_to_lossy_string).unwrap_or_default())
+}
+
+fn de_string_vec_lenient<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    match v {
+        serde_json::Value::Array(arr) => Ok(arr
+            .iter()
+            .filter_map(|item| {
+                if item.is_null() {
+                    None
+                } else {
+                    let s = value_to_lossy_string(item).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                }
+            })
+            .collect()),
+        serde_json::Value::String(s) => Ok(s
+            .split(['，', ',', '、', ';', '；'])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn de_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    match v {
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter(|item| !item.is_null())
+            .filter_map(|item| serde_json::from_value::<T>(item).ok())
+            .collect()),
+        serde_json::Value::Object(_) => Ok(serde_json::from_value::<T>(v).into_iter().collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawLlmAction {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     detail: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_vec_lenient")]
     timestamps: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawLlmProject {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_or_null")]
     actions: Vec<RawLlmAction>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawLlmMisc {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     detail: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_vec_lenient")]
     timestamps: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawLlmDailySummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_vec_lenient")]
     keywords: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_string_or_null")]
     overview: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_or_null")]
     projects: Vec<RawLlmProject>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_vec_or_null")]
     misc_items: Vec<RawLlmMisc>,
 }
 
@@ -149,27 +217,532 @@ pub fn compute_entries_fingerprint(entries: &[StoredLogEntry]) -> String {
     hex
 }
 
-fn extract_json_object(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let unfenced = if let Some(start) = trimmed.find("```") {
-        let after = &trimmed[start + 3..];
-        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
-        let rest = &after[body_start..];
-        if let Some(end) = rest.find("```") {
-            rest[..end].trim()
-        } else {
-            trimmed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonContainer {
+    ObjectExpectKeyOrEnd,
+    ObjectAfterKey,
+    ObjectExpectValue,
+    ObjectAfterValue,
+    ArrayExpectValOrEnd,
+    ArrayAfterValue,
+}
+
+fn next_non_ws(chars: &[char], mut idx: usize) -> Option<usize> {
+    while idx < chars.len() && chars[idx].is_whitespace() {
+        idx += 1;
+    }
+    (idx < chars.len()).then_some(idx)
+}
+
+fn looks_like_json_key_colon(chars: &[char], quote_pos: usize) -> bool {
+    if !matches!(chars.get(quote_pos), Some('"' | '“')) {
+        return false;
+    }
+    let limit = chars.len().min(quote_pos + 56);
+    let mut j = quote_pos + 1;
+    while j < limit {
+        let ch = chars[j];
+        if matches!(ch, '\r' | '\n' | '{' | '}' | '[' | ']') {
+            return false;
         }
+        if ch == '\\' {
+            j += 2;
+            continue;
+        }
+        if matches!(ch, '"' | '”') {
+            let key_len = j - (quote_pos + 1);
+            if !(1..=48).contains(&key_len) {
+                return false;
+            }
+            return next_non_ws(chars, j + 1)
+                .map(|ni| matches!(chars[ni], ':' | '：'))
+                .unwrap_or(false);
+        }
+        j += 1;
+    }
+    false
+}
+
+fn looks_like_closing_quote(
+    chars: &[char],
+    quote_pos: usize,
+    top: Option<JsonContainer>,
+) -> bool {
+    let Some(ni) = next_non_ws(chars, quote_pos + 1) else {
+        return true;
+    };
+    let next_ch = chars[ni];
+    match top {
+        Some(JsonContainer::ObjectExpectKeyOrEnd) => {
+            matches!(next_ch, ':' | '：' | '}' | ',' | '，')
+        }
+        Some(JsonContainer::ArrayExpectValOrEnd) => match next_ch {
+            ']' => next_non_ws(chars, ni + 1)
+                .map(|after| {
+                    matches!(chars[after], ',' | '，' | '}' | ']')
+                        || (matches!(chars[after], '"' | '“')
+                            && looks_like_json_key_colon(chars, after))
+                })
+                .unwrap_or(true),
+            ',' | '，' => next_non_ws(chars, ni + 1)
+                .map(|after| {
+                    matches!(
+                        chars[after],
+                        '"' | '“' | ']' | '{' | '[' | '-' | '0'..='9' | 't' | 'f' | 'n'
+                    )
+                })
+                .unwrap_or(true),
+            _ => false,
+        },
+        Some(JsonContainer::ObjectExpectValue) | _ => match next_ch {
+            '}' => next_non_ws(chars, ni + 1)
+                .map(|after| {
+                    matches!(chars[after], ',' | '，' | '}' | ']')
+                        || (matches!(chars[after], '"' | '“')
+                            && looks_like_json_key_colon(chars, after))
+                })
+                .unwrap_or(true),
+            ',' | '，' => next_non_ws(chars, ni + 1)
+                .map(|after| {
+                    chars[after] == '}'
+                        || (matches!(chars[after], '"' | '“')
+                            && looks_like_json_key_colon(chars, after))
+                })
+                .unwrap_or(true),
+            '"' | '“' => looks_like_json_key_colon(chars, ni),
+            _ => false,
+        },
+    }
+}
+
+fn advance_container_after_value(stack: &mut Vec<JsonContainer>) {
+    if let Some(top) = stack.last_mut() {
+        *top = match *top {
+            JsonContainer::ObjectExpectKeyOrEnd => JsonContainer::ObjectAfterKey,
+            JsonContainer::ObjectExpectValue => JsonContainer::ObjectAfterValue,
+            JsonContainer::ArrayExpectValOrEnd => JsonContainer::ArrayAfterValue,
+            other => other,
+        };
+    }
+}
+
+fn trim_trailing_commas_and_ws(out: &mut String) {
+    loop {
+        while out.ends_with(|c: char| c.is_ascii_whitespace()) {
+            out.pop();
+        }
+        if out.ends_with(',') {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Deterministic repair for common LLM JSON formatting mistakes:
+/// unescaped inner ASCII double quotes, unescaped Windows backslashes,
+/// raw control/newline chars in strings, trailing or missing commas,
+/// full-width Chinese punctuation outside strings, and truncated tails.
+fn repair_llm_json(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut stack: Vec<JsonContainer> = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+                if c == '"' && looks_like_closing_quote(&chars, i, stack.last().copied()) {
+                    out.push_str(r#"\\""#);
+                    in_string = false;
+                    advance_container_after_value(&mut stack);
+                } else if matches!(c, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+                    out.push('\\');
+                    out.push(c);
+                } else if c == 'u'
+                    && i + 4 < chars.len()
+                    && chars[i + 1..=i + 4].iter().all(|h| h.is_ascii_hexdigit())
+                {
+                    out.push('\\');
+                    out.push('u');
+                } else {
+                    out.push_str(r"\\");
+                    out.push(c);
+                }
+                i += 1;
+                continue;
+            }
+
+            match c {
+                '\\' => {
+                    escaped = true;
+                    i += 1;
+                }
+                '\n' => {
+                    out.push_str(r"\n");
+                    i += 1;
+                }
+                '\r' => {
+                    out.push_str(r"\r");
+                    i += 1;
+                }
+                '\t' => {
+                    out.push_str(r"\t");
+                    i += 1;
+                }
+                c if (c as u32) < 0x20 => {
+                    out.push(' ');
+                    i += 1;
+                }
+                '"' => {
+                    if looks_like_closing_quote(&chars, i, stack.last().copied()) {
+                        out.push('"');
+                        in_string = false;
+                        advance_container_after_value(&mut stack);
+                    } else {
+                        out.push_str(r#"\""#);
+                    }
+                    i += 1;
+                }
+                '”' if looks_like_closing_quote(&chars, i, stack.last().copied()) => {
+                    out.push('"');
+                    in_string = false;
+                    advance_container_after_value(&mut stack);
+                    i += 1;
+                }
+                other => {
+                    out.push(other);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Outside string
+        if c == '/' && i + 1 < chars.len() {
+            if chars[i + 1] == '/' {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+        }
+
+        if c.is_whitespace() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+
+        match c {
+            '"' | '“' | '”' => {
+                match stack.last().copied() {
+                    Some(JsonContainer::ObjectAfterValue) => {
+                        out.push(',');
+                        if let Some(top) = stack.last_mut() {
+                            *top = JsonContainer::ObjectExpectKeyOrEnd;
+                        }
+                    }
+                    Some(JsonContainer::ArrayAfterValue) => {
+                        out.push(',');
+                        if let Some(top) = stack.last_mut() {
+                            *top = JsonContainer::ArrayExpectValOrEnd;
+                        }
+                    }
+                    _ => {}
+                }
+                out.push('"');
+                in_string = true;
+                escaped = false;
+                i += 1;
+            }
+            ':' | '：' => {
+                if stack.last().copied() == Some(JsonContainer::ObjectAfterKey) {
+                    if let Some(top) = stack.last_mut() {
+                        *top = JsonContainer::ObjectExpectValue;
+                    }
+                    out.push(':');
+                }
+                i += 1;
+            }
+            ',' | '，' => {
+                match stack.last_mut() {
+                    Some(top @ JsonContainer::ObjectAfterValue) => {
+                        *top = JsonContainer::ObjectExpectKeyOrEnd;
+                        out.push(',');
+                    }
+                    Some(top @ JsonContainer::ArrayAfterValue) => {
+                        *top = JsonContainer::ArrayExpectValOrEnd;
+                        out.push(',');
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            '{' => {
+                if matches!(
+                    stack.last().copied(),
+                    Some(JsonContainer::ObjectAfterValue | JsonContainer::ArrayAfterValue)
+                ) {
+                    out.push(',');
+                }
+                out.push('{');
+                stack.push(JsonContainer::ObjectExpectKeyOrEnd);
+                i += 1;
+            }
+            '[' => {
+                if matches!(
+                    stack.last().copied(),
+                    Some(JsonContainer::ObjectAfterValue | JsonContainer::ArrayAfterValue)
+                ) {
+                    out.push(',');
+                }
+                out.push('[');
+                stack.push(JsonContainer::ArrayExpectValOrEnd);
+                i += 1;
+            }
+            '}' => {
+                trim_trailing_commas_and_ws(&mut out);
+                match stack.last().copied() {
+                    Some(JsonContainer::ObjectAfterKey) => {
+                        out.push_str(":null");
+                    }
+                    Some(JsonContainer::ObjectExpectValue)
+                        if out.trim_end().ends_with(':') =>
+                    {
+                        out.push_str("null");
+                    }
+                    _ => {}
+                }
+                while let Some(top) = stack.pop() {
+                    if matches!(
+                        top,
+                        JsonContainer::ObjectExpectKeyOrEnd
+                            | JsonContainer::ObjectAfterKey
+                            | JsonContainer::ObjectExpectValue
+                            | JsonContainer::ObjectAfterValue
+                    ) {
+                        break;
+                    }
+                }
+                out.push('}');
+                advance_container_after_value(&mut stack);
+                if stack.is_empty() {
+                    break;
+                }
+                i += 1;
+            }
+            ']' => {
+                trim_trailing_commas_and_ws(&mut out);
+                if matches!(
+                    stack.last().copied(),
+                    Some(JsonContainer::ArrayExpectValOrEnd | JsonContainer::ArrayAfterValue)
+                ) {
+                    stack.pop();
+                }
+                out.push(']');
+                advance_container_after_value(&mut stack);
+                if stack.is_empty() {
+                    break;
+                }
+                i += 1;
+            }
+            't' | 'f' | 'n' | '-' | '0'..='9' => {
+                if matches!(
+                    stack.last().copied(),
+                    Some(JsonContainer::ObjectAfterValue | JsonContainer::ArrayAfterValue)
+                ) {
+                    out.push(',');
+                }
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '+' | '-') {
+                        out.push(ch);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                advance_container_after_value(&mut stack);
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if in_string {
+        out.push('"');
+        advance_container_after_value(&mut stack);
+    }
+
+    trim_trailing_commas_and_ws(&mut out);
+    match stack.last().copied() {
+        Some(JsonContainer::ObjectAfterKey) => {
+            out.push_str(":null");
+            if let Some(top) = stack.last_mut() {
+                *top = JsonContainer::ObjectAfterValue;
+            }
+        }
+        Some(JsonContainer::ObjectExpectValue) if out.trim_end().ends_with(':') => {
+            out.push_str("null");
+            if let Some(top) = stack.last_mut() {
+                *top = JsonContainer::ObjectAfterValue;
+            }
+        }
+        _ => {}
+    }
+
+    while let Some(container) = stack.pop() {
+        trim_trailing_commas_and_ws(&mut out);
+        match container {
+            JsonContainer::ObjectExpectKeyOrEnd
+            | JsonContainer::ObjectAfterKey
+            | JsonContainer::ObjectExpectValue
+            | JsonContainer::ObjectAfterValue => out.push('}'),
+            JsonContainer::ArrayExpectValOrEnd | JsonContainer::ArrayAfterValue => out.push(']'),
+        }
+    }
+
+    out
+}
+
+fn extract_json_candidates(raw: &str) -> Vec<&str> {
+    let trimmed = raw.trim();
+    let after_think = if let Some(end) = trimmed.rfind("</think>") {
+        trimmed[end + "</think>".len()..].trim()
     } else {
         trimmed
     };
 
-    if let (Some(l), Some(r)) = (unfenced.find('{'), unfenced.rfind('}')) {
-        if r >= l {
-            return &unfenced[l..=r];
+    let unfenced = if let Some(start) = after_think.find("```") {
+        let after = &after_think[start + 3..];
+        let body_start = match (after.find('\n'), after.find('{')) {
+            (Some(nl), Some(br)) if nl < br => nl + 1,
+            (Some(nl), None) => nl + 1,
+            _ => 0,
+        };
+        let rest = &after[body_start..];
+        if let Some(end) = rest.find("```") {
+            rest[..end].trim()
+        } else {
+            rest.trim()
+        }
+    } else {
+        after_think
+    };
+
+    let mut out = Vec::new();
+
+    if let Some(first_l) = unfenced.find('{') {
+        if let Some(last_r) = unfenced.rfind('}') {
+            if last_r >= first_l {
+                let s = &unfenced[first_l..=last_r];
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        let open_tail = &unfenced[first_l..];
+        if !out.contains(&open_tail) {
+            out.push(open_tail);
+        }
+        for (idx, ch) in unfenced.char_indices() {
+            if ch != '{' || idx == first_l {
+                continue;
+            }
+            let tail = &unfenced[idx..];
+            if tail.contains("\"keywords\"")
+                || tail.contains("\"overview\"")
+                || tail.contains("\"projects\"")
+            {
+                if let Some(last_r) = unfenced.rfind('}') {
+                    if last_r >= idx {
+                        let s = &unfenced[idx..=last_r];
+                        if !out.contains(&s) {
+                            out.push(s);
+                        }
+                    }
+                }
+                if !out.contains(&tail) {
+                    out.push(tail);
+                }
+            }
         }
     }
-    unfenced
+
+    if out.is_empty() && !unfenced.is_empty() {
+        out.push(unfenced);
+    }
+    out
+}
+
+fn parsed_summary_has_content(p: &RawLlmDailySummary) -> bool {
+    !p.keywords.is_empty()
+        || !p.overview.trim().is_empty()
+        || !p.projects.is_empty()
+        || !p.misc_items.is_empty()
+}
+
+fn parse_raw_summary_resilient(raw_llm_output: &str) -> Result<RawLlmDailySummary, String> {
+    let clean = strip_thinking_tags(raw_llm_output);
+    let candidates = extract_json_candidates(&clean);
+    let mut first_err: Option<String> = None;
+    let mut empty_fallback: Option<RawLlmDailySummary> = None;
+
+    for cand in &candidates {
+        match serde_json::from_str::<RawLlmDailySummary>(cand) {
+            Ok(p) => {
+                if parsed_summary_has_content(&p) {
+                    return Ok(p);
+                }
+                if empty_fallback.is_none() {
+                    empty_fallback = Some(p);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    for cand in &candidates {
+        let repaired = repair_llm_json(cand);
+        if let Ok(p) = serde_json::from_str::<RawLlmDailySummary>(&repaired) {
+            if parsed_summary_has_content(&p) {
+                return Ok(p);
+            }
+            if empty_fallback.is_none() {
+                empty_fallback = Some(p);
+            }
+        }
+    }
+
+    if let Some(empty) = empty_fallback {
+        return Ok(empty);
+    }
+
+    Err(format!(
+        "解析历史项目总结 JSON 失败: {}",
+        first_err.unwrap_or_else(|| "未找到有效 JSON 对象".to_string())
+    ))
 }
 
 fn filter_valid_timestamps(raw_ts: &[String], valid_ts: &HashSet<String>) -> Vec<String> {
@@ -189,10 +762,7 @@ pub fn parse_and_validate_summary(
     date: &str,
     entries: &[StoredLogEntry],
 ) -> Result<DailyProjectSummary, String> {
-    let clean = strip_thinking_tags(raw_llm_output);
-    let json_slice = extract_json_object(&clean);
-    let parsed: RawLlmDailySummary = serde_json::from_str(json_slice)
-        .map_err(|e| format!("解析历史项目总结 JSON 失败: {e}"))?;
+    let parsed = parse_raw_summary_resilient(raw_llm_output)?;
 
     let valid_ts: HashSet<String> = entries.iter().map(|e| e.time.trim().to_string()).collect();
 
@@ -293,7 +863,7 @@ fn format_entries_for_prompt(date: &str, entries: &[StoredLogEntry]) -> String {
         let line = format!("[{}] ({}) {}", e.time.trim(), e.mode_label.trim(), clipped);
         total_chars += line.chars().count();
         lines.push(line);
-        if total_chars >= 9000 {
+        if total_chars >= 7600 {
             break;
         }
     }
@@ -318,7 +888,8 @@ pub async fn summarize_day_entries(
 {\"keywords\":[\"关键词1\",\"关键词2\"],\"overview\":\"1到3句当天总览\",\"projects\":[{\"name\":\"项目或事项名称\",\"summary\":\"一句进展概括\",\"actions\":[{\"detail\":\"具体做了什么\",\"timestamps\":[\"HH:MM:SS\"]}]}],\"misc_items\":[{\"detail\":\"闲聊/计算口令/测试语等零碎记录\",\"timestamps\":[\"HH:MM:SS\"]}]}\n\
 2. keywords 提取 3 到 6 个极简短词（每个不超过 10 个字），适合悬停气泡展示。\n\
 3. 若整天都没有实际工作项目，projects 返回空数组 []，绝不强行凑项目。\n\
-4. 严禁脑补：每条结论都必须完全忠实于原文；每条 action 与 misc_item 的 timestamps 必须原样复制输入里存在的 [HH:MM:SS]，禁止编造时间点。";
+4. 严禁脑补：每条结论都必须完全忠实于原文；每条 action 与 misc_item 的 timestamps 必须原样复制输入里存在的 [HH:MM:SS]，禁止编造时间点。\n\
+5. 严格 JSON 语法：字符串内容中如需引号请用「」或“”代替，严禁出现未转义的英文双引号 \" 或反斜杠 \\，描述精炼简洁避免超长截断。";
 
     let system_prompt = compose_system_prompt(
         custom_prompt,
@@ -329,18 +900,36 @@ pub async fn summarize_day_entries(
     );
     let user_prompt = format_entries_for_prompt(date, entries);
 
-    let (content, _, _) = send_completion_via_endpoint(
+    let (content, _, _) = send_json_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_prompt,
         0.1,
-        Some(1400),
+        Some(2048),
         90,
-        cancel_notify,
+        cancel_notify.clone(),
     )
     .await?;
 
-    parse_and_validate_summary(&content, date, entries)
+    match parse_and_validate_summary(&content, date, entries) {
+        Ok(summary) => Ok(summary),
+        Err(_) => {
+            let retry_user_prompt = format!(
+                "{user_prompt}\n\n【格式纠偏重试】上一次输出的 JSON 存在语法错误或被截断，请仅返回一个精简且严格合法的 JSON 对象，字段值内严禁出现未转义英文双引号 \" 或反斜杠 \\。"
+            );
+            let (retry_content, _, _) = send_json_completion_via_endpoint(
+                endpoint,
+                &system_prompt,
+                &retry_user_prompt,
+                0.2,
+                Some(2048),
+                90,
+                cancel_notify,
+            )
+            .await?;
+            parse_and_validate_summary(&retry_content, date, entries)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -422,5 +1011,60 @@ mod tests {
         assert_eq!(summary.projects[0].actions[0].timestamps, vec!["09:15:30"]);
         assert_eq!(summary.misc_items.len(), 1);
         assert_eq!(summary.misc_items[0].timestamps, vec!["14:20:05"]);
+    }
+
+    #[test]
+    fn parse_summary_repairs_unescaped_quotes_backslashes_and_punctuation() {
+        let entries = sample_entries();
+        let malformed = r#"{"keywords":["同步输入中"，"盘点核对"],"overview":"修复 "同步输入中", 改为实时文字与路径 C:\Users\火花冰茶\Desktop\ShionType-Archive-Backup\ 问题。","projects":[{"name":"发货仓盘点","summary":"处理 "A", "B" 两个问题","actions":[{"detail":"打开 C:\Users\Desktop\", "timestamps":["09:15:30"],},]}],"misc_items":[{"detail":"日常算式记录" "timestamps":["14:20:05"]}]}"#;
+
+        let summary = parse_and_validate_summary(malformed, "2026-12-12", &entries).unwrap();
+        assert_eq!(summary.keywords, vec!["同步输入中", "盘点核对"]);
+        assert!(summary.overview.contains("\"同步输入中\""));
+        assert!(summary.overview.contains(r"C:\Users\火花冰茶\Desktop\ShionType-Archive-Backup\ 问题"));
+        assert_eq!(summary.projects.len(), 1);
+        assert!(summary.projects[0].summary.contains(r#""A", "B""#));
+        assert_eq!(summary.projects[0].actions.len(), 1);
+        assert!(summary.projects[0].actions[0].detail.contains("C:\\Users\\Desktop\\"));
+        assert_eq!(summary.misc_items.len(), 1);
+        assert_eq!(summary.misc_items[0].timestamps, vec!["14:20:05"]);
+    }
+
+    #[test]
+    fn parse_summary_recovers_truncated_json_and_unclosed_fences() {
+        let entries = sample_entries();
+
+        let truncated_mid_string = r#"```json
+{"keywords":["盘点","测试"],"overview":"上午完成高周转区核对。","projects":[{"name":"发货仓盘点","summary":"进行中","actions":[{"detail":"核对完高周转区","timestamps":["09:15:30"]}]}],"misc_items":[{"detail":"未说完的内容"#;
+        let s1 = parse_and_validate_summary(truncated_mid_string, "2026-12-12", &entries).unwrap();
+        assert_eq!(s1.projects.len(), 1);
+        assert_eq!(s1.projects[0].actions[0].timestamps, vec!["09:15:30"]);
+
+        let truncated_after_colon = r#"{"keywords":["盘点"],"overview":"总览。","projects":[{"name":"发货仓盘点","summary":"推进中","actions":[{"detail":"完成盘点","timestamps":["09:15:30"]}]}],"misc_items":[{"detail":"#;
+        let s2 = parse_and_validate_summary(truncated_after_colon, "2026-12-12", &entries).unwrap();
+        assert_eq!(s2.projects.len(), 1);
+
+        let with_residual_think_and_prose = r#"这里是思考过程 {"ignore": true} </think>
+下面给出结果：
+{"keywords":["盘点"],"overview":"完成。","projects":[{"name":"发货仓盘点","summary":"完成","actions":[{"detail":"核对","timestamps":["09:15:30"]}]}],"misc_items":null}
+以上是全部内容。"#;
+        let s3 = parse_and_validate_summary(
+            with_residual_think_and_prose,
+            "2026-12-12",
+            &entries,
+        )
+        .unwrap();
+        assert_eq!(s3.projects.len(), 1);
+        assert!(s3.misc_items.is_empty());
+    }
+
+    #[test]
+    fn parse_summary_accepts_nulls_and_string_timestamps() {
+        let entries = sample_entries();
+        let lenient = r#"{"keywords":null,"overview":null,"projects":[{"name":"发货仓盘点","summary":null,"actions":[{"detail":"核对高周转区","timestamps":"09:15:30"}]}],"misc_items":null}"#;
+        let summary = parse_and_validate_summary(lenient, "2026-12-12", &entries).unwrap();
+        assert!(summary.keywords.is_empty());
+        assert_eq!(summary.projects.len(), 1);
+        assert_eq!(summary.projects[0].actions[0].timestamps, vec!["09:15:30"]);
     }
 }

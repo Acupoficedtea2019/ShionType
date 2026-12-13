@@ -68,6 +68,12 @@ struct ChatTemplateKwargs {
 }
 
 #[derive(Serialize)]
+struct ResponseFormat<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+#[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
@@ -78,6 +84,8 @@ struct ChatCompletionRequest<'a> {
     cache_prompt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<ResponseFormat<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1198,87 +1206,107 @@ async fn send_single_endpoint_completion(
     max_tokens: Option<u32>,
     timeout_secs: u64,
     cancel_notify: Option<&Arc<Notify>>,
+    json_object_mode: bool,
 ) -> Result<(String, u64), String> {
     let client = shared_http_client()?;
     let started = Instant::now();
-
-    let (url, req_builder) = match api_format {
-        CloudApiFormat::Anthropic => {
-            let url = build_anthropic_messages_url(base_url);
-            let payload = AnthropicMessagesRequest {
-                model,
-                max_tokens: max_tokens.unwrap_or(2048),
-                temperature,
-                system: system_prompt,
-                messages: vec![ChatMessage {
-                    role: "user",
-                    content: user_content,
-                }],
-            };
-            let mut rb = client
-                .post(&url)
-                .timeout(Duration::from_secs(timeout_secs))
-                .header("anthropic-version", "2023-06-01")
-                .header("content-type", "application/json");
-            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-                rb = rb.header("x-api-key", key);
-            }
-            (url, rb.json(&payload))
-        }
-        CloudApiFormat::Auto | CloudApiFormat::Openai => {
-            let url = build_openai_chat_url(base_url);
-            let standard_openai = is_cloud || is_standard_openai_endpoint(base_url, model);
-            let payload = ChatCompletionRequest {
-                model,
-                messages: vec![
-                    ChatMessage {
-                        role: "system",
-                        content: system_prompt,
-                    },
-                    ChatMessage {
-                        role: "user",
-                        content: user_content,
-                    },
-                ],
-                temperature,
-                max_tokens,
-                cache_prompt: (!standard_openai).then_some(true),
-                chat_template_kwargs: (!standard_openai)
-                    .then_some(ChatTemplateKwargs { enable_thinking: false }),
-            };
-            let mut rb = client
-                .post(&url)
-                .timeout(Duration::from_secs(timeout_secs));
-            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-                rb = rb.bearer_auth(key);
-            }
-            (url, rb.json(&payload))
-        }
-    };
 
     let svc_label = if is_cloud {
         "云端推理服务"
     } else {
         "本地推理服务"
     };
-    let send_fut = req_builder.send();
-    let resp = if let Some(notify) = cancel_notify {
-        tokio::select! {
-            _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
-            r = send_fut => r.map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?,
-        }
-    } else {
-        send_fut
-            .await
-            .map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?
-    };
 
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        let clipped_body: String = body.chars().take(280).collect();
-        return Err(format!("{svc_label}错误 {status}: {clipped_body}"));
+    let mut json_mode_attempts = Vec::new();
+    if matches!(api_format, CloudApiFormat::Auto | CloudApiFormat::Openai) && json_object_mode {
+        json_mode_attempts.push(true);
     }
+    json_mode_attempts.push(false);
+
+    let mut success_resp = None;
+    for use_json_mode in json_mode_attempts {
+        let (url, req_builder) = match api_format {
+            CloudApiFormat::Anthropic => {
+                let url = build_anthropic_messages_url(base_url);
+                let payload = AnthropicMessagesRequest {
+                    model,
+                    max_tokens: max_tokens.unwrap_or(2048),
+                    temperature,
+                    system: system_prompt,
+                    messages: vec![ChatMessage {
+                        role: "user",
+                        content: user_content,
+                    }],
+                };
+                let mut rb = client
+                    .post(&url)
+                    .timeout(Duration::from_secs(timeout_secs))
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json");
+                if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+                    rb = rb.header("x-api-key", key);
+                }
+                (url, rb.json(&payload))
+            }
+            CloudApiFormat::Auto | CloudApiFormat::Openai => {
+                let url = build_openai_chat_url(base_url);
+                let standard_openai = is_cloud || is_standard_openai_endpoint(base_url, model);
+                let payload = ChatCompletionRequest {
+                    model,
+                    messages: vec![
+                        ChatMessage {
+                            role: "system",
+                            content: system_prompt,
+                        },
+                        ChatMessage {
+                            role: "user",
+                            content: user_content,
+                        },
+                    ],
+                    temperature,
+                    max_tokens,
+                    cache_prompt: (!standard_openai).then_some(true),
+                    chat_template_kwargs: (!standard_openai)
+                        .then_some(ChatTemplateKwargs { enable_thinking: false }),
+                    response_format: use_json_mode.then_some(ResponseFormat { kind: "json_object" }),
+                };
+                let mut rb = client
+                    .post(&url)
+                    .timeout(Duration::from_secs(timeout_secs));
+                if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+                    rb = rb.bearer_auth(key);
+                }
+                (url, rb.json(&payload))
+            }
+        };
+
+        let send_fut = req_builder.send();
+        let resp = if let Some(notify) = cancel_notify {
+            tokio::select! {
+                _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
+                r = send_fut => r.map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?,
+            }
+        } else {
+            send_fut
+                .await
+                .map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?
+        };
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if use_json_mode && matches!(status.as_u16(), 400 | 422 | 501) {
+                continue;
+            }
+            let body = resp.text().await.unwrap_or_default();
+            let clipped_body: String = body.chars().take(280).collect();
+            return Err(format!("{svc_label}错误 {status}: {clipped_body}"));
+        }
+
+        success_resp = Some(resp);
+        break;
+    }
+
+    let resp = success_resp.ok_or_else(|| format!("{svc_label}未返回有效响应"))?;
 
     let body_text = if let Some(notify) = cancel_notify {
         tokio::select! {
@@ -1319,7 +1347,7 @@ async fn send_single_endpoint_completion(
     Ok((strip_thinking_tags(&raw_out), duration_ms))
 }
 
-pub async fn send_completion_via_endpoint(
+async fn send_completion_via_endpoint_inner(
     endpoint: &LlmEndpoint,
     system_prompt: &str,
     user_content: &str,
@@ -1327,6 +1355,7 @@ pub async fn send_completion_via_endpoint(
     max_tokens: Option<u32>,
     timeout_secs: u64,
     cancel_notify: Option<Arc<Notify>>,
+    json_object_mode: bool,
 ) -> Result<(String, u64, String), String> {
     let primary = send_single_endpoint_completion(
         &endpoint.base_url,
@@ -1340,6 +1369,7 @@ pub async fn send_completion_via_endpoint(
         max_tokens,
         timeout_secs,
         cancel_notify.as_ref(),
+        json_object_mode,
     )
     .await;
 
@@ -1370,6 +1400,7 @@ pub async fn send_completion_via_endpoint(
                         max_tokens,
                         timeout_secs,
                         cancel_notify.as_ref(),
+                        json_object_mode,
                     )
                     .await
                     {
@@ -1380,6 +1411,50 @@ pub async fn send_completion_via_endpoint(
             Err(err)
         }
     }
+}
+
+pub async fn send_completion_via_endpoint(
+    endpoint: &LlmEndpoint,
+    system_prompt: &str,
+    user_content: &str,
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+    cancel_notify: Option<Arc<Notify>>,
+) -> Result<(String, u64, String), String> {
+    send_completion_via_endpoint_inner(
+        endpoint,
+        system_prompt,
+        user_content,
+        temperature,
+        max_tokens,
+        timeout_secs,
+        cancel_notify,
+        false,
+    )
+    .await
+}
+
+pub async fn send_json_completion_via_endpoint(
+    endpoint: &LlmEndpoint,
+    system_prompt: &str,
+    user_content: &str,
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+    cancel_notify: Option<Arc<Notify>>,
+) -> Result<(String, u64, String), String> {
+    send_completion_via_endpoint_inner(
+        endpoint,
+        system_prompt,
+        user_content,
+        temperature,
+        max_tokens,
+        timeout_secs,
+        cancel_notify,
+        true,
+    )
+    .await
 }
 
 pub async fn test_cloud_connection(cloud: &CloudApiConfig) -> LlmHealthStatus {
@@ -1466,6 +1541,7 @@ async fn send_chat_completion(
         None,
         timeout_secs,
         None,
+        false,
     )
     .await
 }
@@ -2049,10 +2125,31 @@ mod tests {
             max_tokens: None,
             cache_prompt: None,
             chat_template_kwargs: None,
+            response_format: None,
         };
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains("cache_prompt"));
         assert!(!serialized.contains("chat_template_kwargs"));
+        assert!(!serialized.contains("response_format"));
+
+        let json_payload = ChatCompletionRequest {
+            model: "Qwen3.5-4B",
+            messages: vec![ChatMessage {
+                role: "user",
+                content: "你好",
+            }],
+            temperature: 0.1,
+            max_tokens: Some(2048),
+            cache_prompt: Some(true),
+            chat_template_kwargs: Some(ChatTemplateKwargs {
+                enable_thinking: false,
+            }),
+            response_format: Some(ResponseFormat {
+                kind: "json_object",
+            }),
+        };
+        let json_serialized = serde_json::to_string(&json_payload).unwrap();
+        assert!(json_serialized.contains(r#""response_format":{"type":"json_object"}"#));
     }
 
     #[test]
