@@ -104,8 +104,20 @@ fn show_overlay(app: &AppHandle, reposition: bool) -> u64 {
         .try_state::<AppState>()
         .map(|st| st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1)
         .unwrap_or(0);
-    if let Some(win) = app.get_webview_window("overlay") {
-        platform::show_overlay_window(&win, reposition);
+    #[cfg(target_os = "macos")]
+    {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window("overlay") {
+                platform::show_overlay_window(&win, reposition);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window("overlay") {
+            platform::show_overlay_window(&win, reposition);
+        }
     }
     seq
 }
@@ -131,8 +143,20 @@ fn hide_overlay_win(app: &AppHandle) {
             return;
         }
     }
-    if let Some(win) = app.get_webview_window("overlay") {
-        platform::hide_overlay_window(&win);
+    #[cfg(target_os = "macos")]
+    {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window("overlay") {
+                platform::hide_overlay_window(&win);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window("overlay") {
+            platform::hide_overlay_window(&win);
+        }
     }
 }
 
@@ -161,10 +185,24 @@ fn schedule_overlay_toast_hide(app: &AppHandle, payload: serde_json::Value, dela
 }
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+    #[cfg(target_os = "macos")]
+    {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
     }
 }
 
@@ -854,6 +892,32 @@ fn begin_listening_internal(
         return Err("语音识别模型（ASR）未就绪，请先在「模型引擎」中下载或检查模型目录".to_string());
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        match platform::microphone_permission_status() {
+            "not_determined" => {
+                platform::request_microphone_permission();
+                state.toggle_session_active.store(false, Ordering::SeqCst);
+                if let Ok(mut rt) = state.runtime.lock() {
+                    rt.active_trigger_mode = None;
+                }
+                return Err(
+                    "已弹出 macOS 麦克风权限请求，请在系统弹窗中点击「允许」后再次尝试".to_string(),
+                );
+            }
+            "denied" | "restricted" => {
+                state.toggle_session_active.store(false, Ordering::SeqCst);
+                if let Ok(mut rt) = state.runtime.lock() {
+                    rt.active_trigger_mode = None;
+                }
+                return Err(
+                    "macOS 未授予 ShionType 麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 ShionType（覆盖更新后请先点「-」移除旧条目再重新添加）".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+
     let qwen3_hw_csv = asr::build_qwen3_hotwords_csv(&hotwords);
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let (chunk_tx, chunk_rx) = (Some(tx), Some(rx));
@@ -1184,6 +1248,7 @@ fn cancel_listening_internal(app: &AppHandle) -> Result<AudioStopResult, String>
         None => AudioStopResult {
             sample_count: 0,
             duration_ms: 0,
+            max_peak: 0.0,
         },
     };
 
@@ -1238,11 +1303,28 @@ fn finish_listening_internal(
         rec_guard.take()
     };
 
+    let worker = {
+        let mut worker_guard = state
+            .asr_worker
+            .lock()
+            .map_err(|_| "asr worker lock poisoned".to_string())?;
+        worker_guard.take()
+    };
+
+    if recorder.is_none() && worker.is_none() {
+        return Ok(AudioStopResult {
+            sample_count: 0,
+            duration_ms: 0,
+            max_peak: 0.0,
+        });
+    }
+
     let result = match recorder {
         Some(rec) => rec.stop(),
         None => AudioStopResult {
             sample_count: 0,
             duration_ms: 0,
+            max_peak: 0.0,
         },
     };
 
@@ -1264,14 +1346,6 @@ fn finish_listening_internal(
         }
     }
 
-    let worker = {
-        let mut worker_guard = state
-            .asr_worker
-            .lock()
-            .map_err(|_| "asr worker lock poisoned".to_string())?;
-        worker_guard.take()
-    };
-
     let finish = worker
         .and_then(|h| h.join().ok())
         .unwrap_or(WorkerFinish {
@@ -1292,6 +1366,19 @@ fn finish_listening_internal(
             .map_err(|_| "runtime state lock poisoned".to_string())?;
         (rt.config.mode, rt.config.inline_override_experimental)
     };
+
+    if mode == InputMode::Quick
+        && auto_polish_and_paste
+        && finish.final_raw_text.trim().is_empty()
+        && result.duration_ms >= 650
+        && (result.sample_count == 0 || result.max_peak <= 0.0001)
+    {
+        report_listening_start_error(
+            app,
+            "麦克风未采集到有效声音信号，请检查 macOS 麦克风权限或在「语音输入 → 麦克风」中切换输入设备".to_string(),
+        );
+        return Ok(result);
+    }
 
     if mode != InputMode::Quick || !auto_polish_and_paste {
         if let Ok(mut rt) = state.runtime.lock() {
@@ -3607,6 +3694,38 @@ fn stop_listening(app: AppHandle, state: State<'_, AppState>) -> Result<AudioSto
 }
 
 #[tauri::command]
+fn toggle_manual_listening(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSnapshot, String> {
+    let is_listening = state
+        .recorder
+        .lock()
+        .map_err(|_| "recorder lock poisoned".to_string())?
+        .is_some();
+    if is_listening {
+        let is_quick = state
+            .runtime
+            .lock()
+            .map(|rt| rt.config.mode == InputMode::Quick)
+            .unwrap_or(true);
+        finish_listening_internal(&app, is_quick)?;
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        return Ok(rt.snapshot());
+    }
+    match begin_listening_internal(&app, TriggerMode::Hold) {
+        Ok(snap) => Ok(snap),
+        Err(err) => {
+            report_listening_start_error(&app, err.clone());
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
 fn append_draft_segment(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -4971,6 +5090,8 @@ struct MacosPermissionStatus {
     accessibility_trusted: bool,
     input_monitoring_granted: bool,
     hotkey_hook_active: bool,
+    microphone_status: String,
+    hotkey_hook_mode: String,
 }
 
 #[tauri::command]
@@ -4980,6 +5101,8 @@ fn check_macos_permissions() -> MacosPermissionStatus {
         accessibility_trusted: platform::is_accessibility_trusted(),
         input_monitoring_granted: platform::is_input_monitoring_granted(),
         hotkey_hook_active: platform::is_hotkey_hook_active(),
+        microphone_status: platform::microphone_permission_status().to_string(),
+        hotkey_hook_mode: platform::hotkey_hook_mode().to_string(),
     }
 }
 
@@ -5075,6 +5198,24 @@ fn start_meeting_internal(app: &AppHandle, mode: MeetingMode) -> Result<MeetingL
             rt.config.hotwords.clone(),
         )
     };
+
+    #[cfg(target_os = "macos")]
+    {
+        match platform::microphone_permission_status() {
+            "not_determined" => {
+                platform::request_microphone_permission();
+                return Err(
+                    "已弹出 macOS 麦克风权限请求，请在系统弹窗中点击「允许」后再次尝试".to_string(),
+                );
+            }
+            "denied" | "restricted" => {
+                return Err(
+                    "macOS 未授予 ShionType 麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 ShionType（覆盖更新后请先点「-」移除旧条目再重新添加）".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
 
     let preview_asr = ensure_asr_loaded(app, &asr_dir, &asr_lang, asr_mode, &hotwords);
     let session_id = meeting::new_meeting_session_id();
@@ -5697,24 +5838,35 @@ fn delete_meeting_record(
 }
 
 struct TrayMenuHandles {
+    dictation: MenuItem<tauri::Wry>,
     hotkeys: MenuItem<tauri::Wry>,
     overlay: MenuItem<tauri::Wry>,
     main: MenuItem<tauri::Wry>,
     quit: MenuItem<tauri::Wry>,
 }
 
-fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+fn tray_labels(
+    lang: &str,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     if lang == "zh" {
         (
+            "开始/停止语音输入",
             "快捷键全局生效（暂停/恢复）",
-            "显示/隐藏悬浮球",
+            "预览悬浮球",
             "打开设置主窗口",
             "退出 ShionType",
         )
     } else {
         (
+            "Start/Stop Voice Input",
             "Global Hotkeys (Pause/Resume)",
-            "Show/Hide Floating Orb",
+            "Preview Floating Orb",
             "Open Settings",
             "Quit ShionType",
         )
@@ -5723,7 +5875,8 @@ fn tray_labels(lang: &str) -> (&'static str, &'static str, &'static str, &'stati
 
 fn apply_tray_language(app: &AppHandle, lang: &str) {
     if let Some(handles) = app.try_state::<TrayMenuHandles>() {
-        let (lbl_hotkeys, lbl_overlay, lbl_main, lbl_quit) = tray_labels(lang);
+        let (lbl_dictation, lbl_hotkeys, lbl_overlay, lbl_main, lbl_quit) = tray_labels(lang);
+        let _ = handles.dictation.set_text(lbl_dictation);
         let _ = handles.hotkeys.set_text(lbl_hotkeys);
         let _ = handles.overlay.set_text(lbl_overlay);
         let _ = handles.main.set_text(lbl_main);
@@ -5915,7 +6068,15 @@ pub fn run() {
             }
 
             let handle = app.handle();
-            let (lbl_hotkeys, lbl_overlay, lbl_main, lbl_quit) = tray_labels(startup_ui_lang);
+            let (lbl_dictation, lbl_hotkeys, lbl_overlay, lbl_main, lbl_quit) =
+                tray_labels(startup_ui_lang);
+            let item_dictation = MenuItem::with_id(
+                handle,
+                "toggle_dictation",
+                lbl_dictation,
+                true,
+                None::<&str>,
+            )?;
             let item_hotkeys =
                 MenuItem::with_id(handle, "toggle_hotkeys", lbl_hotkeys, true, None::<&str>)?;
             let item_overlay =
@@ -5925,6 +6086,7 @@ pub fn run() {
             let tray_menu = Menu::with_items(
                 handle,
                 &[
+                    &item_dictation,
                     &item_hotkeys,
                     &item_overlay,
                     &item_main,
@@ -5932,6 +6094,7 @@ pub fn run() {
                 ],
             )?;
             app.manage(TrayMenuHandles {
+                dictation: item_dictation.clone(),
                 hotkeys: item_hotkeys.clone(),
                 overlay: item_overlay.clone(),
                 main: item_main.clone(),
@@ -5947,6 +6110,26 @@ pub fn run() {
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
+                        "toggle_dictation" => {
+                            let state = app.state::<AppState>();
+                            let is_listening = state
+                                .recorder
+                                .lock()
+                                .map(|g| g.is_some())
+                                .unwrap_or(false);
+                            if is_listening {
+                                let is_quick = state
+                                    .runtime
+                                    .lock()
+                                    .map(|rt| rt.config.mode == InputMode::Quick)
+                                    .unwrap_or(true);
+                                let _ = finish_listening_internal(app, is_quick);
+                            } else if let Err(err) =
+                                begin_listening_internal(app, TriggerMode::Hold)
+                            {
+                                report_listening_start_error(app, err);
+                            }
+                        }
                         "toggle_hotkeys" => {
                             let state = app.state::<AppState>();
                             if let Ok(mut guard) = state.runtime.lock() {
@@ -6496,6 +6679,7 @@ pub fn run() {
             list_audio_devices,
             start_listening,
             stop_listening,
+            toggle_manual_listening,
             append_draft_segment,
             polish_raw_text,
             paste_to_active_window,

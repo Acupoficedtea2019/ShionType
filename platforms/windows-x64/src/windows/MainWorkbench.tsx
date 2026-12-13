@@ -445,6 +445,12 @@ export function MainWorkbench({
     setDevices(devs);
   }, []);
 
+  const refreshMacPerm = useCallback(async () => {
+    if (!IS_MAC) return;
+    const perm = await invoke<MacosPermissionStatus>("check_macos_permissions").catch(() => null);
+    if (perm) setMacPerm(perm);
+  }, []);
+
   const loadDayDetail = useCallback(
     async (date: string, scopeOverride?: RecordScope) => {
       const targetScope = scopeOverride ?? historyScope;
@@ -602,9 +608,7 @@ export function MainWorkbench({
       .then((defs) => setDefaultPrompts(defs))
       .catch(() => {});
     if (IS_MAC) {
-      void invoke<MacosPermissionStatus>("check_macos_permissions")
-        .then((perm) => setMacPerm(perm))
-        .catch(() => {});
+      void refreshMacPerm();
     }
 
     const unlistenSnap = listen<AppSnapshot>("state-changed", (event) => {
@@ -713,7 +717,35 @@ export function MainWorkbench({
         window.clearTimeout(highlightTimerRef.current);
       }
     };
-  }, [refreshEngines, refreshHistoryTimeline, refreshMeetingHistory, refreshPersonalMemory, selectedDate, syncConfigInputs, historyScope]);
+  }, [refreshEngines, refreshHistoryTimeline, refreshMacPerm, refreshMeetingHistory, refreshPersonalMemory, selectedDate, syncConfigInputs, historyScope]);
+
+  const macPermIncomplete =
+    IS_MAC &&
+    (!macPerm ||
+      !macPerm.accessibility_trusted ||
+      !macPerm.input_monitoring_granted ||
+      !macPerm.hotkey_hook_active ||
+      macPerm.microphone_status !== "authorized");
+
+  useEffect(() => {
+    if (!IS_MAC) return;
+    const onFocus = () => {
+      void refreshMacPerm();
+    };
+    window.addEventListener("focus", onFocus);
+    let intervalId: number | null = null;
+    if (macPermIncomplete) {
+      intervalId = window.setInterval(() => {
+        void refreshMacPerm();
+      }, 2000);
+    }
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      if (intervalId !== null) {
+        window.clearInterval(intervalId);
+      }
+    };
+  }, [macPermIncomplete, refreshMacPerm]);
 
   const engineSource: EngineSource = snapshot?.config.engine_source ?? "local";
   const isCloudEngine = engineSource === "cloud";
@@ -1662,13 +1694,24 @@ export function MainWorkbench({
                 {macPerm?.is_macos &&
                   (!macPerm.accessibility_trusted ||
                     !macPerm.input_monitoring_granted ||
-                    !macPerm.hotkey_hook_active) && (
+                    !macPerm.hotkey_hook_active ||
+                    macPerm.microphone_status !== "authorized") && (
                     <div className="wx-card">
                       <div className="wx-row">
                         <div className="wx-row-text">
                           <div className="wx-row-title">{wt.voice.macPermTitle}</div>
                           <div className="wx-row-desc">{wt.voice.macPermDesc}</div>
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                            <span
+                              className={`wx-badge ${macPerm.microphone_status === "authorized" ? "ok" : ""}`}
+                            >
+                              {wt.voice.macMicLabel}:{" "}
+                              {macPerm.microphone_status === "authorized"
+                                ? `✓ ${wt.voice.macMicAuthorized}`
+                                : macPerm.microphone_status === "not_determined"
+                                  ? `✕ ${wt.voice.macMicNotDetermined}`
+                                  : `✕ ${wt.voice.macMicDenied}`}
+                            </span>
                             <span className={`wx-badge ${macPerm.accessibility_trusted ? "ok" : ""}`}>
                               {msg.setup.macAccessibility}: {macPerm.accessibility_trusted ? "✓" : "✕"}
                             </span>
@@ -1676,18 +1719,35 @@ export function MainWorkbench({
                               {msg.setup.macInputMonitoring}: {macPerm.input_monitoring_granted ? "✓" : "✕"}
                             </span>
                             <span className={`wx-badge ${macPerm.hotkey_hook_active ? "ok" : ""}`}>
-                              {macPerm.hotkey_hook_active ? wt.voice.macPermHookActive : wt.voice.macPermHookPending}
+                              {!macPerm.hotkey_hook_active
+                                ? wt.voice.macPermHookPending
+                                : macPerm.hotkey_hook_mode.startsWith("listen_only")
+                                  ? wt.voice.macPermHookListenOnly
+                                  : wt.voice.macPermHookActive}
                             </span>
                           </div>
                         </div>
                         <div className="wx-row-actions">
+                          {macPerm.microphone_status !== "authorized" && (
+                            <button
+                              type="button"
+                              className="wx-btn primary"
+                              onClick={() => {
+                                void invoke("open_macos_privacy_settings", { kind: "mic" });
+                                window.setTimeout(() => void refreshMacPerm(), 600);
+                              }}
+                            >
+                              {wt.voice.macPermMic}
+                            </button>
+                          )}
                           {!macPerm.accessibility_trusted && (
                             <button
                               type="button"
                               className="wx-btn primary"
-                              onClick={() =>
-                                void invoke("open_macos_privacy_settings", { kind: "accessibility" })
-                              }
+                              onClick={() => {
+                                void invoke("open_macos_privacy_settings", { kind: "accessibility" });
+                                window.setTimeout(() => void refreshMacPerm(), 600);
+                              }}
                             >
                               {wt.voice.macPermGrant}
                             </button>
@@ -1696,9 +1756,10 @@ export function MainWorkbench({
                             <button
                               type="button"
                               className="wx-btn primary"
-                              onClick={() =>
-                                void invoke("open_macos_privacy_settings", { kind: "input" })
-                              }
+                              onClick={() => {
+                                void invoke("open_macos_privacy_settings", { kind: "input" });
+                                window.setTimeout(() => void refreshMacPerm(), 600);
+                              }}
                             >
                               {wt.voice.macPermInput}
                             </button>
@@ -1706,20 +1767,7 @@ export function MainWorkbench({
                           <button
                             type="button"
                             className="wx-btn"
-                            onClick={() =>
-                              void invoke("open_macos_privacy_settings", { kind: "mic" })
-                            }
-                          >
-                            {wt.voice.macPermMic}
-                          </button>
-                          <button
-                            type="button"
-                            className="wx-btn"
-                            onClick={() =>
-                              void invoke<MacosPermissionStatus>("check_macos_permissions").then(
-                                (p) => setMacPerm(p),
-                              )
-                            }
+                            onClick={() => void refreshMacPerm()}
                           >
                             {wt.voice.macPermRecheck}
                           </button>
@@ -1727,6 +1775,122 @@ export function MainWorkbench({
                       </div>
                     </div>
                   )}
+
+                {snapshot?.last_error && (
+                  <div
+                    className="wx-card-pad"
+                    style={{
+                      borderColor: "var(--danger-border)",
+                      background: "var(--danger-soft)",
+                      color: "var(--danger)",
+                    }}
+                  >
+                    <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
+                      {wt.voice.errorBannerTitle}
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: 1.5 }}>{snapshot.last_error}</div>
+                  </div>
+                )}
+
+                <div className="wx-card">
+                  <div className="wx-row">
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="voice" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.voice.manualCardTitle}</div>
+                        <div className="wx-row-desc">{wt.voice.manualCardDesc}</div>
+                      </div>
+                    </div>
+                    <div className="wx-row-actions">
+                      <button
+                        type="button"
+                        className={`wx-btn ${snapshot?.phase === "listening" ? "danger" : "primary"}`}
+                        disabled={snapshot?.phase === "polishing"}
+                        onClick={() => {
+                          void invoke<AppSnapshot>("toggle_manual_listening")
+                            .then((nextSnap) => {
+                              setSnapshot(nextSnap);
+                              if (IS_MAC) void refreshMacPerm();
+                            })
+                            .catch((err) => {
+                              showToast(String(err));
+                              if (IS_MAC) void refreshMacPerm();
+                            });
+                        }}
+                      >
+                        {snapshot?.phase === "listening"
+                          ? wt.voice.manualStopBtn
+                          : snapshot?.phase === "polishing"
+                            ? wt.voice.manualPolishingBtn
+                            : wt.voice.manualStartBtn}
+                      </button>
+                    </div>
+                  </div>
+
+                  {snapshot?.phase === "listening" && (
+                    <div style={{ padding: "0 18px 14px" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          fontSize: 12,
+                          color: "var(--muted)",
+                          marginBottom: 6,
+                        }}
+                      >
+                        <span>{wt.voice.manualMicLevel}</span>
+                        <span>{Math.min(100, Math.round(audioLevel * 450))}%</span>
+                      </div>
+                      <div className="wx-progress-track" style={{ height: 6, marginBottom: 8 }}>
+                        <div
+                          className="wx-progress-fill"
+                          style={{
+                            width: `${Math.min(100, Math.round(audioLevel * 450))}%`,
+                            transition: "width 70ms linear",
+                          }}
+                        />
+                      </div>
+                      <div style={{ fontSize: 13, color: "var(--text)", minHeight: 20 }}>
+                        {snapshot.partial_text.trim()
+                          ? snapshot.partial_text
+                          : wt.voice.manualListeningPlaceholder}
+                      </div>
+                    </div>
+                  )}
+
+                  {snapshot?.phase !== "listening" && snapshot?.polished_text && (
+                    <div
+                      style={{
+                        padding: "0 18px 14px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                      }}
+                    >
+                      <div style={{ fontSize: 13, color: "var(--muted)", minWidth: 0, flex: 1 }}>
+                        <strong style={{ color: "var(--text)", fontWeight: 500 }}>
+                          {wt.voice.manualLastResult}:{" "}
+                        </strong>
+                        <span>{snapshot.polished_text}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="wx-btn-icon"
+                        title={resolvedLang === "zh" ? "复制结果" : "Copy"}
+                        onClick={() => {
+                          void navigator.clipboard.writeText(snapshot.polished_text);
+                          showToast(wt.toasts.copiedClipboard);
+                        }}
+                      >
+                        <AppIcon name="copy" size={14} />
+                      </button>
+                    </div>
+                  )}
+                </div>
 
                 <div className="wx-card">
                   <div className="wx-row-compact">

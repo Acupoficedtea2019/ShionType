@@ -7,7 +7,7 @@ use std::os::raw::{c_char, c_ulong};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tauri::{LogicalPosition, Position};
@@ -168,6 +168,61 @@ extern "C" {
         result: *mut *mut c_void,
     ) -> i32;
     fn AXValueGetValue(value: *mut c_void, value_type: i32, value_ptr: *mut c_void) -> u8;
+}
+
+#[link(name = "AVFoundation", kind = "framework")]
+extern "C" {
+    static AVMediaTypeAudio: *const c_void;
+}
+
+#[link(name = "objc")]
+extern "C" {
+    static _NSConcreteGlobalBlock: u8;
+    fn objc_getClass(name: *const c_char) -> *const c_void;
+    fn sel_registerName(name: *const c_char) -> *const c_void;
+    fn objc_msgSend();
+}
+
+const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+
+#[repr(C)]
+struct ObjcBlockDescriptor {
+    reserved: c_ulong,
+    size: c_ulong,
+}
+
+#[repr(C)]
+struct ObjcMicAccessBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut c_void, u8),
+    descriptor: *const ObjcBlockDescriptor,
+}
+
+static MIC_ACCESS_BLOCK_DESCRIPTOR: ObjcBlockDescriptor = ObjcBlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<ObjcMicAccessBlock>() as c_ulong,
+};
+static MIC_REQ_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static MIC_ACCESS_BLOCK_PTR: OnceLock<usize> = OnceLock::new();
+
+unsafe extern "C" fn mic_access_block_invoke(_block: *mut c_void, _granted: u8) {
+    MIC_REQ_IN_FLIGHT.store(false, Ordering::SeqCst);
+}
+
+fn mic_access_block_ptr() -> *const c_void {
+    let addr = *MIC_ACCESS_BLOCK_PTR.get_or_init(|| {
+        let boxed = Box::new(ObjcMicAccessBlock {
+            isa: unsafe { (&_NSConcreteGlobalBlock as *const u8).cast::<c_void>() },
+            flags: BLOCK_IS_GLOBAL,
+            reserved: 0,
+            invoke: mic_access_block_invoke,
+            descriptor: &MIC_ACCESS_BLOCK_DESCRIPTOR,
+        });
+        Box::into_raw(boxed) as usize
+    });
+    addr as *const c_void
 }
 
 unsafe fn ax_cf_str(s: &str) -> *mut c_void {
@@ -580,6 +635,64 @@ pub fn is_hotkey_hook_active() -> bool {
     HOTKEY_HOOK_ACTIVE.load(Ordering::Relaxed)
 }
 
+pub fn hotkey_hook_mode() -> &'static str {
+    match HOTKEY_HOOK_MODE.load(Ordering::Relaxed) {
+        1 => "active_session",
+        2 => "active_hid",
+        3 => "listen_only_session",
+        4 => "listen_only_hid",
+        _ => "inactive",
+    }
+}
+
+pub fn microphone_permission_status() -> &'static str {
+    unsafe {
+        let cls = objc_getClass(b"AVCaptureDevice\0".as_ptr().cast());
+        let sel = sel_registerName(b"authorizationStatusForMediaType:\0".as_ptr().cast());
+        let media_type = AVMediaTypeAudio;
+        if cls.is_null() || sel.is_null() || media_type.is_null() {
+            return "unknown";
+        }
+        let msg_send: unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> isize =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        match msg_send(cls, sel, media_type) {
+            0 => "not_determined",
+            1 => "restricted",
+            2 => "denied",
+            3 => "authorized",
+            _ => "unknown",
+        }
+    }
+}
+
+pub fn request_microphone_permission() {
+    if microphone_permission_status() != "not_determined" {
+        return;
+    }
+    if MIC_REQ_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    unsafe {
+        let cls = objc_getClass(b"AVCaptureDevice\0".as_ptr().cast());
+        let sel = sel_registerName(b"requestAccessForMediaType:completionHandler:\0".as_ptr().cast());
+        let media_type = AVMediaTypeAudio;
+        if cls.is_null() || sel.is_null() || media_type.is_null() {
+            MIC_REQ_IN_FLIGHT.store(false, Ordering::SeqCst);
+            return;
+        }
+        let msg_send: unsafe extern "C" fn(
+            *const c_void,
+            *const c_void,
+            *const c_void,
+            *const c_void,
+        ) = std::mem::transmute(objc_msgSend as *const c_void);
+        msg_send(cls, sel, media_type, mic_access_block_ptr());
+    }
+}
+
 fn prompt_accessibility_permission() -> bool {
     unsafe {
         let keys = [kAXTrustedCheckOptionPrompt];
@@ -609,7 +722,13 @@ pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
             }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
         }
-        "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        "mic" => {
+            if microphone_permission_status() == "not_determined" {
+                request_microphone_permission();
+                return Ok(());
+            }
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
         _ => {
             let _ = prompt_accessibility_permission();
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -976,6 +1095,7 @@ struct HookSharedState {
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
 static HOTKEY_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOTKEY_HOOK_MODE: AtomicU8 = AtomicU8::new(0);
 #[allow(dead_code)]
 static HOTKEY_HOOK_LISTEN_ONLY: AtomicBool = AtomicBool::new(false);
 
@@ -1252,31 +1372,35 @@ pub fn start_hotkey_hook(
         let mut warned_missing_perm = false;
 
         loop {
+            let candidates = [
+                (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 1_u8, false),
+                (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 2_u8, false),
+                (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 3_u8, true),
+                (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 4_u8, true),
+            ];
+            let mut tap: *mut c_void = ptr::null_mut();
+            let mut hook_mode = 0_u8;
             let mut is_listen_only = false;
-            let mut tap = CGEventTapCreate(
-                K_CG_SESSION_EVENT_TAP,
-                K_CG_HEAD_INSERT_EVENT_TAP,
-                K_CG_EVENT_TAP_OPTION_DEFAULT,
-                mask,
-                cg_event_callback,
-                ptr::null_mut(),
-            );
-            if tap.is_null() {
-                tap = CGEventTapCreate(
-                    K_CG_SESSION_EVENT_TAP,
+            for (tap_loc, opt, mode_code, listen_only) in candidates {
+                let candidate = CGEventTapCreate(
+                    tap_loc,
                     K_CG_HEAD_INSERT_EVENT_TAP,
-                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                    opt,
                     mask,
                     cg_event_callback,
                     ptr::null_mut(),
                 );
-                if !tap.is_null() {
-                    is_listen_only = true;
+                if !candidate.is_null() {
+                    tap = candidate;
+                    hook_mode = mode_code;
+                    is_listen_only = listen_only;
+                    break;
                 }
             }
 
             if tap.is_null() {
                 HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+                HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
                 HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
                 if !warned_missing_perm {
                     warned_missing_perm = true;
@@ -1292,6 +1416,7 @@ pub fn start_hotkey_hook(
             }
             let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
             if source.is_null() {
+                HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
                 if let Some(shared) = HOOK_STATE.get() {
                     shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
                 }
@@ -1304,6 +1429,7 @@ pub fn start_hotkey_hook(
             CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
             CGEventTapEnable(tap, true);
             HOTKEY_HOOK_ACTIVE.store(true, Ordering::SeqCst);
+            HOTKEY_HOOK_MODE.store(hook_mode, Ordering::SeqCst);
             HOTKEY_HOOK_LISTEN_ONLY.store(is_listen_only, Ordering::SeqCst);
 
             let stop_watcher = Arc::new(AtomicBool::new(false));
@@ -1335,6 +1461,7 @@ pub fn start_hotkey_hook(
                 let _ = handle.join();
             }
             HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
             HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
             if let Some(shared) = HOOK_STATE.get() {
                 shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
@@ -1383,4 +1510,17 @@ pub fn detect_system_language() -> &'static str {
     }
 
     "en"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avfoundation_microphone_status_probe_succeeds() {
+        assert!(matches!(
+            microphone_permission_status(),
+            "not_determined" | "restricted" | "denied" | "authorized" | "unknown"
+        ));
+    }
 }

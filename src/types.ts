@@ -211,6 +211,7 @@ export interface AudioDeviceInfo {
 export interface AudioStopResult {
   sample_count: number;
   duration_ms: number;
+  max_peak?: number;
 }
 
 export interface LlmHealthStatus {
@@ -351,6 +352,8 @@ export interface MacosPermissionStatus {
   accessibility_trusted: boolean;
   input_monitoring_granted: boolean;
   hotkey_hook_active: boolean;
+  microphone_status: string;
+  hotkey_hook_mode: string;
 }
 
 export interface VaultStatus {

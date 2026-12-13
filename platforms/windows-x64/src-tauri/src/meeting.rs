@@ -319,6 +319,19 @@ fn spawn_wav_capture_thread(
                     None,
                 )
             }
+            SampleFormat::I32 => {
+                let cb = handle_chunk;
+                device.build_input_stream(
+                    &config,
+                    move |data: &[i32], _| {
+                        let buf: Vec<f32> =
+                            data.iter().map(|&s| s as f32 / i32::MAX as f32).collect();
+                        cb(&buf);
+                    },
+                    |err| eprintln!("meeting audio stream error: {err}"),
+                    None,
+                )
+            }
             SampleFormat::U16 => {
                 let cb = handle_chunk;
                 device.build_input_stream(

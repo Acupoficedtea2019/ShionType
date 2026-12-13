@@ -43,6 +43,18 @@ pub fn resolve_workspace_or_exe_path(raw: &str) -> PathBuf {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let app_sup_cand = PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("ShionType")
+            .join(&candidate);
+        if app_sup_cand.exists() {
+            return app_sup_cand;
+        }
+    }
+
     candidate
 }
 

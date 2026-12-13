@@ -19,6 +19,8 @@ pub struct AudioDeviceInfo {
 pub struct AudioStopResult {
     pub sample_count: usize,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub max_peak: f32,
 }
 
 pub fn list_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
@@ -42,7 +44,7 @@ pub fn list_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 
 pub struct AudioRecorder {
     stop_tx: Sender<()>,
-    join_handle: Option<JoinHandle<usize>>,
+    join_handle: Option<JoinHandle<(usize, f32)>>,
     started_at: Instant,
 }
 
@@ -50,6 +52,7 @@ fn build_and_play_stream(
     device: &cpal::Device,
     total_samples: &Arc<Mutex<usize>>,
     level_peak: &Arc<Mutex<f32>>,
+    session_max_peak: &Arc<Mutex<f32>>,
     chunk_tx: Option<&Sender<Vec<f32>>>,
 ) -> Result<cpal::Stream, String> {
     let supported = device
@@ -63,6 +66,7 @@ fn build_and_play_stream(
 
     let count_clone = Arc::clone(total_samples);
     let peak_clone = Arc::clone(level_peak);
+    let session_peak_clone = Arc::clone(session_max_peak);
     let tx_clone = chunk_tx.cloned();
 
     let stream = match sample_format {
@@ -77,6 +81,7 @@ fn build_and_play_stream(
                         src_rate,
                         &count_clone,
                         &peak_clone,
+                        &session_peak_clone,
                         tx.as_ref(),
                     );
                 },
@@ -97,6 +102,28 @@ fn build_and_play_stream(
                         src_rate,
                         &count_clone,
                         &peak_clone,
+                        &session_peak_clone,
+                        tx.as_ref(),
+                    );
+                },
+                |err| eprintln!("audio stream error: {err}"),
+                None,
+            )
+        }
+        SampleFormat::I32 => {
+            let tx = tx_clone.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[i32], _| {
+                    let converted: Vec<f32> =
+                        data.iter().map(|&s| s as f32 / i32::MAX as f32).collect();
+                    push_interleaved_f32(
+                        &converted,
+                        channels,
+                        src_rate,
+                        &count_clone,
+                        &peak_clone,
+                        &session_peak_clone,
                         tx.as_ref(),
                     );
                 },
@@ -119,6 +146,7 @@ fn build_and_play_stream(
                         src_rate,
                         &count_clone,
                         &peak_clone,
+                        &session_peak_clone,
                         tx.as_ref(),
                     );
                 },
@@ -151,6 +179,7 @@ impl AudioRecorder {
             let host = cpal::default_host();
             let total_samples = Arc::new(Mutex::new(0_usize));
             let level_peak = Arc::new(Mutex::new(0.0_f32));
+            let session_max_peak = Arc::new(Mutex::new(0.0_f32));
 
             let preferred_device = preferred_mic.as_ref().and_then(|wanted| {
                 host.input_devices()
@@ -161,7 +190,13 @@ impl AudioRecorder {
             });
 
             let stream_res = if let Some(dev) = preferred_device {
-                match build_and_play_stream(&dev, &total_samples, &level_peak, chunk_tx.as_ref()) {
+                match build_and_play_stream(
+                    &dev,
+                    &total_samples,
+                    &level_peak,
+                    &session_max_peak,
+                    chunk_tx.as_ref(),
+                ) {
                     Ok(s) => Ok(s),
                     Err(preferred_err) => {
                         if let Some(default_dev) = host.default_input_device() {
@@ -169,6 +204,7 @@ impl AudioRecorder {
                                 &default_dev,
                                 &total_samples,
                                 &level_peak,
+                                &session_max_peak,
                                 chunk_tx.as_ref(),
                             )
                         } else {
@@ -181,6 +217,7 @@ impl AudioRecorder {
                     &default_dev,
                     &total_samples,
                     &level_peak,
+                    &session_max_peak,
                     chunk_tx.as_ref(),
                 )
             } else {
@@ -191,7 +228,7 @@ impl AudioRecorder {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
-                    return 0;
+                    return (0, 0.0);
                 }
             };
 
@@ -216,10 +253,11 @@ impl AudioRecorder {
             drop(chunk_tx);
             let _ = app.emit("audio-level", 0.0_f32);
             let count = *total_samples.lock().unwrap();
-            count
+            let max_peak = *session_max_peak.lock().unwrap();
+            (count, max_peak)
         });
 
-        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        match ready_rx.recv_timeout(Duration::from_secs(6)) {
             Ok(Ok(())) => Ok(Self {
                 stop_tx,
                 join_handle: Some(join_handle),
@@ -235,15 +273,16 @@ impl AudioRecorder {
 
     pub fn stop(mut self) -> AudioStopResult {
         let _ = self.stop_tx.send(());
-        let sample_count = self
+        let (sample_count, max_peak) = self
             .join_handle
             .take()
             .and_then(|h| h.join().ok())
-            .unwrap_or(0);
+            .unwrap_or((0, 0.0));
         let duration_ms = self.started_at.elapsed().as_millis() as u64;
         AudioStopResult {
             sample_count,
             duration_ms,
+            max_peak,
         }
     }
 }
@@ -276,6 +315,7 @@ fn push_interleaved_f32(
     src_rate: u32,
     total_samples: &Arc<Mutex<usize>>,
     peak_out: &Arc<Mutex<f32>>,
+    session_max_peak: &Arc<Mutex<f32>>,
     chunk_tx: Option<&Sender<Vec<f32>>>,
 ) {
     if data.is_empty() {
@@ -285,6 +325,11 @@ fn push_interleaved_f32(
     if let Ok(mut peak) = peak_out.lock() {
         if rms > *peak {
             *peak = rms;
+        }
+    }
+    if let Ok(mut max_peak) = session_max_peak.lock() {
+        if rms > *max_peak {
+            *max_peak = rms;
         }
     }
 

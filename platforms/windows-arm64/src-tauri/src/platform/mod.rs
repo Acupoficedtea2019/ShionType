@@ -373,6 +373,36 @@ pub fn is_hotkey_hook_active() -> bool {
     }
 }
 
+pub fn hotkey_hook_mode() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::hotkey_hook_mode();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "active"
+    }
+}
+
+pub fn microphone_permission_status() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::microphone_permission_status();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "authorized"
+    }
+}
+
+#[allow(dead_code)]
+pub fn request_microphone_permission() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_microphone_permission();
+    }
+}
+
 pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

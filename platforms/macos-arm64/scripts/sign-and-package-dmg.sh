@@ -39,6 +39,21 @@ rm -f "$DMG_DIR"/*.dmg
 echo "==> Stripping extended attributes from $APP_PATH..."
 xattr -cr "$APP_PATH"
 
+INFO_PLIST="$APP_PATH/Contents/Info.plist"
+if [ -f "$INFO_PLIST" ]; then
+  echo "==> Verifying Info.plist privacy usage descriptions..."
+  if ! /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'ShionType needs microphone access for offline speech-to-text transcription. / ShionType 需要使用麦克风采集语音并完全在本地进行语音转文字。'" "$INFO_PLIST"
+  fi
+  if ! /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string 'ShionType needs Accessibility access to insert transcribed text into your active app. / ShionType 需要通过辅助功能向目标应用输入框自动输入整理后的文字。'" "$INFO_PLIST"
+  fi
+  echo "    NSMicrophoneUsageDescription: $(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$INFO_PLIST" 2>/dev/null || echo 'MISSING')"
+  echo "    NSAppleEventsUsageDescription: $(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$INFO_PLIST" 2>/dev/null || echo 'MISSING')"
+else
+  echo "warning: Info.plist not found at $INFO_PLIST" >&2
+fi
+
 sign_nested_macho() {
   local identity="$1"
   local use_runtime="$2"
