@@ -50,7 +50,7 @@ flowchart LR
 - **Pure Offline Local Mode**: Speech recognition, text refinement, and daily work review can all run entirely on-device—works without internet, keeps data on your machine, and supports GPU, Apple Silicon Metal, and Snapdragon X NPU acceleration.
 - **Flexible Cloud Engine Support**: Zero local hardware barrier with fast response across DeepSeek, OpenAI, Anthropic, and compatible endpoints—offering the same full transcription and timeline-based work review pipeline.
 - **Physical Isolation Between Local & Cloud Records**: Local and cloud history records are stored and reviewed in strictly separated scopes—local logs are processed only by local models and never exposed to cloud endpoints.
-- **Privacy Vault Protection**: Lock historical logs and meeting transcripts behind a 6-character local encryption passphrase for added peace of mind.
+- **Privacy Vault Protection**: Lock historical logs, meeting transcripts, and meeting audio recordings behind a 6-character local encryption passphrase for end-to-end peace of mind.
 
 <p align="center">
   <img src="./docs/screenshots/en/dual-engine.png" width="840" alt="ShionType ASR & Local/Cloud Dual LLM Engine UI">

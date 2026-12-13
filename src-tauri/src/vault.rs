@@ -1,5 +1,5 @@
 use crate::storage::{self, ConversionLogEntry};
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -22,6 +22,10 @@ const VAULT_META_FILENAME: &str = ".vault_meta.json";
 const MAX_FAILED_ATTEMPTS: u32 = 5;
 const LOCKOUT_SECS: u64 = 30;
 const ENVELOPE_DOMAIN: &[u8] = b"shion-type-vault-v1";
+const AUDIO_MAGIC: &[u8; 8] = b"SHWAV001";
+const AUDIO_DOMAIN: &[u8] = b"shion-type-audio-v1";
+const AUDIO_CHUNK_SIZE: usize = 1024 * 1024;
+const MAX_AUDIO_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredLogEntry {
@@ -231,6 +235,254 @@ pub fn decrypt_envelope(secret_key: &[u8; 32], line: &str) -> Result<Vec<u8>, St
     cipher
         .decrypt(Nonce::from_slice(&nonce_vec), ct.as_ref())
         .map_err(|_| "日志解密失败或密钥不匹配".to_string())
+}
+
+fn derive_audio_key(shared: &[u8; 32], epk: &[u8; 32], nonce_prefix: &[u8; 8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(AUDIO_DOMAIN);
+    hasher.update(shared);
+    hasher.update(epk);
+    hasher.update(nonce_prefix);
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    key
+}
+
+fn read_chunk<R: Read>(reader: &mut R, max_len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; max_len];
+    let mut total = 0usize;
+    while total < max_len {
+        let n = reader
+            .read(&mut buf[total..])
+            .map_err(|e| format!("读取音频分片失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    buf.truncate(total);
+    Ok(buf)
+}
+
+pub fn encrypt_file_to_shionwav(
+    public_key: &[u8; 32],
+    src_path: &Path,
+    dst_path: &Path,
+) -> Result<(), String> {
+    if let Some(parent) = dst_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建加密音频目录失败: {e}"))?;
+    }
+
+    let tmp_name = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| format!("{s}.tmp"))
+        .unwrap_or_else(|| "audio.shionwav.tmp".to_string());
+    let tmp_path = dst_path.with_file_name(tmp_name);
+
+    let res = (|| -> Result<(), String> {
+        let src_file =
+            fs::File::open(src_path).map_err(|e| format!("打开明文音频失败 ({}): {e}", src_path.display()))?;
+        let mut reader = BufReader::new(src_file);
+
+        let target_pk = PublicKey::from(*public_key);
+        let eph_secret = StaticSecret::random_from_rng(OsRng);
+        let eph_pk = PublicKey::from(&eph_secret);
+        let shared = eph_secret.diffie_hellman(&target_pk);
+
+        let mut nonce_prefix = [0u8; 8];
+        OsRng.fill_bytes(&mut nonce_prefix);
+
+        let mut aes_key = derive_audio_key(shared.as_bytes(), eph_pk.as_bytes(), &nonce_prefix);
+        let cipher = Aes256Gcm::new_from_slice(&aes_key)
+            .map_err(|e| format!("初始化音频加密器失败: {e}"))?;
+        aes_key.zeroize();
+
+        let out_file = fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时加密音频失败 ({}): {e}", tmp_path.display()))?;
+        let mut writer = BufWriter::new(out_file);
+
+        writer
+            .write_all(AUDIO_MAGIC)
+            .and_then(|_| writer.write_all(eph_pk.as_bytes()))
+            .and_then(|_| writer.write_all(&nonce_prefix))
+            .and_then(|_| writer.write_all(&(AUDIO_CHUNK_SIZE as u32).to_le_bytes()))
+            .map_err(|e| format!("写入加密音频头失败: {e}"))?;
+
+        let mut current = read_chunk(&mut reader, AUDIO_CHUNK_SIZE)?;
+        let mut chunk_idx: u32 = 0;
+
+        loop {
+            let next = if current.len() == AUDIO_CHUNK_SIZE {
+                read_chunk(&mut reader, AUDIO_CHUNK_SIZE)?
+            } else {
+                Vec::new()
+            };
+            let flags: u8 = if next.is_empty() { 1 } else { 0 };
+
+            let mut nonce = [0u8; 12];
+            nonce[..8].copy_from_slice(&nonce_prefix);
+            nonce[8..].copy_from_slice(&chunk_idx.to_le_bytes());
+
+            let mut aad = [0u8; 5];
+            aad[..4].copy_from_slice(&chunk_idx.to_le_bytes());
+            aad[4] = flags;
+
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &current,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| format!("加密音频分片失败: {e}"))?;
+
+            writer
+                .write_all(&(ct.len() as u32).to_le_bytes())
+                .and_then(|_| writer.write_all(&[flags]))
+                .and_then(|_| writer.write_all(&ct))
+                .map_err(|e| format!("写入加密音频分片失败: {e}"))?;
+
+            if flags == 1 {
+                break;
+            }
+            current = next;
+            chunk_idx = chunk_idx
+                .checked_add(1)
+                .ok_or_else(|| "音频分片数量超出限制".to_string())?;
+        }
+
+        writer
+            .flush()
+            .map_err(|e| format!("刷新加密音频缓冲失败: {e}"))?;
+        drop(writer);
+
+        if dst_path.exists() {
+            let _ = fs::remove_file(dst_path);
+        }
+        fs::rename(&tmp_path, dst_path)
+            .map_err(|e| format!("落盘加密音频失败 ({}): {e}", dst_path.display()))?;
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+pub fn encrypt_and_remove_wav(
+    public_key: &[u8; 32],
+    src_wav: &Path,
+    dst_shionwav: &Path,
+) -> Result<(), String> {
+    encrypt_file_to_shionwav(public_key, src_wav, dst_shionwav)?;
+    if src_wav != dst_shionwav {
+        fs::remove_file(src_wav)
+            .map_err(|e| format!("删除明文 WAV 文件失败 ({}): {e}", src_wav.display()))?;
+    }
+    Ok(())
+}
+
+pub fn decrypt_shionwav_to_bytes(secret_key: &[u8; 32], src_path: &Path) -> Result<Vec<u8>, String> {
+    let file =
+        fs::File::open(src_path).map_err(|e| format!("打开加密音频失败 ({}): {e}", src_path.display()))?;
+    let mut reader = BufReader::new(file);
+
+    let mut header = [0u8; 52];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("读取加密音频头失败: {e}"))?;
+
+    if &header[..8] != AUDIO_MAGIC {
+        return Err("无效的加密音频格式标识".to_string());
+    }
+
+    let mut epk_arr = [0u8; 32];
+    epk_arr.copy_from_slice(&header[8..40]);
+
+    let mut nonce_prefix = [0u8; 8];
+    nonce_prefix.copy_from_slice(&header[40..48]);
+
+    let chunk_size = u32::from_le_bytes([header[48], header[49], header[50], header[51]]) as usize;
+    if chunk_size == 0 || chunk_size > MAX_AUDIO_CHUNK_SIZE {
+        return Err("加密音频分片大小无效".to_string());
+    }
+
+    let secret = StaticSecret::from(*secret_key);
+    let eph_pk = PublicKey::from(epk_arr);
+    let shared = secret.diffie_hellman(&eph_pk);
+
+    let mut aes_key = derive_audio_key(shared.as_bytes(), &epk_arr, &nonce_prefix);
+    let cipher = Aes256Gcm::new_from_slice(&aes_key)
+        .map_err(|e| format!("初始化音频解密器失败: {e}"))?;
+    aes_key.zeroize();
+
+    let mut out = Vec::new();
+    let mut chunk_idx: u32 = 0;
+
+    loop {
+        let mut len_buf = [0u8; 4];
+        reader
+            .read_exact(&mut len_buf)
+            .map_err(|_| "加密音频数据不完整或被截断".to_string())?;
+        let ct_len = u32::from_le_bytes(len_buf) as usize;
+        if ct_len < 16 || ct_len > chunk_size + 1024 {
+            return Err("加密音频分片长度异常".to_string());
+        }
+
+        let mut flag_buf = [0u8; 1];
+        reader
+            .read_exact(&mut flag_buf)
+            .map_err(|_| "加密音频标志位缺失".to_string())?;
+        let flags = flag_buf[0];
+
+        let mut ct = vec![0u8; ct_len];
+        reader
+            .read_exact(&mut ct)
+            .map_err(|_| "加密音频分片内容被截断".to_string())?;
+
+        let mut nonce = [0u8; 12];
+        nonce[..8].copy_from_slice(&nonce_prefix);
+        nonce[8..].copy_from_slice(&chunk_idx.to_le_bytes());
+
+        let mut aad = [0u8; 5];
+        aad[..4].copy_from_slice(&chunk_idx.to_le_bytes());
+        aad[4] = flags;
+
+        let plain = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &ct,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| "音频解密失败或密钥不匹配".to_string())?;
+
+        out.extend_from_slice(&plain);
+
+        if flags == 1 {
+            let mut trailing = [0u8; 1];
+            let extra = reader
+                .read(&mut trailing)
+                .map_err(|e| format!("校验加密音频结尾失败: {e}"))?;
+            if extra != 0 {
+                return Err("加密音频尾部存在多余异常数据".to_string());
+            }
+            break;
+        } else if flags != 0 {
+            return Err("未知的加密音频分片标志".to_string());
+        }
+
+        chunk_idx = chunk_idx
+            .checked_add(1)
+            .ok_or_else(|| "音频分片索引溢出".to_string())?;
+    }
+
+    Ok(out)
 }
 
 fn validate_date_str(date: &str) -> Result<&str, String> {
@@ -692,6 +944,17 @@ impl VaultManager {
             return Err("隐私锁未解锁".to_string());
         };
         decrypt_envelope(secret, envelope_line)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn decrypt_audio_file(&self, logs_dir: &Path, src_path: &Path) -> Result<Vec<u8>, String> {
+        if is_vault_initialized(logs_dir) && self.unlocked_secret.is_none() {
+            return Err("隐私锁未解锁，无法解密会议录音".to_string());
+        }
+        let Some(secret) = self.unlocked_secret.as_ref() else {
+            return Err("隐私锁未解锁".to_string());
+        };
+        decrypt_shionwav_to_bytes(secret, src_path)
     }
 
     #[allow(dead_code)]
@@ -1253,6 +1516,65 @@ mod tests {
             .unwrap();
         assert!(local_dates.contains(&legacy_date.to_string()));
         assert!(!cloud_dates.contains(&legacy_date.to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shionwav_stream_encrypt_decrypt_round_trip_and_tamper_detection() {
+        let dir = temp_dir("shionwav_crypto");
+        let logs_dir = dir.join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let mut mgr = VaultManager::new();
+        mgr.setup_pin(&logs_dir, "A1B2C3", "A1B2C3").unwrap();
+        let pk = load_public_key_if_initialized(&logs_dir).unwrap().unwrap();
+
+        // 1. Multi-chunk (> 1 MiB) WAV-like payload
+        let src_wav = dir.join("mic.wav");
+        let dst_enc = dir.join("mic.shionwav");
+        let mut payload = Vec::with_capacity(1_250_000);
+        payload.extend_from_slice(b"RIFF\x00\x00\x00\x00WAVEfmt ");
+        for i in 0..(1_250_000 - 16) {
+            payload.push((i % 251) as u8);
+        }
+        fs::write(&src_wav, &payload).unwrap();
+
+        encrypt_and_remove_wav(&pk, &src_wav, &dst_enc).unwrap();
+        assert!(!src_wav.exists());
+        assert!(dst_enc.is_file());
+
+        let cipher_disk = fs::read(&dst_enc).unwrap();
+        assert!(cipher_disk.starts_with(AUDIO_MAGIC));
+        assert!(!cipher_disk.windows(4).any(|w| w == b"RIFF"));
+
+        let decrypted = mgr.decrypt_audio_file(&logs_dir, &dst_enc).unwrap();
+        assert_eq!(decrypted, payload);
+
+        // 2. Empty 0-byte audio edge case
+        let empty_wav = dir.join("empty.wav");
+        let empty_enc = dir.join("empty.shionwav");
+        fs::write(&empty_wav, b"").unwrap();
+        encrypt_and_remove_wav(&pk, &empty_wav, &empty_enc).unwrap();
+        assert!(!empty_wav.exists());
+        assert!(mgr.decrypt_audio_file(&logs_dir, &empty_enc).unwrap().is_empty());
+
+        // 3. Bit-flip tamper detection
+        let mut tampered = cipher_disk.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        let tampered_path = dir.join("tampered.shionwav");
+        fs::write(&tampered_path, &tampered).unwrap();
+        assert!(mgr.decrypt_audio_file(&logs_dir, &tampered_path).is_err());
+
+        // 4. Truncated stream detection (removed final chunk)
+        let truncated_path = dir.join("truncated.shionwav");
+        fs::write(&truncated_path, &cipher_disk[..cipher_disk.len() - 40]).unwrap();
+        assert!(mgr.decrypt_audio_file(&logs_dir, &truncated_path).is_err());
+
+        // 5. Locked vault denial
+        mgr.lock();
+        assert!(mgr.decrypt_audio_file(&logs_dir, &dst_enc).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

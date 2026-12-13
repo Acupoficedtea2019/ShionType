@@ -4434,14 +4434,21 @@ fn start_meeting_internal(app: &AppHandle, mode: MeetingMode) -> Result<MeetingL
         return Err("会议正在录制中".to_string());
     }
 
-    let (preferred_mic, meetings_dir, asr_dir, asr_lang, asr_mode, hotwords) = {
+    let (preferred_mic, meetings_dir, start_scope, asr_dir, asr_lang, asr_mode, hotwords) = {
         let rt = st
             .runtime
             .lock()
             .map_err(|_| "runtime state lock poisoned".to_string())?;
+        let ep = llm::resolve_active_endpoint(&rt.config);
+        let scope = RecordScope::from_engine_source(if ep.is_cloud {
+            EngineSource::Cloud
+        } else {
+            EngineSource::Local
+        });
         (
             rt.config.selected_mic.clone(),
             st.meetings_dir.clone(),
+            scope,
             rt.config.asr_model_dir.clone(),
             rt.config.asr_language.clone(),
             rt.config.asr_engine_mode,
@@ -4451,7 +4458,7 @@ fn start_meeting_internal(app: &AppHandle, mode: MeetingMode) -> Result<MeetingL
 
     let preview_asr = ensure_asr_loaded(app, &asr_dir, &asr_lang, asr_mode, &hotwords);
     let session_id = meeting::new_meeting_session_id();
-    let session_dir = meetings_dir.join(&session_id);
+    let session_dir = meeting::scoped_meetings_dir(&meetings_dir, start_scope).join(&session_id);
     let rec = MeetingRecorderHandle::start(
         app.clone(),
         mode,
@@ -4560,6 +4567,8 @@ fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
     emit_meeting_state(app, &st);
 
     let app_clone = app.clone();
+    let final_meeting_dir =
+        meeting::scoped_meetings_dir(&meetings_dir, meeting_scope).join(&stop_info.session_id);
     tauri::async_runtime::spawn(async move {
         let diar_dir = meeting::resolve_diarization_dir(&asr_dir);
         let app_dl = app_clone.clone();
@@ -4581,6 +4590,12 @@ fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
         {
             Ok(paths) => paths,
             Err(e) => {
+                let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                    &logs_dir,
+                    &final_meeting_dir,
+                    &stop_info.mic_wav,
+                    stop_info.sys_wav.as_deref(),
+                );
                 fail_meeting_pipeline(&app_clone, e);
                 return;
             }
@@ -4605,6 +4620,12 @@ fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
         .flatten();
 
         let Some(asr_engine) = asr_opt else {
+            let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                &logs_dir,
+                &final_meeting_dir,
+                &stop_info.mic_wav,
+                stop_info.sys_wav.as_deref(),
+            );
             fail_meeting_pipeline(
                 &app_clone,
                 "语音识别引擎未就绪，请先在向导或引擎设置中下载 ASR 模型".to_string(),
@@ -4617,13 +4638,25 @@ fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
         let sys_wav = stop_info.sys_wav.clone();
         let app_diar = app_clone.clone();
         let asr_for_diar = Arc::clone(&asr_engine);
+        let logs_dir_for_enc = logs_dir.clone();
+        let final_dir_for_enc = final_meeting_dir.clone();
 
         let diar_res = tokio::task::spawn_blocking(move || -> Result<(Vec<meeting::RawSpeakerTurn>, Vec<f32>, Option<Vec<f32>>), String> {
-            let mic_samples = meeting::read_wav_16k_f32(&mic_wav)?;
-            let sys_samples = if let Some(ref sp) = sys_wav {
-                Some(meeting::read_wav_16k_f32(sp)?)
-            } else {
-                None
+            let mic_res = meeting::read_wav_16k_f32(&mic_wav);
+            let sys_res = match sys_wav.as_ref() {
+                Some(sp) => Some(meeting::read_wav_16k_f32(sp)),
+                None => None,
+            };
+            let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                &logs_dir_for_enc,
+                &final_dir_for_enc,
+                &mic_wav,
+                sys_wav.as_deref(),
+            );
+            let mic_samples = mic_res?;
+            let sys_samples = match sys_res {
+                Some(res) => Some(res?),
+                None => None,
             };
 
             let turns = match mode {
@@ -4785,6 +4818,12 @@ fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
             fail_meeting_pipeline(&app_clone, e);
             return;
         }
+        let _ = meeting::encrypt_meeting_audio_files_if_vault(
+            &logs_dir,
+            &final_meeting_dir,
+            &stop_info.mic_wav,
+            stop_info.sys_wav.as_deref(),
+        );
 
         let st_done = app_clone.state::<AppState>();
         let vault_allows_view = st_done
@@ -5172,7 +5211,16 @@ pub fn run() {
             let toggle_active_arc = Arc::clone(&state.toggle_session_active);
             let ui_ready_arc = Arc::clone(&state.ui_ready);
             let diag_data_dir = state.data_dir.clone();
+            let startup_logs_dir = state.logs_dir.clone();
+            let startup_meetings_dir = state.meetings_dir.clone();
             app.manage(state);
+
+            // Migrate any pre-existing plaintext meeting records & WAV audio files when Privacy Vault is active.
+            std::thread::spawn(move || {
+                if let Ok(Some(pk)) = vault::load_public_key_if_initialized(&startup_logs_dir) {
+                    let _ = meeting::migrate_plaintext_meetings_to_vault(&startup_meetings_dir, &pk);
+                }
+            });
 
             let mut main_shown_at_boot = false;
             if let Some(main_win) = app.get_webview_window("main") {

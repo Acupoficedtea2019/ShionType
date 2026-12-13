@@ -1058,16 +1058,135 @@ fn save_meeting_to_dir(
     Ok(())
 }
 
+fn encrypt_all_wavs_in_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    public_key: &[u8; 32],
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_wav = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        if !is_wav {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let dst = dst_dir.join(format!("{stem}.shionwav"));
+        crate::vault::encrypt_and_remove_wav(public_key, &p, &dst)?;
+    }
+    Ok(())
+}
+
+fn move_file_across_dirs(src: &Path, dst: &Path) -> Result<(), String> {
+    if src == dst || !src.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建会议目录失败: {e}"))?;
+    }
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fs::copy(src, dst).map_err(|e| format!("复制会议音频失败 ({}): {e}", src.display()))?;
+    fs::remove_file(src).map_err(|e| format!("清理原会议音频失败 ({}): {e}", src.display()))?;
+    Ok(())
+}
+
+pub fn encrypt_meeting_audio_files_if_vault(
+    logs_dir: &Path,
+    dest_dir: &Path,
+    mic_wav: &Path,
+    sys_wav: Option<&Path>,
+) -> Result<(), String> {
+    fs::create_dir_all(dest_dir).map_err(|e| format!("创建会议归档目录失败: {e}"))?;
+    let pk_opt = crate::vault::load_public_key_if_initialized(logs_dir)?;
+
+    let mut orig_parents: Vec<PathBuf> = Vec::new();
+    for wav_opt in [Some(mic_wav), sys_wav] {
+        let Some(wav_path) = wav_opt else {
+            continue;
+        };
+        if !wav_path.is_file() {
+            continue;
+        }
+        if let Some(parent) = wav_path.parent() {
+            if parent != dest_dir && !orig_parents.iter().any(|p| p == parent) {
+                orig_parents.push(parent.to_path_buf());
+            }
+        }
+        if let Some(ref pk) = pk_opt {
+            let stem = wav_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("audio");
+            let dst_enc = dest_dir.join(format!("{stem}.shionwav"));
+            crate::vault::encrypt_and_remove_wav(pk, wav_path, &dst_enc)?;
+        } else if wav_path.parent() != Some(dest_dir) {
+            if let Some(fname) = wav_path.file_name() {
+                move_file_across_dirs(wav_path, &dest_dir.join(fname))?;
+            }
+        }
+    }
+
+    for parent in orig_parents {
+        if fs::read_dir(&parent)
+            .map(|mut rd| rd.next().is_none())
+            .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&parent);
+        }
+    }
+    Ok(())
+}
+
+fn migrate_json_in_meeting_dir(
+    src_dir: &Path,
+    dst_dir: &Path,
+    public_key: &[u8; 32],
+) -> Result<(), String> {
+    let json_path = src_dir.join("record.json");
+    let shionmeet_path = dst_dir.join("record.shionmeet");
+    if json_path.is_file() {
+        if let Ok(raw) = fs::read(&json_path) {
+            if let Ok(mut rec) = serde_json::from_slice::<MeetingRecord>(&raw) {
+                fs::create_dir_all(dst_dir)
+                    .map_err(|e| format!("创建加密会议目录失败: {e}"))?;
+                rec.markdown_path = shionmeet_path.to_string_lossy().to_string();
+                let pt = serde_json::to_vec(&rec)
+                    .map_err(|e| format!("序列化迁移会议失败: {e}"))?;
+                let env = crate::vault::encrypt_envelope(public_key, &pt)?;
+                fs::write(&shionmeet_path, env)
+                    .map_err(|e| format!("写入加密迁移会议失败: {e}"))?;
+                let _ = fs::remove_file(&json_path);
+                let _ = fs::remove_file(src_dir.join("meeting_minutes.md"));
+            }
+        }
+    } else if shionmeet_path.is_file() {
+        let _ = fs::remove_file(src_dir.join("meeting_minutes.md"));
+    }
+    Ok(())
+}
+
 pub fn migrate_plaintext_meetings_to_vault(
     meetings_dir: &Path,
     public_key: &[u8; 32],
 ) -> Result<(), String> {
-    for dir in [
-        meetings_dir.to_path_buf(),
-        scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Local),
-        scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Cloud),
-    ] {
-        let Ok(entries) = fs::read_dir(&dir) else {
+    let local_root = scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Local);
+    let cloud_root = scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Cloud);
+
+    // 1. Migrate scoped local/ and cloud/ meeting folders (records + WAV audio).
+    for dir in [&local_root, &cloud_root] {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
@@ -1075,28 +1194,52 @@ pub fn migrate_plaintext_meetings_to_vault(
             if !p.is_dir() {
                 continue;
             }
-            if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                if name == "local" || name == "cloud" {
-                    continue;
-                }
+            migrate_json_in_meeting_dir(&p, &p, public_key)?;
+            encrypt_all_wavs_in_dir(&p, &p, public_key)?;
+        }
+    }
+
+    // 2. Migrate root meetings_dir/ folders, folding orphan WAV folders into matching scoped folders.
+    if let Ok(entries) = fs::read_dir(meetings_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
             }
-            let json_path = p.join("record.json");
-            let shionmeet_path = p.join("record.shionmeet");
-            if json_path.is_file() {
-                if let Ok(raw) = fs::read(&json_path) {
-                    if let Ok(mut rec) = serde_json::from_slice::<MeetingRecord>(&raw) {
-                        rec.markdown_path = shionmeet_path.to_string_lossy().to_string();
-                        let pt = serde_json::to_vec(&rec)
-                            .map_err(|e| format!("序列化迁移会议失败: {e}"))?;
-                        let env = crate::vault::encrypt_envelope(public_key, &pt)?;
-                        fs::write(&shionmeet_path, env)
-                            .map_err(|e| format!("写入加密迁移会议失败: {e}"))?;
-                        let _ = fs::remove_file(&json_path);
-                        let _ = fs::remove_file(p.join("meeting_minutes.md"));
-                    }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name == "local" || name == "cloud" {
+                continue;
+            }
+
+            let scoped_local = local_root.join(name);
+            let scoped_cloud = cloud_root.join(name);
+            let matching_scoped = if scoped_local.is_dir() {
+                Some(scoped_local)
+            } else if scoped_cloud.is_dir() {
+                Some(scoped_cloud)
+            } else {
+                None
+            };
+
+            if let Some(dest) = matching_scoped {
+                if !dest.join("record.shionmeet").is_file() {
+                    migrate_json_in_meeting_dir(&p, &dest, public_key)?;
+                } else {
+                    let _ = fs::remove_file(p.join("record.json"));
+                    let _ = fs::remove_file(p.join("meeting_minutes.md"));
                 }
-            } else if shionmeet_path.is_file() {
-                let _ = fs::remove_file(p.join("meeting_minutes.md"));
+                encrypt_all_wavs_in_dir(&p, &dest, public_key)?;
+                if fs::read_dir(&p)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false)
+                {
+                    let _ = fs::remove_dir(&p);
+                }
+            } else {
+                migrate_json_in_meeting_dir(&p, &p, public_key)?;
+                encrypt_all_wavs_in_dir(&p, &p, public_key)?;
             }
         }
     }
@@ -1245,6 +1388,13 @@ pub fn delete_meeting_record_scoped(
     vault.require_unlocked(logs_dir)?;
     if let Some(dir) = resolve_existing_meeting_dir(meetings_dir, scope, id) {
         fs::remove_dir_all(&dir).map_err(|e| format!("删除会议记录失败: {e}"))?;
+    }
+    let orphan_root = meetings_dir.join(id);
+    if orphan_root.is_dir()
+        && !orphan_root.join("record.shionmeet").is_file()
+        && !orphan_root.join("record.json").is_file()
+    {
+        let _ = fs::remove_dir_all(&orphan_root);
     }
     Ok(())
 }
@@ -1539,6 +1689,110 @@ mod tests {
         assert_eq!(local_list[0].id, "20261212_100000");
         assert_eq!(cloud_list.len(), 1);
         assert_eq!(cloud_list[0].id, "20261213_140000");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vaulted_meetings_encrypt_and_migrate_wav_audio_including_orphan_root() {
+        fn write_demo_wav(path: &Path, samples: &[f32]) {
+            let mut w = StreamingWavWriter::create(path).unwrap();
+            w.write_f32_samples(samples).unwrap();
+            w.finalize().unwrap();
+        }
+
+        let base = temp_dir("vault_meeting_wavs");
+        let logs_dir = base.join("logs");
+        let meetings_dir = base.join("meetings");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&meetings_dir).unwrap();
+
+        // 1. Legacy meeting with plaintext record.json + mic.wav + sys.wav
+        let legacy_dir = meetings_dir.join("20261212_090000");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_samples: Vec<f32> = vec![0.1, -0.2, 0.35, -0.4];
+        write_demo_wav(&legacy_dir.join("mic.wav"), &legacy_samples);
+        write_demo_wav(&legacy_dir.join("sys.wav"), &legacy_samples);
+        let legacy_mic_bytes = fs::read(legacy_dir.join("mic.wav")).unwrap();
+        let mut legacy = MeetingRecord {
+            id: "20261212_090000".into(),
+            title: "旧版遗留录音".into(),
+            mode: MeetingMode::OnlineDual,
+            created_at: "2026-12-12 09:00".into(),
+            duration_sec: 12,
+            speaker_count: 1,
+            utterances: vec![],
+            summary_markdown: "ok".into(),
+            markdown_path: String::new(),
+        };
+        save_meeting_record(&meetings_dir, &mut legacy).unwrap();
+
+        // 2. Orphan root audio folder whose encrypted record lives under meetings/local/<id>/
+        let orphan_root_dir = meetings_dir.join("20261213_100000");
+        let orphan_scoped_dir = scoped_meetings_dir(&meetings_dir, crate::state::RecordScope::Local)
+            .join("20261213_100000");
+        fs::create_dir_all(&orphan_root_dir).unwrap();
+        fs::create_dir_all(&orphan_scoped_dir).unwrap();
+        write_demo_wav(&orphan_root_dir.join("mic.wav"), &legacy_samples);
+
+        let mut mgr = crate::vault::VaultManager::new();
+        mgr.setup_pin_with_meetings(&logs_dir, Some(&meetings_dir), "AA1122", "AA1122")
+            .unwrap();
+
+        let mut orphan_rec = MeetingRecord {
+            id: "20261213_100000".into(),
+            title: "跨目录录音迁移".into(),
+            mode: MeetingMode::OfflineMic,
+            created_at: "2026-12-13 10:00".into(),
+            duration_sec: 5,
+            speaker_count: 1,
+            utterances: vec![],
+            summary_markdown: "ok".into(),
+            markdown_path: String::new(),
+        };
+        save_meeting_record_vault(
+            &meetings_dir,
+            crate::state::RecordScope::Local,
+            &logs_dir,
+            &mut orphan_rec,
+        )
+        .unwrap();
+        write_demo_wav(&orphan_root_dir.join("mic.wav"), &legacy_samples);
+        let pk = crate::vault::load_public_key_if_initialized(&logs_dir)
+            .unwrap()
+            .unwrap();
+        migrate_plaintext_meetings_to_vault(&meetings_dir, &pk).unwrap();
+
+        // Plaintext WAVs must be gone everywhere and encrypted .shionwav must decrypt cleanly.
+        assert!(!legacy_dir.join("mic.wav").exists());
+        assert!(!legacy_dir.join("sys.wav").exists());
+        assert!(legacy_dir.join("mic.shionwav").is_file());
+        assert!(legacy_dir.join("sys.shionwav").is_file());
+        assert!(!orphan_root_dir.exists());
+        assert!(orphan_scoped_dir.join("mic.shionwav").is_file());
+
+        let dec_legacy = mgr
+            .decrypt_audio_file(&logs_dir, &legacy_dir.join("mic.shionwav"))
+            .unwrap();
+        assert_eq!(dec_legacy, legacy_mic_bytes);
+
+        // 3. New meeting recording while vault is locked must encrypt directly into scoped dest_dir
+        mgr.lock();
+        let new_dest = scoped_meetings_dir(&meetings_dir, crate::state::RecordScope::Cloud)
+            .join("20261214_010000");
+        fs::create_dir_all(&new_dest).unwrap();
+        let mic_tmp = new_dest.join("mic.wav");
+        write_demo_wav(&mic_tmp, &legacy_samples);
+        encrypt_meeting_audio_files_if_vault(&logs_dir, &new_dest, &mic_tmp, None).unwrap();
+        assert!(!mic_tmp.exists());
+        assert!(new_dest.join("mic.shionwav").is_file());
+
+        mgr.unlock(&logs_dir, "AA1122").unwrap();
+        assert_eq!(
+            mgr.decrypt_audio_file(&logs_dir, &new_dest.join("mic.shionwav"))
+                .unwrap(),
+            legacy_mic_bytes
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
