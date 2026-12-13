@@ -349,6 +349,8 @@ export interface SetupProgressEvent {
 export interface MacosPermissionStatus {
   is_macos: boolean;
   accessibility_trusted: boolean;
+  input_monitoring_granted: boolean;
+  hotkey_hook_active: boolean;
 }
 
 export interface VaultStatus {

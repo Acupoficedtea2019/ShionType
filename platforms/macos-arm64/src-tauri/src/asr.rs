@@ -341,7 +341,7 @@ pub fn preferred_asr_providers() -> Vec<&'static str> {
     }
     #[cfg(target_os = "macos")]
     {
-        vec!["coreml", "cpu"]
+        vec!["cpu"]
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -432,11 +432,12 @@ impl StreamingAsrEngine {
             if let Some(qpaths) = resolve_qwen3_asr_files(&dir, variant) {
                 let mut created = None;
                 let clean_hw = default_hotwords_csv.replace('\0', "");
-                let qwen3_providers: Vec<&'static str> = if cfg!(target_os = "windows") {
-                    vec!["cpu"]
-                } else {
-                    providers.clone()
-                };
+                let qwen3_providers: Vec<&'static str> =
+                    if cfg!(any(target_os = "windows", target_os = "macos")) {
+                        vec!["cpu"]
+                    } else {
+                        providers.clone()
+                    };
                 for &prov in &qwen3_providers {
                     let mut cfg = OfflineRecognizerConfig::default();
                     cfg.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {

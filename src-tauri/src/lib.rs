@@ -846,13 +846,17 @@ fn begin_listening_internal(
             .lock()
             .ok()
             .is_some_and(|g| g.is_some());
+    if !asr_ready_on_disk {
+        state.toggle_session_active.store(false, Ordering::SeqCst);
+        if let Ok(mut rt) = state.runtime.lock() {
+            rt.active_trigger_mode = None;
+        }
+        return Err("语音识别模型（ASR）未就绪，请先在「模型引擎」中下载或检查模型目录".to_string());
+    }
+
     let qwen3_hw_csv = asr::build_qwen3_hotwords_csv(&hotwords);
-    let (chunk_tx, chunk_rx) = if asr_ready_on_disk {
-        let (tx, rx) = mpsc::channel::<Vec<f32>>();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
+    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let (chunk_tx, chunk_rx) = (Some(tx), Some(rx));
 
     let recorder = match AudioRecorder::start(app.clone(), selected_mic, chunk_tx) {
         Ok(rec) => rec,
@@ -860,6 +864,11 @@ fn begin_listening_internal(
             state.toggle_session_active.store(false, Ordering::SeqCst);
             if let Ok(mut rt) = state.runtime.lock() {
                 rt.active_trigger_mode = None;
+            }
+            if cfg!(target_os = "macos") && !err.contains("麦克风") {
+                return Err(format!(
+                    "{err}（请检查 系统设置 → 隐私与安全性 → 麦克风 是否已放行 ShionType）"
+                ));
             }
             return Err(err);
         }
@@ -4960,6 +4969,8 @@ fn export_glossary_markdown(state: State<'_, AppState>) -> Result<String, String
 struct MacosPermissionStatus {
     is_macos: bool,
     accessibility_trusted: bool,
+    input_monitoring_granted: bool,
+    hotkey_hook_active: bool,
 }
 
 #[tauri::command]
@@ -4967,7 +4978,25 @@ fn check_macos_permissions() -> MacosPermissionStatus {
     MacosPermissionStatus {
         is_macos: cfg!(target_os = "macos"),
         accessibility_trusted: platform::is_accessibility_trusted(),
+        input_monitoring_granted: platform::is_input_monitoring_granted(),
+        hotkey_hook_active: platform::is_hotkey_hook_active(),
     }
+}
+
+fn report_listening_start_error(app: &AppHandle, err: String) {
+    let st = app.state::<AppState>();
+    let err_for_toast = err.clone();
+    if let Ok(mut rt) = st.runtime.lock() {
+        rt.last_error = Some(err);
+        rt.phase = AppPhase::Idle;
+        rt.active_trigger_mode = None;
+    }
+    emit_snapshot(app, &st);
+    schedule_overlay_toast_hide(
+        app,
+        serde_json::json!({ "kind": "error", "message": err_for_toast }),
+        2800,
+    );
 }
 
 #[tauri::command]
@@ -5779,8 +5808,8 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            let logs_dir = storage::resolve_logs_dir();
-            let meetings_dir = storage::resolve_meetings_dir();
+            let logs_dir = storage::resolve_logs_dir(&data_dir);
+            let meetings_dir = storage::resolve_meetings_dir(&data_dir);
             let today_log_path = storage::today_log_file_path(&logs_dir)
                 .to_string_lossy()
                 .to_string();
@@ -5962,7 +5991,11 @@ pub fn run() {
                     while let Ok(action) = hk_rx.recv() {
                         match action {
                             HotkeyAction::HoldDown => {
-                                let _ = begin_listening_internal(&hk_app, TriggerMode::Hold);
+                                if let Err(err) =
+                                    begin_listening_internal(&hk_app, TriggerMode::Hold)
+                                {
+                                    report_listening_start_error(&hk_app, err);
+                                }
                             }
                             HotkeyAction::HoldUp => {
                                 let _ = finish_listening_internal(&hk_app, true);
@@ -5971,8 +6004,10 @@ pub fn run() {
                                 let st = hk_app.state::<AppState>();
                                 if st.toggle_session_active.swap(false, Ordering::SeqCst) {
                                     let _ = finish_listening_internal(&hk_app, true);
-                                } else {
-                                    let _ = begin_listening_internal(&hk_app, TriggerMode::Toggle);
+                                } else if let Err(err) =
+                                    begin_listening_internal(&hk_app, TriggerMode::Toggle)
+                                {
+                                    report_listening_start_error(&hk_app, err);
                                 }
                             }
                             HotkeyAction::ToggleConfirmEnd => {

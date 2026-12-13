@@ -13,7 +13,7 @@ pub fn drafts_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("drafts")
 }
 
-fn resolve_workspace_subdir(name: &str) -> PathBuf {
+fn resolve_workspace_subdir(name: &str, app_data_dir: Option<&Path>) -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("package.json").is_file() || cwd.join("docs").is_dir() {
             return cwd.join(name);
@@ -32,21 +32,32 @@ fn resolve_workspace_subdir(name: &str) -> PathBuf {
                     return ancestor.join(name);
                 }
             }
+            if cfg!(target_os = "macos")
+                || exe_dir.to_string_lossy().contains(".app/Contents/MacOS")
+            {
+                if let Some(data_dir) = app_data_dir {
+                    return data_dir.join(name);
+                }
+            }
             return exe_dir.join(name);
         }
+    }
+
+    if let Some(data_dir) = app_data_dir {
+        return data_dir.join(name);
     }
 
     PathBuf::from(name)
 }
 
-/// Resolve `<project_root>/logs` so daily conversion logs sit inside the workspace folder.
-pub fn resolve_logs_dir() -> PathBuf {
-    resolve_workspace_subdir("logs")
+/// Resolve `<project_root>/logs` (or writable `app_data_dir/logs` inside packaged macOS `.app`).
+pub fn resolve_logs_dir(app_data_dir: &Path) -> PathBuf {
+    resolve_workspace_subdir("logs", Some(app_data_dir))
 }
 
-/// Resolve `<project_root>/meetings` so recorded WAVs and meeting minutes sit inside the workspace folder.
-pub fn resolve_meetings_dir() -> PathBuf {
-    resolve_workspace_subdir("meetings")
+/// Resolve `<project_root>/meetings` (or writable `app_data_dir/meetings` inside packaged macOS `.app`).
+pub fn resolve_meetings_dir(app_data_dir: &Path) -> PathBuf {
+    resolve_workspace_subdir("meetings", Some(app_data_dir))
 }
 
 pub fn today_log_file_path(logs_dir: &Path) -> PathBuf {
@@ -764,5 +775,14 @@ mod tests {
         assert!(!disk_after.contains(secret), "legacy plaintext must be encrypted on load");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_logs_and_meetings_dir_returns_non_empty_paths() {
+        let fallback = PathBuf::from("shion_data_fallback");
+        let logs = resolve_logs_dir(&fallback);
+        let meetings = resolve_meetings_dir(&fallback);
+        assert!(logs.ends_with("logs"));
+        assert!(meetings.ends_with("meetings"));
     }
 }

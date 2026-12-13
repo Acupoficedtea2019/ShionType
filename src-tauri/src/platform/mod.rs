@@ -351,6 +351,28 @@ pub fn is_accessibility_trusted() -> bool {
     }
 }
 
+pub fn is_input_monitoring_granted() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::is_input_monitoring_granted();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn is_hotkey_hook_active() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return macos::is_hotkey_hook_active();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {

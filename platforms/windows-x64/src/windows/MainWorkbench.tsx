@@ -1659,38 +1659,74 @@ export function MainWorkbench({
                   />
                 </div>
 
-                {macPerm?.is_macos && !macPerm.accessibility_trusted && (
-                  <div className="wx-card">
-                    <div className="wx-row">
-                      <div className="wx-row-text">
-                        <div className="wx-row-title">{wt.voice.macPermTitle}</div>
-                        <div className="wx-row-desc">{wt.voice.macPermDesc}</div>
-                      </div>
-                      <div className="wx-row-actions">
-                        <button
-                          type="button"
-                          className="wx-btn primary"
-                          onClick={() =>
-                            void invoke("open_macos_privacy_settings", { kind: "accessibility" })
-                          }
-                        >
-                          {wt.voice.macPermGrant}
-                        </button>
-                        <button
-                          type="button"
-                          className="wx-btn"
-                          onClick={() =>
-                            void invoke<MacosPermissionStatus>("check_macos_permissions").then(
-                              (p) => setMacPerm(p),
-                            )
-                          }
-                        >
-                          {wt.voice.macPermRecheck}
-                        </button>
+                {macPerm?.is_macos &&
+                  (!macPerm.accessibility_trusted ||
+                    !macPerm.input_monitoring_granted ||
+                    !macPerm.hotkey_hook_active) && (
+                    <div className="wx-card">
+                      <div className="wx-row">
+                        <div className="wx-row-text">
+                          <div className="wx-row-title">{wt.voice.macPermTitle}</div>
+                          <div className="wx-row-desc">{wt.voice.macPermDesc}</div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                            <span className={`wx-badge ${macPerm.accessibility_trusted ? "ok" : ""}`}>
+                              {msg.setup.macAccessibility}: {macPerm.accessibility_trusted ? "✓" : "✕"}
+                            </span>
+                            <span className={`wx-badge ${macPerm.input_monitoring_granted ? "ok" : ""}`}>
+                              {msg.setup.macInputMonitoring}: {macPerm.input_monitoring_granted ? "✓" : "✕"}
+                            </span>
+                            <span className={`wx-badge ${macPerm.hotkey_hook_active ? "ok" : ""}`}>
+                              {macPerm.hotkey_hook_active ? wt.voice.macPermHookActive : wt.voice.macPermHookPending}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="wx-row-actions">
+                          {!macPerm.accessibility_trusted && (
+                            <button
+                              type="button"
+                              className="wx-btn primary"
+                              onClick={() =>
+                                void invoke("open_macos_privacy_settings", { kind: "accessibility" })
+                              }
+                            >
+                              {wt.voice.macPermGrant}
+                            </button>
+                          )}
+                          {!macPerm.input_monitoring_granted && (
+                            <button
+                              type="button"
+                              className="wx-btn primary"
+                              onClick={() =>
+                                void invoke("open_macos_privacy_settings", { kind: "input" })
+                              }
+                            >
+                              {wt.voice.macPermInput}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={() =>
+                              void invoke("open_macos_privacy_settings", { kind: "mic" })
+                            }
+                          >
+                            {wt.voice.macPermMic}
+                          </button>
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={() =>
+                              void invoke<MacosPermissionStatus>("check_macos_permissions").then(
+                                (p) => setMacPerm(p),
+                              )
+                            }
+                          >
+                            {wt.voice.macPermRecheck}
+                          </button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
 
                 <div className="wx-card">
                   <div className="wx-row-compact">

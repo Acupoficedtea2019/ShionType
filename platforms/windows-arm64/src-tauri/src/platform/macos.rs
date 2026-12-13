@@ -16,6 +16,7 @@ const K_CG_HID_EVENT_TAP: u32 = 0;
 const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
 const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
@@ -104,11 +105,24 @@ extern "C" {
         user_info: *mut c_void,
     ) -> *mut c_void;
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopCommonModes: *const c_void;
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *mut c_void;
     fn CFStringCreateWithBytes(
         alloc: *const c_void,
         bytes: *const u8,
@@ -133,11 +147,14 @@ extern "C" {
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRun();
+    fn CFRunLoopStop(rl: *mut c_void);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     fn AXUIElementCreateSystemWide() -> *mut c_void;
     fn AXUIElementCopyAttributeValue(
         element: *mut c_void,
@@ -555,11 +572,48 @@ pub fn is_accessibility_trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+pub fn is_input_monitoring_granted() -> bool {
+    unsafe { CGPreflightListenEventAccess() }
+}
+
+pub fn is_hotkey_hook_active() -> bool {
+    HOTKEY_HOOK_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn prompt_accessibility_permission() -> bool {
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let dict = CFDictionaryCreate(
+            ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&kCFTypeDictionaryKeyCallBacks as *const u8).cast(),
+            (&kCFTypeDictionaryValueCallBacks as *const u8).cast(),
+        );
+        if dict.is_null() {
+            return AXIsProcessTrusted() != 0;
+        }
+        let trusted = AXIsProcessTrustedWithOptions(dict) != 0;
+        CFRelease(dict);
+        trusted
+    }
+}
+
 pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
     let target = match kind {
-        "input" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+        "input" => {
+            unsafe {
+                let _ = CGRequestListenEventAccess();
+            }
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        }
         "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
-        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+        _ => {
+            let _ = prompt_accessibility_permission();
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
     };
     Command::new("open")
         .arg(target)
@@ -921,6 +975,9 @@ struct HookSharedState {
 }
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
+static HOTKEY_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+#[allow(dead_code)]
+static HOTKEY_HOOK_LISTEN_ONLY: AtomicBool = AtomicBool::new(false);
 
 pub fn reset_hotkey_capture_state() {
     if let Some(shared) = HOOK_STATE.get() {
@@ -1192,32 +1249,100 @@ pub fn start_hotkey_hook(
         let mask = (1_u64 << K_CG_EVENT_KEY_DOWN)
             | (1_u64 << K_CG_EVENT_KEY_UP)
             | (1_u64 << K_CG_EVENT_FLAGS_CHANGED);
-        let tap = CGEventTapCreate(
-            K_CG_SESSION_EVENT_TAP,
-            K_CG_HEAD_INSERT_EVENT_TAP,
-            K_CG_EVENT_TAP_OPTION_DEFAULT,
-            mask,
-            cg_event_callback,
-            ptr::null_mut(),
-        );
-        if tap.is_null() {
-            eprintln!("warning: CGEventTapCreate failed; Accessibility / Input Monitoring permission may be required.");
-            return;
-        }
-        if let Some(shared) = HOOK_STATE.get() {
-            shared.tap_port.store(tap, Ordering::SeqCst);
-        }
-        let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
-        if source.is_null() {
+        let mut warned_missing_perm = false;
+
+        loop {
+            let mut is_listen_only = false;
+            let mut tap = CGEventTapCreate(
+                K_CG_SESSION_EVENT_TAP,
+                K_CG_HEAD_INSERT_EVENT_TAP,
+                K_CG_EVENT_TAP_OPTION_DEFAULT,
+                mask,
+                cg_event_callback,
+                ptr::null_mut(),
+            );
+            if tap.is_null() {
+                tap = CGEventTapCreate(
+                    K_CG_SESSION_EVENT_TAP,
+                    K_CG_HEAD_INSERT_EVENT_TAP,
+                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                    mask,
+                    cg_event_callback,
+                    ptr::null_mut(),
+                );
+                if !tap.is_null() {
+                    is_listen_only = true;
+                }
+            }
+
+            if tap.is_null() {
+                HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+                HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
+                if !warned_missing_perm {
+                    warned_missing_perm = true;
+                    eprintln!("warning: CGEventTapCreate failed; waiting for Accessibility / Input Monitoring permission and retrying every 2s.");
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+
+            warned_missing_perm = false;
+            if let Some(shared) = HOOK_STATE.get() {
+                shared.tap_port.store(tap, Ordering::SeqCst);
+            }
+            let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
+            if source.is_null() {
+                if let Some(shared) = HOOK_STATE.get() {
+                    shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
+                }
+                CFRelease(tap);
+                std::thread::sleep(Duration::from_secs(1));
+                continue;
+            }
+
+            let run_loop = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+            CGEventTapEnable(tap, true);
+            HOTKEY_HOOK_ACTIVE.store(true, Ordering::SeqCst);
+            HOTKEY_HOOK_LISTEN_ONLY.store(is_listen_only, Ordering::SeqCst);
+
+            let stop_watcher = Arc::new(AtomicBool::new(false));
+            let watcher_handle = if is_listen_only {
+                let stop_flag = Arc::clone(&stop_watcher);
+                let rl_addr = run_loop as usize;
+                Some(std::thread::spawn(move || {
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(2));
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        unsafe {
+                            if AXIsProcessTrusted() != 0 {
+                                CFRunLoopStop(rl_addr as *mut c_void);
+                                break;
+                            }
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
+
+            CFRunLoopRun();
+
+            stop_watcher.store(true, Ordering::SeqCst);
+            if let Some(handle) = watcher_handle {
+                let _ = handle.join();
+            }
+            HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+            HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
+            if let Some(shared) = HOOK_STATE.get() {
+                shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
+            }
+            CFRelease(source);
             CFRelease(tap);
-            return;
+            std::thread::sleep(Duration::from_millis(250));
         }
-        let run_loop = CFRunLoopGetCurrent();
-        CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-        CGEventTapEnable(tap, true);
-        CFRunLoopRun();
-        CFRelease(source);
-        CFRelease(tap);
     });
 }
 
