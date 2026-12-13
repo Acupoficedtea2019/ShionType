@@ -326,6 +326,7 @@ export function MainWorkbench({
   const [draftWeatherCity, setDraftWeatherCity] = useState<string>("");
   const [busyWeather, setBusyWeather] = useState<boolean>(false);
   const [macPerm, setMacPerm] = useState<MacosPermissionStatus | null>(null);
+  const [manualPending, setManualPending] = useState<boolean>(false);
 
   const [recordingTarget, setRecordingTarget] = useState<RecordTarget | null>(null);
   const [recordingPreview, setRecordingPreview] = useState<string[]>([]);
@@ -1807,8 +1808,10 @@ export function MainWorkbench({
                       <button
                         type="button"
                         className={`wx-btn ${snapshot?.phase === "listening" ? "danger" : "primary"}`}
-                        disabled={snapshot?.phase === "polishing"}
+                        disabled={manualPending || snapshot?.phase === "polishing"}
                         onClick={() => {
+                          if (manualPending) return;
+                          setManualPending(true);
                           void invoke<AppSnapshot>("toggle_manual_listening")
                             .then((nextSnap) => {
                               setSnapshot(nextSnap);
@@ -1817,6 +1820,9 @@ export function MainWorkbench({
                             .catch((err) => {
                               showToast(String(err));
                               if (IS_MAC) void refreshMacPerm();
+                            })
+                            .finally(() => {
+                              setManualPending(false);
                             });
                         }}
                       >
@@ -1826,6 +1832,29 @@ export function MainWorkbench({
                             ? wt.voice.manualPolishingBtn
                             : wt.voice.manualStartBtn}
                       </button>
+                      {snapshot?.phase === "polishing" && (
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          disabled={manualPending}
+                          onClick={() => {
+                            if (manualPending) return;
+                            setManualPending(true);
+                            void invoke<AppSnapshot>("cancel_listening")
+                              .then((nextSnap) => {
+                                setSnapshot(nextSnap);
+                              })
+                              .catch((err) => {
+                                showToast(String(err));
+                              })
+                              .finally(() => {
+                                setManualPending(false);
+                              });
+                          }}
+                        >
+                          {wt.voice.manualCancelBtn}
+                        </button>
+                      )}
                     </div>
                   </div>
 

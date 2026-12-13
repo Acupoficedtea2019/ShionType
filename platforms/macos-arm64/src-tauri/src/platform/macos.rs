@@ -530,6 +530,75 @@ pub fn get_foreground_window_context() -> Option<String> {
     }
 }
 
+pub fn has_editable_focus() -> bool {
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return false;
+        }
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return true;
+        }
+
+        let focused_app = ax_copy_attr(system, "AXFocusedApplication");
+        let app_name = if !focused_app.is_null() {
+            let t = ax_copy_attr(focused_app, "AXTitle");
+            let res = cfstring_to_rust(t);
+            if !t.is_null() {
+                CFRelease(t);
+            }
+            CFRelease(focused_app);
+            res
+        } else {
+            None
+        };
+
+        let focused_el = ax_copy_attr(system, "AXFocusedUIElement");
+        let role = if !focused_el.is_null() {
+            let r = ax_copy_attr(focused_el, "AXRole");
+            let res = cfstring_to_rust(r);
+            if !r.is_null() {
+                CFRelease(r);
+            }
+            CFRelease(focused_el);
+            res
+        } else {
+            None
+        };
+
+        CFRelease(system);
+
+        let is_self_app = app_name.as_deref().is_some_and(|n| {
+            let lower = n.trim().to_ascii_lowercase();
+            lower == "shiontype" || lower == "shion-type"
+        });
+        if is_self_app {
+            return matches!(
+                role.as_deref(),
+                Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox")
+            );
+        }
+
+        if let Some(r) = role.as_deref() {
+            if matches!(
+                r,
+                "AXButton"
+                    | "AXMenuItem"
+                    | "AXMenu"
+                    | "AXToolbar"
+                    | "AXCheckBox"
+                    | "AXRadioButton"
+                    | "AXPopUpButton"
+                    | "AXTabGroup"
+                    | "AXWindow"
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 fn macos_launch_agent_plist_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(

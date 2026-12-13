@@ -7,17 +7,59 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+fn is_loopback_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if host_port.starts_with("[::1]") {
+        return true;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .build()
                 .map_err(|e| format!("HTTP client init failed: {e}"))
         })
         .as_ref()
         .map_err(|e| e.clone())
+}
+
+fn local_http_client() -> Result<&'static reqwest::Client, String> {
+    static LOCAL_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    LOCAL_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .build()
+                .map_err(|e| format!("Local HTTP client init failed: {e}"))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
+
+fn http_client_for_url(base_url: &str, is_cloud: bool) -> Result<&'static reqwest::Client, String> {
+    if !is_cloud || is_loopback_url(base_url) {
+        local_http_client()
+    } else {
+        shared_http_client()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1120,7 +1162,7 @@ pub fn try_fast_path_quick_clean(
 pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
     let clean_base = base_url.trim_end_matches('/');
     let url = format!("{clean_base}/health");
-    let client = match shared_http_client() {
+    let client = match http_client_for_url(base_url, false) {
         Ok(c) => c,
         Err(e) => {
             return LlmHealthStatus {
@@ -1232,7 +1274,7 @@ async fn send_single_endpoint_completion(
     cancel_notify: Option<&Arc<Notify>>,
     json_object_mode: bool,
 ) -> Result<(String, u64), String> {
-    let client = shared_http_client()?;
+    let client = http_client_for_url(base_url, is_cloud)?;
     let started = Instant::now();
 
     let svc_label = if is_cloud {
@@ -1333,14 +1375,18 @@ async fn send_single_endpoint_completion(
 
     let resp = success_resp.ok_or_else(|| format!("{svc_label}未返回有效响应"))?;
 
+    let body_read_timeout = Duration::from_secs(timeout_secs.max(5));
     let body_text = if let Some(notify) = cancel_notify {
         tokio::select! {
             _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
-            b = resp.text() => b.map_err(|e| format!("读取模型响应失败: {e}"))?,
+            b = tokio::time::timeout(body_read_timeout, resp.text()) => b
+                .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
+                .map_err(|e| format!("读取模型响应失败: {e}"))?,
         }
     } else {
-        resp.text()
+        tokio::time::timeout(body_read_timeout, resp.text())
             .await
+            .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
             .map_err(|e| format!("读取模型响应失败: {e}"))?
     };
 
@@ -1642,13 +1688,25 @@ pub async fn polish_text_via_endpoint_with_memory(
         facts_opt,
         trimmed,
     );
-    let timeout = if endpoint.is_cloud { 35 } else { 45 };
+    let input_chars = trimmed.chars().count() as u32;
+    let max_tokens = if effective_template == PolishTemplate::QuickClean {
+        Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024))
+    } else {
+        Some((input_chars.saturating_mul(3) + 256).clamp(512, 2048))
+    };
+    let timeout = if effective_template == PolishTemplate::QuickClean {
+        if endpoint.is_cloud { 25 } else { 18 }
+    } else if endpoint.is_cloud {
+        35
+    } else {
+        30
+    };
     let (mut cleaned_text, mut duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_content,
         0.15,
-        None,
+        max_tokens,
         timeout,
         None,
     )
@@ -1676,13 +1734,14 @@ pub async fn polish_text_via_endpoint_with_memory(
                 "<input>\n{trimmed}\n</input>\n<draft>\n{cleaned_text}\n</draft>\n<violations>\n{}\n</violations>",
                 report.format_violations()
             );
+            let repair_max_tokens = Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024));
             let repaired_res = send_completion_via_endpoint(
                 endpoint,
                 repair_prompt,
                 &repair_user,
                 0.0,
-                None,
-                if endpoint.is_cloud { 20 } else { 25 },
+                repair_max_tokens,
+                if endpoint.is_cloud { 15 } else { 12 },
                 None,
             )
             .await;
@@ -1855,13 +1914,15 @@ pub async fn apply_voice_transform_via_endpoint(
 
     let system_prompt = build_voice_transform_system_prompt(&cmd.kind, hotwords);
     let user_content = format_user_message_with_app(None, app_context, trimmed);
-    let timeout = if endpoint.is_cloud { 35 } else { 45 };
+    let transform_max_tokens =
+        Some(((trimmed.chars().count() as u32).saturating_mul(3) + 256).clamp(256, 2048));
+    let timeout = if endpoint.is_cloud { 25 } else { 20 };
     let (cleaned_raw, duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_content,
         0.2,
-        None,
+        transform_max_tokens,
         timeout,
         None,
     )
@@ -2517,5 +2578,14 @@ mod tests {
             resolve_effective_template(PolishTemplate::FormalReport, "好", None),
             PolishTemplate::FormalReport
         );
+    }
+
+    #[test]
+    fn loopback_url_detection_handles_local_and_cloud_hosts() {
+        assert!(is_loopback_url("http://127.0.0.1:18080"));
+        assert!(is_loopback_url("http://localhost:18080/v1"));
+        assert!(is_loopback_url("http://[::1]:18080"));
+        assert!(!is_loopback_url("https://api.deepseek.com"));
+        assert!(!is_loopback_url("https://127.0.0.1.example.com/v1"));
     }
 }

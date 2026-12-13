@@ -42,6 +42,8 @@ fn shared_whisper_client() -> Result<&'static reqwest::Client, String> {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(3))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .build()
                 .map_err(|e| format!("Whisper HTTP client init failed: {e}"))

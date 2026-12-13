@@ -451,6 +451,10 @@ async fn commit_quick_segment(
         emit_snapshot(&app, &state);
     }
 
+    let commit_started = Instant::now();
+    let diag_data_dir = state.data_dir.clone();
+    let mut local_fallback_notice: Option<String> = None;
+
     let prev_ctx = if prev_ctx_str.is_empty() {
         None
     } else {
@@ -631,7 +635,28 @@ async fn commit_quick_segment(
                     }
                 }
             }
-            Err(err) => SegmentOutcome::Err(err),
+            Err(err) => {
+                if !endpoint.is_cloud {
+                    let fallback_text = match punctuation_style {
+                        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&pre_corrected),
+                        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&pre_corrected),
+                        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => pre_corrected.clone(),
+                    };
+                    let short_err: String = err.chars().take(42).collect();
+                    local_fallback_notice = Some(format!(
+                        "本地模型整理超时或不可用，已直接输出识别结果：{err}"
+                    ));
+                    SegmentOutcome::Ok {
+                        cleaned: fallback_text,
+                        duration_ms: Some(0),
+                        model_used: "ASR 直出（本地整理降级）".to_string(),
+                        template_label: format!("降级直出 · {short_err}"),
+                        snippet_used: false,
+                    }
+                } else {
+                    SegmentOutcome::Err(err)
+                }
+            }
         }
     };
 
@@ -651,38 +676,41 @@ async fn commit_quick_segment(
                 let text_to_commit = cleaned.clone();
                 let typed_draft = typed_in_dialog.clone();
                 let sleep_ms = if finish_session { 35 } else { 15 };
-                match tauri::async_runtime::spawn_blocking(move || -> Result<(&'static str, bool), String> {
-                    std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                    if inline_override && !typed_draft.is_empty() {
-                        match platform::replace_inline_draft_with_final(
-                            &typed_draft,
-                            &text_to_commit,
-                            initial_hwnd,
-                            use_unicode,
-                            delay_ms,
-                        ) {
-                            Ok(method) => Ok((method, false)),
-                            Err(_) => {
-                                platform::copy_text_to_clipboard(&text_to_commit)?;
-                                Ok(("光标变动 · 已复制到剪贴板", true))
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    tauri::async_runtime::spawn_blocking(move || -> Result<(&'static str, bool), String> {
+                        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                        if inline_override && !typed_draft.is_empty() {
+                            match platform::replace_inline_draft_with_final(
+                                &typed_draft,
+                                &text_to_commit,
+                                initial_hwnd,
+                                use_unicode,
+                                delay_ms,
+                            ) {
+                                Ok(method) => Ok((method, false)),
+                                Err(_) => {
+                                    platform::copy_text_to_clipboard(&text_to_commit)?;
+                                    Ok(("光标变动 · 已复制到剪贴板", true))
+                                }
+                            }
+                        } else if !platform::has_editable_focus() {
+                            platform::copy_text_to_clipboard(&text_to_commit)?;
+                            Ok(("无输入框 · 已复制到剪贴板", true))
+                        } else {
+                            match platform::inject_text_streaming(&text_to_commit, use_unicode, delay_ms) {
+                                Ok(method) => Ok((method, false)),
+                                Err(_) => {
+                                    platform::copy_text_to_clipboard(&text_to_commit)?;
+                                    Ok(("上屏受阻 · 已复制到剪贴板", true))
+                                }
                             }
                         }
-                    } else if !platform::has_editable_focus() {
-                        platform::copy_text_to_clipboard(&text_to_commit)?;
-                        Ok(("无输入框 · 已复制到剪贴板", true))
-                    } else {
-                        match platform::inject_text_streaming(&text_to_commit, use_unicode, delay_ms) {
-                            Ok(method) => Ok((method, false)),
-                            Err(_) => {
-                                platform::copy_text_to_clipboard(&text_to_commit)?;
-                                Ok(("上屏受阻 · 已复制到剪贴板", true))
-                            }
-                        }
-                    }
-                })
+                    }),
+                )
                 .await
                 {
-                    Ok(Ok((method, is_fallback))) => {
+                    Ok(Ok(Ok((method, is_fallback)))) => {
                         copied_fallback = is_fallback;
                         if snippet_used {
                             format!("口令展开 · {method}")
@@ -690,13 +718,16 @@ async fn commit_quick_segment(
                             method.to_string()
                         }
                     }
-                    Ok(Err(e)) => format!("上屏失败: {e}"),
-                    Err(e) => format!("上屏任务异常: {e}"),
+                    Ok(Ok(Err(e))) => format!("上屏失败: {e}"),
+                    Ok(Err(e)) => format!("上屏任务异常: {e}"),
+                    Err(_) => "上屏超时".to_string(),
                 }
             };
 
             let st = app.state::<AppState>();
             let updated_ctx = push_valid_context(&st, &cleaned, initial_hwnd);
+            let cleaned_chars = cleaned.chars().count();
+            let delivery_for_log = delivery.clone();
             let log_entry = ConversionLogEntry {
                 mode_label: mode_label.to_string(),
                 template_label,
@@ -718,10 +749,21 @@ async fn commit_quick_segment(
                 st.record_today_entry(log_scope, stored);
             }
 
+            append_startup_diag(
+                &diag_data_dir,
+                &format!(
+                    "commit_quick_segment ok: total_ms={} llm_ms={:?} cleaned_chars={} delivery={}",
+                    commit_started.elapsed().as_millis(),
+                    duration_ms,
+                    cleaned_chars,
+                    delivery_for_log,
+                ),
+            );
+
             if let Ok(mut rt) = st.runtime.lock() {
                 rt.polished_text = cleaned;
                 rt.last_duration_ms = duration_ms;
-                rt.last_error = None;
+                rt.last_error = local_fallback_notice;
                 rt.context_preview = updated_ctx;
                 if finish_session {
                     rt.phase = AppPhase::Idle;
@@ -1319,6 +1361,18 @@ fn finish_listening_internal(
         });
     }
 
+    let (mode, inline_override, active_trigger) = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        (
+            rt.config.mode,
+            rt.config.inline_override_experimental,
+            rt.active_trigger_mode,
+        )
+    };
+
     let result = match recorder {
         Some(rec) => rec.stop(),
         None => AudioStopResult {
@@ -1328,12 +1382,15 @@ fn finish_listening_internal(
         },
     };
 
-    if auto_polish_and_paste {
+    if auto_polish_and_paste
+        && mode == InputMode::Quick
+        && active_trigger != Some(TriggerMode::Toggle)
+    {
         let should_mark_polishing = state
             .runtime
             .lock()
             .map(|mut rt| {
-                if rt.config.mode == InputMode::Quick && rt.phase == AppPhase::Listening {
+                if rt.phase == AppPhase::Listening {
                     rt.phase = AppPhase::Polishing;
                     true
                 } else {
@@ -1344,6 +1401,74 @@ fn finish_listening_internal(
         if should_mark_polishing {
             emit_snapshot(app, &state);
         }
+    }
+
+    if mode == InputMode::Quick && auto_polish_and_paste {
+        let app_clone = app.clone();
+        let diag_dir = state.data_dir.clone();
+        tauri::async_runtime::spawn(async move {
+            let join_started = Instant::now();
+            let finish = match worker {
+                Some(h) => tauri::async_runtime::spawn_blocking(move || h.join().ok())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(WorkerFinish {
+                        final_raw_text: String::new(),
+                        typed_in_dialog: String::new(),
+                        initial_hwnd: 0,
+                        initial_app_context: None,
+                    }),
+                None => WorkerFinish {
+                    final_raw_text: String::new(),
+                    typed_in_dialog: String::new(),
+                    initial_hwnd: 0,
+                    initial_app_context: None,
+                },
+            };
+            let asr_join_ms = join_started.elapsed().as_millis();
+
+            if finish.typed_in_dialog == "__TOGGLE_HANDLED__" {
+                return;
+            }
+
+            append_startup_diag(
+                &diag_dir,
+                &format!(
+                    "asr_finish: asr_join_ms={} raw_chars={} duration_ms={} samples={} max_peak={:.4}",
+                    asr_join_ms,
+                    finish.final_raw_text.chars().count(),
+                    result.duration_ms,
+                    result.sample_count,
+                    result.max_peak,
+                ),
+            );
+
+            if finish.final_raw_text.trim().is_empty()
+                && result.duration_ms >= 650
+                && (result.sample_count == 0 || result.max_peak <= 0.0001)
+            {
+                report_listening_start_error(
+                    &app_clone,
+                    "麦克风未采集到有效声音信号，请检查 macOS 麦克风权限或在「语音输入 → 麦克风」中切换输入设备".to_string(),
+                );
+                return;
+            }
+
+            commit_quick_segment(
+                app_clone,
+                finish.final_raw_text,
+                finish.typed_in_dialog,
+                finish.initial_hwnd,
+                finish.initial_app_context,
+                inline_override,
+                "按住说话",
+                true,
+            )
+            .await;
+        });
+
+        return Ok(result);
     }
 
     let finish = worker
@@ -1359,59 +1484,19 @@ fn finish_listening_internal(
         return Ok(result);
     }
 
-    let (mode, inline_override) = {
-        let rt = state
-            .runtime
-            .lock()
-            .map_err(|_| "runtime state lock poisoned".to_string())?;
-        (rt.config.mode, rt.config.inline_override_experimental)
-    };
-
-    if mode == InputMode::Quick
-        && auto_polish_and_paste
-        && finish.final_raw_text.trim().is_empty()
-        && result.duration_ms >= 650
-        && (result.sample_count == 0 || result.max_peak <= 0.0001)
-    {
-        report_listening_start_error(
-            app,
-            "麦克风未采集到有效声音信号，请检查 macOS 麦克风权限或在「语音输入 → 麦克风」中切换输入设备".to_string(),
-        );
-        return Ok(result);
-    }
-
-    if mode != InputMode::Quick || !auto_polish_and_paste {
-        if let Ok(mut rt) = state.runtime.lock() {
-            if !finish.final_raw_text.is_empty() {
-                rt.partial_text = finish.final_raw_text.clone();
-            }
-            rt.active_trigger_mode = None;
-            rt.phase = if mode == InputMode::Review {
-                AppPhase::Reviewing
-            } else {
-                AppPhase::Idle
-            };
+    if let Ok(mut rt) = state.runtime.lock() {
+        if !finish.final_raw_text.is_empty() {
+            rt.partial_text = finish.final_raw_text.clone();
         }
-        emit_snapshot(app, &state);
-        hide_overlay_win(app);
-        return Ok(result);
+        rt.active_trigger_mode = None;
+        rt.phase = if mode == InputMode::Review {
+            AppPhase::Reviewing
+        } else {
+            AppPhase::Idle
+        };
     }
-
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn(async move {
-        commit_quick_segment(
-            app_clone,
-            finish.final_raw_text,
-            finish.typed_in_dialog,
-            finish.initial_hwnd,
-            finish.initial_app_context,
-            inline_override,
-            "按住说话",
-            true,
-        )
-        .await;
-    });
-
+    emit_snapshot(app, &state);
+    hide_overlay_win(app);
     Ok(result)
 }
 
@@ -3666,63 +3751,103 @@ fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 }
 
 #[tauri::command]
-fn start_listening(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    let mode = {
-        let rt = state
-            .runtime
-            .lock()
-            .map_err(|_| "runtime state lock poisoned".to_string())?;
-        rt.config.mode
-    };
-    let trigger = match mode {
-        InputMode::Review => TriggerMode::Review,
-        InputMode::Quick => TriggerMode::Hold,
-    };
-    begin_listening_internal(&app, trigger)
+async fn start_listening(app: AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mode = {
+            let rt = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            rt.config.mode
+        };
+        let trigger = match mode {
+            InputMode::Review => TriggerMode::Review,
+            InputMode::Quick => TriggerMode::Hold,
+        };
+        begin_listening_internal(&app, trigger)
+    })
+    .await
+    .map_err(|e| format!("start listening task failed: {e}"))?
 }
 
 #[tauri::command]
-fn stop_listening(app: AppHandle, state: State<'_, AppState>) -> Result<AudioStopResult, String> {
-    let is_quick = {
-        let rt = state
-            .runtime
-            .lock()
-            .map_err(|_| "runtime state lock poisoned".to_string())?;
-        rt.config.mode == InputMode::Quick
-    };
-    finish_listening_internal(&app, is_quick)
+async fn stop_listening(app: AppHandle) -> Result<AudioStopResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let is_quick = {
+            let rt = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            rt.config.mode == InputMode::Quick
+        };
+        finish_listening_internal(&app, is_quick)
+    })
+    .await
+    .map_err(|e| format!("stop listening task failed: {e}"))?
 }
 
 #[tauri::command]
-fn toggle_manual_listening(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<AppSnapshot, String> {
-    let is_listening = state
-        .recorder
-        .lock()
-        .map_err(|_| "recorder lock poisoned".to_string())?
-        .is_some();
-    if is_listening {
-        let is_quick = state
-            .runtime
+async fn toggle_manual_listening(app: AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let is_listening = state
+            .recorder
             .lock()
-            .map(|rt| rt.config.mode == InputMode::Quick)
-            .unwrap_or(true);
-        finish_listening_internal(&app, is_quick)?;
-        let rt = state
-            .runtime
-            .lock()
-            .map_err(|_| "runtime state lock poisoned".to_string())?;
-        return Ok(rt.snapshot());
-    }
-    match begin_listening_internal(&app, TriggerMode::Hold) {
-        Ok(snap) => Ok(snap),
-        Err(err) => {
-            report_listening_start_error(&app, err.clone());
-            Err(err)
+            .map_err(|_| "recorder lock poisoned".to_string())?
+            .is_some();
+        if is_listening {
+            let is_quick = state
+                .runtime
+                .lock()
+                .map(|rt| rt.config.mode == InputMode::Quick)
+                .unwrap_or(true);
+            finish_listening_internal(&app, is_quick)?;
+            let rt = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            return Ok(rt.snapshot());
         }
-    }
+        let is_polishing = state
+            .runtime
+            .lock()
+            .map(|rt| rt.phase == AppPhase::Polishing)
+            .unwrap_or(false);
+        if is_polishing {
+            cancel_listening_internal(&app)?;
+            let rt = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            return Ok(rt.snapshot());
+        }
+        match begin_listening_internal(&app, TriggerMode::Hold) {
+            Ok(snap) => Ok(snap),
+            Err(err) => {
+                report_listening_start_error(&app, err.clone());
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("toggle manual listening task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn cancel_listening(app: AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cancel_listening_internal(&app)?;
+        let state = app.state::<AppState>();
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        Ok(rt.snapshot())
+    })
+    .await
+    .map_err(|e| format!("cancel listening task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -4928,27 +5053,41 @@ async fn install_qwen3_asr(
 }
 
 #[tauri::command]
-fn reload_asr_engine(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    let (asr_dir, asr_lang, asr_mode, hotwords) = {
-        let rt = state.runtime.lock().unwrap();
-        (
-            rt.config.asr_model_dir.clone(),
-            rt.config.asr_language.clone(),
-            rt.config.asr_engine_mode,
-            rt.config.hotwords.clone(),
-        )
-    };
-    {
-        let mut guard = state.asr_engine.lock().unwrap();
-        *guard = None;
-    }
-    let loaded = ensure_asr_loaded(&app, &asr_dir, &asr_lang, asr_mode, &hotwords).is_some();
-    let mut rt = state.runtime.lock().unwrap();
-    rt.asr_loaded = loaded;
-    let snap = rt.snapshot();
-    drop(rt);
-    emit_snapshot(&app, &state);
-    Ok(snap)
+async fn reload_asr_engine(app: AppHandle) -> Result<AppSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (asr_dir, asr_lang, asr_mode, hotwords) = {
+            let rt = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            (
+                rt.config.asr_model_dir.clone(),
+                rt.config.asr_language.clone(),
+                rt.config.asr_engine_mode,
+                rt.config.hotwords.clone(),
+            )
+        };
+        {
+            let mut guard = state
+                .asr_engine
+                .lock()
+                .map_err(|_| "asr lock poisoned".to_string())?;
+            *guard = None;
+        }
+        let loaded = ensure_asr_loaded(&app, &asr_dir, &asr_lang, asr_mode, &hotwords).is_some();
+        let mut rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        rt.asr_loaded = loaded;
+        let snap = rt.snapshot();
+        drop(rt);
+        emit_snapshot(&app, &state);
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("reload asr task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -6111,24 +6250,34 @@ pub fn run() {
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "toggle_dictation" => {
-                            let state = app.state::<AppState>();
-                            let is_listening = state
-                                .recorder
-                                .lock()
-                                .map(|g| g.is_some())
-                                .unwrap_or(false);
-                            if is_listening {
-                                let is_quick = state
+                            let app_tray = app.clone();
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let state = app_tray.state::<AppState>();
+                                let is_listening = state
+                                    .recorder
+                                    .lock()
+                                    .map(|g| g.is_some())
+                                    .unwrap_or(false);
+                                if is_listening {
+                                    let is_quick = state
+                                        .runtime
+                                        .lock()
+                                        .map(|rt| rt.config.mode == InputMode::Quick)
+                                        .unwrap_or(true);
+                                    let _ = finish_listening_internal(&app_tray, is_quick);
+                                } else if state
                                     .runtime
                                     .lock()
-                                    .map(|rt| rt.config.mode == InputMode::Quick)
-                                    .unwrap_or(true);
-                                let _ = finish_listening_internal(app, is_quick);
-                            } else if let Err(err) =
-                                begin_listening_internal(app, TriggerMode::Hold)
-                            {
-                                report_listening_start_error(app, err);
-                            }
+                                    .map(|rt| rt.phase == AppPhase::Polishing)
+                                    .unwrap_or(false)
+                                {
+                                    let _ = cancel_listening_internal(&app_tray);
+                                } else if let Err(err) =
+                                    begin_listening_internal(&app_tray, TriggerMode::Hold)
+                                {
+                                    report_listening_start_error(&app_tray, err);
+                                }
+                            });
                         }
                         "toggle_hotkeys" => {
                             let state = app.state::<AppState>();
@@ -6680,6 +6829,7 @@ pub fn run() {
             start_listening,
             stop_listening,
             toggle_manual_listening,
+            cancel_listening,
             append_draft_segment,
             polish_raw_text,
             paste_to_active_window,

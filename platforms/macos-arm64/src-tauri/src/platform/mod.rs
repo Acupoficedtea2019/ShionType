@@ -307,7 +307,11 @@ pub fn has_editable_focus() -> bool {
     {
         return windows::has_editable_focus();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        return macos::has_editable_focus();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         true
     }
