@@ -20,7 +20,7 @@
 
 ## Core Positioning
 
-ShionType is a **personal work review tool** built around everyday voice capture and structured reflection.
+ShionType is a voice input and speech recognition app powered by ASR models combined with local and cloud LLMs. It is also a **personal work review tool** built for daily productivity and reflection.
 
 Requirements you dictate while coding, quick status updates, fleeting ideas, and meeting discussions usually vanish as soon as they are spoken. ShionType captures what you say effortlessly and keeps every thread intact inside **History**—whether powered by a **local LLM** or a **cloud LLM**, it transcribes your daily speech into clean text and **organizes what you accomplished each day along a timeline**.
 
