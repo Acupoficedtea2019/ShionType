@@ -1020,12 +1020,12 @@ mod tests {
     #[test]
     fn parse_summary_repairs_unescaped_quotes_backslashes_and_punctuation() {
         let entries = sample_entries();
-        let malformed = r#"{"keywords":["同步输入中"，"盘点核对"],"overview":"修复 "同步输入中", 改为实时文字与路径 C:\Users\火花冰茶\Desktop\ShionType-Archive-Backup\ 问题。","projects":[{"name":"发货仓盘点","summary":"处理 "A", "B" 两个问题","actions":[{"detail":"打开 C:\Users\Desktop\", "timestamps":["09:15:30"],},]}],"misc_items":[{"detail":"日常算式记录" "timestamps":["14:20:05"]}]}"#;
+        let malformed = r#"{"keywords":["同步输入中"，"盘点核对"],"overview":"修复 "同步输入中", 改为实时文字与路径 C:\Users\demo\Desktop\ShionType-Archive-Backup\ 问题。","projects":[{"name":"发货仓盘点","summary":"处理 "A", "B" 两个问题","actions":[{"detail":"打开 C:\Users\Desktop\", "timestamps":["09:15:30"],},]}],"misc_items":[{"detail":"日常算式记录" "timestamps":["14:20:05"]}]}"#;
 
         let summary = parse_and_validate_summary(malformed, "2026-12-12", &entries).unwrap();
         assert_eq!(summary.keywords, vec!["同步输入中", "盘点核对"]);
         assert!(summary.overview.contains("\"同步输入中\""));
-        assert!(summary.overview.contains(r"C:\Users\火花冰茶\Desktop\ShionType-Archive-Backup\ 问题"));
+        assert!(summary.overview.contains(r"C:\Users\demo\Desktop\ShionType-Archive-Backup\ 问题"));
         assert_eq!(summary.projects.len(), 1);
         assert!(summary.projects[0].summary.contains(r#""A", "B""#));
         assert_eq!(summary.projects[0].actions.len(), 1);

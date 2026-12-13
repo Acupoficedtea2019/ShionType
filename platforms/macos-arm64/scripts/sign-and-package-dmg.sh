@@ -42,16 +42,16 @@ xattr -cr "$APP_PATH"
 sign_nested_macho() {
   local identity="$1"
   local use_runtime="$2"
-  local extra_flags=()
-  if [ "$use_runtime" = "1" ]; then
-    extra_flags=(--options runtime --timestamp)
-  fi
 
   # Sign nested dylibs/so/frameworks first, deepest paths first (portable BSD awk)
   while IFS= read -r f; do
     [ -n "$f" ] || continue
     if [[ "$f" == *.dylib ]] || [[ "$f" == *.so ]] || file "$f" | grep -q "Mach-O"; then
-      codesign --force "${extra_flags[@]}" --sign "$identity" "$f"
+      if [ "$use_runtime" = "1" ]; then
+        codesign --force --options runtime --timestamp --sign "$identity" "$f"
+      else
+        codesign --force --sign "$identity" "$f"
+      fi
     fi
   done < <(find "$APP_PATH/Contents" \( -path "*/Frameworks/*" -o -path "*/Resources/*" -o -path "*/Helpers/*" -o -path "*/PlugIns/*" \) -type f | awk '{print length($0) "\t" $0}' | sort -rn | cut -f2-)
 
@@ -60,7 +60,11 @@ sign_nested_macho() {
   main_bin="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist" 2>/dev/null || echo 'shion-type')"
   while IFS= read -r -d '' bin; do
     if [ "$(basename "$bin")" != "$main_bin" ]; then
-      codesign --force "${extra_flags[@]}" --sign "$identity" "$bin"
+      if [ "$use_runtime" = "1" ]; then
+        codesign --force --options runtime --timestamp --sign "$identity" "$bin"
+      else
+        codesign --force --sign "$identity" "$bin"
+      fi
     fi
   done < <(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f -print0)
 }

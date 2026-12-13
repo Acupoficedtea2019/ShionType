@@ -14,8 +14,10 @@ pub const LOCAL_AES_PREFIX: &str = "enc:local:v1:";
 
 const LOCAL_KDF_DOMAIN: &[u8] = b"shion-type-cloud-secret-local-v1";
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 const MACOS_KEYCHAIN_SERVICE: &str = "com.shiontype.desktop";
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 const MACOS_KEYCHAIN_ACCOUNT: &str = "cloud_api_key";
 
 pub fn is_encrypted_secret(value: &str) -> bool {
@@ -207,12 +209,15 @@ fn decrypt_windows_dpapi(rest_b64: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 fn save_macos_keychain(plaintext: &str) -> Result<(), String> {
     use std::process::Command;
     let output = Command::new("/usr/bin/security")
         .args([
             "add-generic-password",
             "-U",
+            "-T",
+            "/usr/bin/security",
             "-s",
             MACOS_KEYCHAIN_SERVICE,
             "-a",
@@ -253,6 +258,7 @@ fn load_macos_keychain() -> Result<String, String> {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(test, allow(dead_code))]
 fn delete_macos_keychain() {
     use std::process::Command;
     let _ = Command::new("/usr/bin/security")
@@ -281,11 +287,18 @@ pub fn encrypt_cloud_api_key(plaintext: &str) -> Result<String, String> {
         return encrypt_windows_dpapi(trimmed);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
-        if save_macos_keychain(trimmed).is_ok() {
+        if save_macos_keychain(trimmed).is_ok()
+            && load_macos_keychain().ok().as_deref() == Some(trimmed)
+        {
             return Ok(format!("{KEYCHAIN_PREFIX}{MACOS_KEYCHAIN_ACCOUNT}"));
         }
+        return encrypt_local_aes(trimmed);
+    }
+
+    #[cfg(all(target_os = "macos", test))]
+    {
         return encrypt_local_aes(trimmed);
     }
 
@@ -328,7 +341,7 @@ pub fn decrypt_cloud_api_key(stored: &str) -> Result<String, String> {
 }
 
 pub fn clear_stored_cloud_api_key() {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     {
         delete_macos_keychain();
     }

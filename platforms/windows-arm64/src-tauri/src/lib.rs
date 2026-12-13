@@ -5805,6 +5805,7 @@ pub fn run() {
             let hk_cfg_arc = Arc::clone(&state.hotkey_config);
             let capture_arc = Arc::clone(&state.hotkey_capture_mode);
             let toggle_active_arc = Arc::clone(&state.toggle_session_active);
+            #[cfg(target_os = "windows")]
             let ui_ready_arc = Arc::clone(&state.ui_ready);
             let diag_data_dir = state.data_dir.clone();
             let startup_logs_dir = state.logs_dir.clone();
