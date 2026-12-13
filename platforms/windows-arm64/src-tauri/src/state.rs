@@ -585,6 +585,8 @@ pub struct AppSnapshot {
     pub weather_preview: Option<String>,
     pub setup_required: bool,
     pub meeting: MeetingLiveState,
+    pub cloud_api_key_encrypted: bool,
+    pub cloud_api_key_masked: String,
 }
 
 #[derive(Debug, Clone)]
@@ -643,10 +645,17 @@ impl RuntimeState {
     }
 
     pub fn snapshot(&self) -> AppSnapshot {
+        let mut masked_cfg = self.config.clone();
+        let raw_key = masked_cfg.cloud_api.api_key.trim().to_string();
+        let has_cloud_key = !raw_key.is_empty();
+        let masked_preview = crate::secrets::mask_api_key_for_display(&raw_key);
+        if has_cloud_key {
+            masked_cfg.cloud_api.api_key = crate::secrets::MASKED_KEY_SENTINEL.to_string();
+        }
         AppSnapshot {
             phase: self.phase,
             active_trigger_mode: self.active_trigger_mode,
-            config: self.config.clone(),
+            config: masked_cfg,
             partial_text: self.partial_text.clone(),
             polished_text: self.polished_text.clone(),
             last_duration_ms: self.last_duration_ms,
@@ -663,6 +672,8 @@ impl RuntimeState {
             weather_preview: self.weather_preview.clone(),
             setup_required: self.setup_required,
             meeting: self.meeting.clone(),
+            cloud_api_key_encrypted: has_cloud_key,
+            cloud_api_key_masked: masked_preview,
         }
     }
 }
@@ -706,6 +717,8 @@ pub struct AppState {
     pub qwen3_asr_download_cancel: Arc<AtomicBool>,
     pub qwen3_asr_download_running: Arc<AtomicBool>,
     pub vault: Mutex<crate::vault::VaultManager>,
+    pub personal_memory_local: Mutex<crate::personal_memory::PersonalMemoryStore>,
+    pub personal_memory_cloud: Mutex<crate::personal_memory::PersonalMemoryStore>,
     pub today_plain_buffer: Mutex<TodayPlainBuffers>,
     pub last_user_activity_epoch_ms: Arc<AtomicU64>,
     pub idle_cancel_notify: Arc<tokio::sync::Notify>,
@@ -751,6 +764,8 @@ impl AppState {
             qwen3_asr_download_cancel: Arc::new(AtomicBool::new(false)),
             qwen3_asr_download_running: Arc::new(AtomicBool::new(false)),
             vault: Mutex::new(crate::vault::VaultManager::new()),
+            personal_memory_local: Mutex::new(crate::personal_memory::PersonalMemoryStore::default()),
+            personal_memory_cloud: Mutex::new(crate::personal_memory::PersonalMemoryStore::default()),
             today_plain_buffer: Mutex::new(TodayPlainBuffers {
                 local: (today.clone(), Vec::new()),
                 cloud: (today, Vec::new()),
@@ -811,6 +826,70 @@ impl AppState {
                     Vec::new()
                 }
             })
+            .unwrap_or_default()
+    }
+
+    pub fn update_today_buffer_entry(
+        &self,
+        scope: RecordScope,
+        date: &str,
+        entry_id: &str,
+        new_polished_text: &str,
+    ) {
+        if let Ok(mut bufs) = self.today_plain_buffer.lock() {
+            let slot = match scope {
+                RecordScope::Local => &mut bufs.local,
+                RecordScope::Cloud => &mut bufs.cloud,
+            };
+            if slot.0 == date {
+                if let Some(item) = slot.1.iter_mut().find(|e| e.id == entry_id) {
+                    item.polished_text = new_polished_text.to_string();
+                    item.edited = true;
+                }
+            }
+        }
+    }
+
+    pub fn hydrate_personal_memories_locked(&self, vault: &crate::vault::VaultManager) {
+        for scope in [RecordScope::Local, RecordScope::Cloud] {
+            let loaded = vault
+                .load_memory_decrypted_scoped(&self.logs_dir, scope)
+                .ok()
+                .flatten()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<crate::personal_memory::PersonalMemoryStore>(&bytes).ok()
+                })
+                .unwrap_or_default();
+            let target = match scope {
+                RecordScope::Local => &self.personal_memory_local,
+                RecordScope::Cloud => &self.personal_memory_cloud,
+            };
+            if let Ok(mut guard) = target.lock() {
+                *guard = loaded;
+            }
+        }
+    }
+
+    pub fn clear_in_memory_personal_memories(&self) {
+        if let Ok(mut g) = self.personal_memory_local.lock() {
+            *g = crate::personal_memory::PersonalMemoryStore::default();
+        }
+        if let Ok(mut g) = self.personal_memory_cloud.lock() {
+            *g = crate::personal_memory::PersonalMemoryStore::default();
+        }
+    }
+
+    pub fn snapshot_personal_memory(
+        &self,
+        scope: RecordScope,
+    ) -> crate::personal_memory::PersonalMemoryStore {
+        let target = match scope {
+            RecordScope::Local => &self.personal_memory_local,
+            RecordScope::Cloud => &self.personal_memory_cloud,
+        };
+        target
+            .lock()
+            .map(|g| g.clone())
             .unwrap_or_default()
     }
 }

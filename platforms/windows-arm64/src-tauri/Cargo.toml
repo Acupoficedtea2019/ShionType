@@ -1,6 +1,6 @@
 [package]
 name = "shion-type"
-version = "0.9.5"
+version = "0.9.6"
 description = "Offline-first low-latency AI voice input & dictation workbench"
 authors = ["ShionType Contributors"]
 edition = "2021"
@@ -49,7 +49,9 @@ windows = { version = "0.58", features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Memory",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",

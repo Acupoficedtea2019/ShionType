@@ -577,7 +577,10 @@ export function SetupWizard({
 
                       <div>
                         <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-                          {t.cloudApiKeyLabel}
+                          {t.cloudApiKeyLabel} ·{" "}
+                          <span style={{ color: "#0f766e", fontWeight: 500 }}>
+                            OS-Encrypted Storage (DPAPI / Keychain)
+                          </span>
                         </div>
                         <div style={{ display: "flex", gap: 8 }}>
                           <input

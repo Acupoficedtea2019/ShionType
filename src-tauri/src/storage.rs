@@ -54,7 +54,7 @@ pub fn today_log_file_path(logs_dir: &Path) -> PathBuf {
     logs_dir.join(format!("{date_str}.md"))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ConversionLogEntry {
     pub mode_label: String,
     pub template_label: String,
@@ -63,6 +63,7 @@ pub struct ConversionLogEntry {
     pub raw_text: String,
     pub polished_text: String,
     pub delivery_status: String,
+    pub app_context: String,
 }
 
 pub fn append_daily_markdown_log(
@@ -95,9 +96,15 @@ pub fn append_daily_markdown_log(
         .map(|ms| format!("{ms} ms"))
         .unwrap_or_else(|| "-".to_string());
 
+    let app_line = if entry.app_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!("- **应用上下文**：{}\n", entry.app_context.replace('\n', " "))
+    };
+
     writeln!(
         file,
-        "## {time_str} · {} ({} · {} · {})\n- **原始转写**：{}\n- **整理结果**：{}\n- **状态**：{}\n\n---",
+        "## {time_str} · {} ({} · {} · {})\n- **原始转写**：{}\n- **整理结果**：{}\n{app_line}- **状态**：{}\n\n---",
         entry.mode_label,
         entry.template_label,
         entry.model,
@@ -118,17 +125,39 @@ pub fn read_today_log(logs_dir: &Path) -> String {
 
 pub fn load_config(data_dir: &Path) -> AppConfig {
     let path = config_path(data_dir);
-    match fs::read_to_string(&path) {
+    let mut cfg = match fs::read_to_string(&path) {
         Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
+        Err(_) => return AppConfig::default(),
+    };
+    let stored_key = cfg.cloud_api.api_key.trim().to_string();
+    if !stored_key.is_empty() {
+        if crate::secrets::is_encrypted_secret(&stored_key) {
+            match crate::secrets::decrypt_cloud_api_key(&stored_key) {
+                Ok(plain) => cfg.cloud_api.api_key = plain,
+                Err(_) => cfg.cloud_api.api_key.clear(),
+            }
+        } else {
+            // Migrate legacy plaintext API key on disk immediately to encrypted form.
+            cfg.cloud_api.api_key = stored_key;
+            let _ = save_config(data_dir, &cfg);
+        }
     }
+    cfg
 }
 
 pub fn save_config(data_dir: &Path, config: &AppConfig) -> Result<(), String> {
     fs::create_dir_all(data_dir).map_err(|e| format!("create data dir failed: {e}"))?;
     let path = config_path(data_dir);
-    let json =
-        serde_json::to_string_pretty(config).map_err(|e| format!("serialize config failed: {e}"))?;
+    let mut to_store = config.clone();
+    let raw_key = to_store.cloud_api.api_key.trim().to_string();
+    if raw_key.is_empty() {
+        crate::secrets::clear_stored_cloud_api_key();
+        to_store.cloud_api.api_key.clear();
+    } else {
+        to_store.cloud_api.api_key = crate::secrets::encrypt_cloud_api_key(&raw_key)?;
+    }
+    let json = serde_json::to_string_pretty(&to_store)
+        .map_err(|e| format!("serialize config failed: {e}"))?;
     fs::write(path, json).map_err(|e| format!("write config failed: {e}"))
 }
 
@@ -602,6 +631,7 @@ mod tests {
             raw_text: "那个明天开会".to_string(),
             polished_text: "明天开会。".to_string(),
             delivery_status: "Unicode 流式直打".to_string(),
+            app_context: String::new(),
         };
         let e2 = ConversionLogEntry {
             mode_label: "极速悬浮球".to_string(),
@@ -611,6 +641,7 @@ mod tests {
             raw_text: "下午三点".to_string(),
             polished_text: "下午三点。".to_string(),
             delivery_status: "Unicode 流式直打".to_string(),
+            app_context: String::new(),
         };
 
         let p1 = append_daily_markdown_log(&tmp, &e1).expect("first log");
@@ -699,5 +730,39 @@ mod tests {
 
         let hw_only = parse_glossary_content("- `ShionType` <= 时音输入法\n", GlossaryImportTarget::Hotwords);
         assert_eq!(hw_only.hotwords, vec!["ShionType <= 时音输入法"]);
+    }
+
+    #[test]
+    fn cloud_api_key_is_encrypted_on_save_and_migrated_on_load() {
+        let tmp = std::env::temp_dir().join(format!(
+            "shion_type_cfg_secret_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let secret = "sk-deepseek-v096-ultra-secret-token";
+        let mut cfg = AppConfig::default();
+        cfg.cloud_api.api_key = secret.to_string();
+        save_config(&tmp, &cfg).unwrap();
+
+        let disk_json = fs::read_to_string(config_path(&tmp)).unwrap();
+        assert!(!disk_json.contains(secret), "plaintext API key must never be on disk");
+
+        let loaded = load_config(&tmp);
+        assert_eq!(loaded.cloud_api.api_key, secret);
+
+        // Write legacy plaintext config and verify load_config auto-migrates it.
+        let mut legacy = AppConfig::default();
+        legacy.cloud_api.api_key = secret.to_string();
+        let legacy_json = serde_json::to_string_pretty(&legacy).unwrap();
+        fs::write(config_path(&tmp), legacy_json).unwrap();
+
+        let migrated = load_config(&tmp);
+        assert_eq!(migrated.cloud_api.api_key, secret);
+        let disk_after = fs::read_to_string(config_path(&tmp)).unwrap();
+        assert!(!disk_after.contains(secret), "legacy plaintext must be encrypted on load");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

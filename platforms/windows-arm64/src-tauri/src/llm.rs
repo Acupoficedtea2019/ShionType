@@ -575,21 +575,42 @@ pub fn build_system_prompt(template: PolishTemplate, hotwords: &[String]) -> Str
     }
 }
 
-pub fn format_user_message_with_app(
+pub fn format_user_message_enriched(
     prev_context: Option<&str>,
     app_context: Option<&str>,
+    personal_memory_hint: Option<&str>,
+    protected_facts_block: Option<&str>,
     raw_text: &str,
 ) -> String {
     let trimmed = raw_text.trim();
-    let mut parts: Vec<String> = Vec::with_capacity(3);
+    let mut parts: Vec<String> = Vec::with_capacity(5);
     if let Some(app_ctx) = app_context.map(str::trim).filter(|c| !c.is_empty()) {
         parts.push(format!("<app>{app_ctx}</app>"));
+    }
+    if let Some(mem) = personal_memory_hint.map(str::trim).filter(|c| !c.is_empty()) {
+        parts.push(format!("<memory>\n{mem}\n</memory>"));
+    }
+    if let Some(facts) = protected_facts_block
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        parts.push(format!(
+            "<protected_facts>\n以下事实受保护，禁止篡改数值/时间/否定极性/标识符，若有口述纠错请只保留纠错后的最终结果：\n{facts}\n</protected_facts>"
+        ));
     }
     if let Some(ctx) = prev_context.map(str::trim).filter(|c| !c.is_empty()) {
         parts.push(format!("<context>\n{ctx}\n</context>"));
     }
     parts.push(format!("<input>\n{trimmed}\n</input>"));
     parts.join("\n")
+}
+
+pub fn format_user_message_with_app(
+    prev_context: Option<&str>,
+    app_context: Option<&str>,
+    raw_text: &str,
+) -> String {
+    format_user_message_enriched(prev_context, app_context, None, None, raw_text)
 }
 
 #[allow(dead_code)]
@@ -998,6 +1019,9 @@ pub fn try_fast_path_quick_clean_with_context(
     if style == PunctuationStyle::RawNoPunct {
         return None;
     }
+    if crate::fact_guard::has_self_correction_marker(pre_corrected) {
+        return None;
+    }
 
     let mut text = pre_corrected.trim();
     if text.is_empty() {
@@ -1284,12 +1308,12 @@ async fn send_single_endpoint_completion(
         let resp = if let Some(notify) = cancel_notify {
             tokio::select! {
                 _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
-                r = send_fut => r.map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?,
+                r = send_fut => r.map_err(|e| crate::secrets::redact_secret_in_text(&format!("请求{svc_label}失败 ({url}): {e}"), api_key))?,
             }
         } else {
             send_fut
                 .await
-                .map_err(|e| format!("请求{svc_label}失败 ({url}): {e}"))?
+                .map_err(|e| crate::secrets::redact_secret_in_text(&format!("请求{svc_label}失败 ({url}): {e}"), api_key))?
         };
 
         if !resp.status().is_success() {
@@ -1299,7 +1323,8 @@ async fn send_single_endpoint_completion(
             }
             let body = resp.text().await.unwrap_or_default();
             let clipped_body: String = body.chars().take(280).collect();
-            return Err(format!("{svc_label}错误 {status}: {clipped_body}"));
+            let msg = crate::secrets::redact_secret_in_text(&format!("{svc_label}错误 {status}: {clipped_body}"), api_key);
+            return Err(msg);
         }
 
         success_resp = Some(resp);
@@ -1558,13 +1583,15 @@ fn quick_punctuation_rule(style: PunctuationStyle) -> Option<&'static str> {
     }
 }
 
-pub async fn polish_text_via_endpoint(
+#[allow(clippy::too_many_arguments)]
+pub async fn polish_text_via_endpoint_with_memory(
     endpoint: &LlmEndpoint,
     template: PolishTemplate,
     style: PunctuationStyle,
     hotwords: &[String],
     prev_context: Option<&str>,
     app_context: Option<&str>,
+    personal_memory_hint: Option<&str>,
     raw_text: &str,
     prompts: &SystemPromptConfig,
 ) -> Result<PolishResult, String> {
@@ -1572,6 +1599,10 @@ pub async fn polish_text_via_endpoint(
     if trimmed.is_empty() {
         return Err("待整理文本为空".to_string());
     }
+
+    let facts = crate::fact_guard::extract_protected_facts(trimmed);
+    let facts_block = facts.render_prompt_block();
+    let facts_opt = (!facts_block.is_empty()).then_some(facts_block.as_str());
 
     let effective_template = resolve_effective_template(template, trimmed, app_context);
     let defaults = default_system_prompts();
@@ -1604,9 +1635,15 @@ pub async fn polish_text_via_endpoint(
         )
     };
 
-    let user_content = format_user_message_with_app(prev_context, app_context, trimmed);
+    let user_content = format_user_message_enriched(
+        prev_context,
+        app_context,
+        personal_memory_hint,
+        facts_opt,
+        trimmed,
+    );
     let timeout = if endpoint.is_cloud { 35 } else { 45 };
-    let (mut cleaned_text, duration_ms, model_used) = send_completion_via_endpoint(
+    let (mut cleaned_text, mut duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_content,
@@ -1617,11 +1654,52 @@ pub async fn polish_text_via_endpoint(
     )
     .await?;
 
-    if effective_template == PolishTemplate::QuickClean {
-        cleaned_text = sanitize_quick_output(&cleaned_text);
-        cleaned_text = strip_repeated_context_with_raw(&cleaned_text, prev_context, trimmed);
-        if style == PunctuationStyle::CasualNoPeriod {
-            cleaned_text = strip_trailing_period(&cleaned_text);
+    let post_normalize = |text: &str| -> String {
+        let mut s = text.to_string();
+        if effective_template == PolishTemplate::QuickClean {
+            s = sanitize_quick_output(&s);
+            s = strip_repeated_context_with_raw(&s, prev_context, trimmed);
+            if style == PunctuationStyle::CasualNoPeriod {
+                s = strip_trailing_period(&s);
+            }
+        }
+        crate::fact_guard::try_deterministic_identifier_repair(&facts, &s)
+    };
+
+    cleaned_text = post_normalize(&cleaned_text);
+
+    if !facts.is_empty() {
+        let report = crate::fact_guard::verify_output(&facts, &cleaned_text);
+        if !report.is_ok() {
+            let repair_prompt = "你是严格的事实时真校对修复器。只修复 <draft> 中违背 <violations> 的事实偏差（金额/百分比/小数/日期/时间/数量/否定限制/文件名标识符/口述纠错），其余顺滑润色尽量保留。直接输出修复后的最终文本，不要解释。";
+            let repair_user = format!(
+                "<input>\n{trimmed}\n</input>\n<draft>\n{cleaned_text}\n</draft>\n<violations>\n{}\n</violations>",
+                report.format_violations()
+            );
+            let repaired_res = send_completion_via_endpoint(
+                endpoint,
+                repair_prompt,
+                &repair_user,
+                0.0,
+                None,
+                if endpoint.is_cloud { 20 } else { 25 },
+                None,
+            )
+            .await;
+
+            let mut repaired_accepted = false;
+            if let Ok((rep_text, rep_ms, _)) = repaired_res {
+                duration_ms = duration_ms.saturating_add(rep_ms);
+                let normalized_rep = post_normalize(&rep_text);
+                if crate::fact_guard::verify_output(&facts, &normalized_rep).is_ok() {
+                    cleaned_text = normalized_rep;
+                    repaired_accepted = true;
+                }
+            }
+
+            if !repaired_accepted {
+                cleaned_text = crate::fact_guard::safe_fallback(trimmed, &facts, style);
+            }
         }
     }
 
@@ -1630,6 +1708,31 @@ pub async fn polish_text_via_endpoint(
         duration_ms,
         model: model_used,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn polish_text_via_endpoint(
+    endpoint: &LlmEndpoint,
+    template: PolishTemplate,
+    style: PunctuationStyle,
+    hotwords: &[String],
+    prev_context: Option<&str>,
+    app_context: Option<&str>,
+    raw_text: &str,
+    prompts: &SystemPromptConfig,
+) -> Result<PolishResult, String> {
+    polish_text_via_endpoint_with_memory(
+        endpoint,
+        template,
+        style,
+        hotwords,
+        prev_context,
+        app_context,
+        None,
+        raw_text,
+        prompts,
+    )
+    .await
 }
 
 #[allow(dead_code)]

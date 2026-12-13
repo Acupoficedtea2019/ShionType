@@ -10,6 +10,7 @@ import pkg from "../../package.json";
 import type {
   AppConfig,
   AppSnapshot,
+  AppStyleProfile,
   AsrEngineMode,
   AsrModelStatus,
   AudioDeviceInfo,
@@ -19,6 +20,7 @@ import type {
   DayReviewDetail,
   DetectedCloudEndpoint,
   DownloadMirror,
+  EditHistoryEntryResult,
   EngineSource,
   GlossaryImportResult,
   GlossaryImportTarget,
@@ -30,8 +32,12 @@ import type {
   MeetingMode,
   MeetingRecord,
   MeetingRecordSummary,
+  MemoryItemStatus,
   OverlayStyle,
+  PersonalMemoryStore,
+  PersonalStyleProfile,
   PolishTemplate,
+  ProjectMemory,
   PunctuationStyle,
   Qwen3AsrDownloadProgress,
   RecordScope,
@@ -45,6 +51,8 @@ import type {
   WhisperDownloadProgress,
   WhisperStatus,
 } from "../types";
+
+const MASKED_KEY_SENTINEL = "__SHION_ENCRYPTED_KEY_UNCHANGED__";
 
 type NavTab =
   | "voice"
@@ -340,6 +348,20 @@ export function MainWorkbench({
   const timelineBubbleRef = useRef<HTMLDivElement | null>(null);
   const wheelLockRef = useRef<number>(0);
   const [historyScope, setHistoryScope] = useState<RecordScope>("local");
+  const [historySubTab, setHistorySubTab] = useState<"timeline" | "memory">("timeline");
+  const [personalMemory, setPersonalMemory] = useState<PersonalMemoryStore | null>(null);
+  const [analyzingMemory, setAnalyzingMemory] = useState<boolean>(false);
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editingEntryText, setEditingEntryText] = useState<string>("");
+  const [savingEntryEdit, setSavingEntryEdit] = useState<boolean>(false);
+  const [lastLearnedNotice, setLastLearnedNotice] = useState<string>("");
+  const [newRuleWrong, setNewRuleWrong] = useState<string>("");
+  const [newRuleRight, setNewRuleRight] = useState<string>("");
+  const [newProjName, setNewProjName] = useState<string>("");
+  const [newProjGlossary, setNewProjGlossary] = useState<string>("");
+  const [editingAppCustom, setEditingAppCustom] = useState<Record<string, string>>({});
+  const [editingProjGlossary, setEditingProjGlossary] = useState<Record<string, string>>({});
+  const [draftStyleNotes, setDraftStyleNotes] = useState<string>("");
   const [timeline, setTimeline] = useState<TimelineDayNode[]>([]);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [dayDetail, setDayDetail] = useState<DayReviewDetail | null>(null);
@@ -406,7 +428,11 @@ export function MainWorkbench({
     setDraftDelay(cfg.paste_restore_delay_ms);
     setDraftWeatherCity(cfg.weather_city ?? "");
     if (cfg.cloud_api) {
-      setDraftCloudApi({ ...DEFAULT_CLOUD_API, ...cfg.cloud_api });
+      setDraftCloudApi({
+        ...DEFAULT_CLOUD_API,
+        ...cfg.cloud_api,
+        api_key: cfg.cloud_api.api_key === MASKED_KEY_SENTINEL ? "" : cfg.cloud_api.api_key,
+      });
     }
     if (cfg.system_prompts) {
       setDraftPrompts({ ...DEFAULT_SYSTEM_PROMPTS_FALLBACK, ...cfg.system_prompts });
@@ -436,6 +462,34 @@ export function MainWorkbench({
     [historyScope],
   );
 
+  const refreshPersonalMemory = useCallback(
+    async (scopeOverride?: RecordScope) => {
+      const targetScope = scopeOverride ?? historyScope;
+      try {
+        const mem = await invoke<PersonalMemoryStore>("get_personal_memory", {
+          scope: targetScope,
+        });
+        setPersonalMemory(mem);
+        setDraftStyleNotes(mem.style_profile.custom_notes || "");
+        const appMap: Record<string, string> = {};
+        for (const prof of mem.app_profiles) {
+          appMap[prof.app_key] = prof.custom_instruction || "";
+        }
+        setEditingAppCustom(appMap);
+        const projMap: Record<string, string> = {};
+        for (const p of mem.project_memories) {
+          projMap[p.id] = p.glossary.join(", ");
+        }
+        setEditingProjGlossary(projMap);
+        return mem;
+      } catch {
+        setPersonalMemory(null);
+        return null;
+      }
+    },
+    [historyScope],
+  );
+
   const refreshHistoryTimeline = useCallback(
     async (preferredDate?: string | null, scopeOverride?: RecordScope) => {
       const targetScope = scopeOverride ?? historyScope;
@@ -443,6 +497,7 @@ export function MainWorkbench({
         const [nodes, wk] = await Promise.all([
           invoke<TimelineDayNode[]>("get_history_timeline", { scope: targetScope }),
           invoke<HistoryWorkerStatus>("get_history_worker_status").catch(() => null),
+          refreshPersonalMemory(targetScope),
         ]);
         if (wk) setWorkerStatus(wk);
         setTimeline(nodes);
@@ -473,7 +528,7 @@ export function MainWorkbench({
         setRecentEntries([]);
       }
     },
-    [historyScope, loadDayDetail],
+    [historyScope, loadDayDetail, refreshPersonalMemory],
   );
 
   const openLogsWithVaultGuard = useCallback(async () => {
@@ -585,8 +640,15 @@ export function MainWorkbench({
       setDayDetail(null);
       setRecentEntries([]);
       setHoveredDate(null);
+      setPersonalMemory(null);
+      setEditingEntryId(null);
       setMeetingHistory([]);
       setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
+    });
+    const unlistenMemoryUpdated = listen<RecordScope>("personal-memory-updated", (event) => {
+      if (event.payload === historyScope) {
+        void refreshPersonalMemory(historyScope);
+      }
     });
     const unlistenHistoryUpdated = listen<string>("history-projects-updated", (event) => {
       void invoke<VaultStatus>("get_vault_status")
@@ -639,6 +701,7 @@ export function MainWorkbench({
       void unlistenLevel.then((fn) => fn());
       void unlistenVaultLocked.then((fn) => fn());
       void unlistenHistoryUpdated.then((fn) => fn());
+      void unlistenMemoryUpdated.then((fn) => fn());
       void unlistenWorkerStatus.then((fn) => fn());
       void unlistenWhisperProgress.then((fn) => fn());
       void unlistenQwen3Progress.then((fn) => fn());
@@ -649,11 +712,18 @@ export function MainWorkbench({
         window.clearTimeout(highlightTimerRef.current);
       }
     };
-  }, [refreshEngines, refreshHistoryTimeline, refreshMeetingHistory, selectedDate, syncConfigInputs]);
+  }, [refreshEngines, refreshHistoryTimeline, refreshMeetingHistory, refreshPersonalMemory, selectedDate, syncConfigInputs, historyScope]);
 
   const engineSource: EngineSource = snapshot?.config.engine_source ?? "local";
   const isCloudEngine = engineSource === "cloud";
-  const cloudHasKey = Boolean(snapshot?.config.cloud_api?.api_key?.trim());
+  const cloudKeyEncrypted = Boolean(snapshot?.cloud_api_key_encrypted);
+  const cloudHasKey = Boolean(
+    cloudKeyEncrypted ||
+      (snapshot?.config.cloud_api?.api_key?.trim() &&
+        snapshot.config.cloud_api.api_key.trim() !== MASKED_KEY_SENTINEL),
+  );
+  const effectiveCloudApiKey =
+    draftCloudApi.api_key.trim() || (cloudKeyEncrypted ? MASKED_KEY_SENTINEL : "");
   const llmOnline = isCloudEngine
     ? cloudHasKey
     : Boolean(llmHealth?.reachable || snapshot?.llm_ready);
@@ -663,7 +733,7 @@ export function MainWorkbench({
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
-        apiKey: draftCloudApi.api_key,
+        apiKey: effectiveCloudApiKey,
         baseUrl: draftCloudApi.base_url,
         apiFormat: draftCloudApi.api_format,
         model: draftCloudApi.model,
@@ -672,7 +742,7 @@ export function MainWorkbench({
         .catch(() => {});
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [draftCloudApi.api_key, draftCloudApi.base_url, draftCloudApi.api_format, draftCloudApi.model]);
+  }, [effectiveCloudApiKey, draftCloudApi.base_url, draftCloudApi.api_format, draftCloudApi.model]);
 
   useEffect(() => {
     if (isCloudEngine || !snapshot?.llm_server_running || llmOnline) return;
@@ -2946,6 +3016,8 @@ export function MainWorkbench({
                               if (historyScope !== "local") {
                                 setHistoryScope("local");
                                 setHoveredDate(null);
+                                setEditingEntryId(null);
+                                setLastLearnedNotice("");
                                 void refreshHistoryTimeline(null, "local");
                               }
                             }}
@@ -2960,12 +3032,41 @@ export function MainWorkbench({
                               if (historyScope !== "cloud") {
                                 setHistoryScope("cloud");
                                 setHoveredDate(null);
+                                setEditingEntryId(null);
+                                setLastLearnedNotice("");
                                 void refreshHistoryTimeline(null, "cloud");
                               }
                             }}
                           >
                             <AppIcon name="spark" size={14} />
                             <span>{wt.scopeTabs.cloudLogs}</span>
+                          </button>
+                        </div>
+                        <div className="history-subtabs-row" role="tablist">
+                          <button
+                            type="button"
+                            className={`history-subtab-btn ${historySubTab === "timeline" ? "active" : ""}`}
+                            onClick={() => setHistorySubTab("timeline")}
+                          >
+                            <span>{wt.logs.subTabTimeline}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`history-subtab-btn ${historySubTab === "memory" ? "active" : ""}`}
+                            onClick={() => {
+                              setHistorySubTab("memory");
+                              void refreshPersonalMemory(historyScope);
+                            }}
+                          >
+                            <span>{wt.logs.subTabMemory}</span>
+                            {(() => {
+                              const pendingCount =
+                                (personalMemory?.correction_rules.filter((r) => r.status === "pending").length ?? 0) +
+                                (personalMemory?.discovered_terms.filter((t) => t.status === "pending").length ?? 0);
+                              return pendingCount > 0 ? (
+                                <span className="history-subtab-badge">{pendingCount}</span>
+                              ) : null;
+                            })()}
                           </button>
                         </div>
                         <span
@@ -3008,6 +3109,8 @@ export function MainWorkbench({
                       </div>
                     </div>
 
+                    {historySubTab === "timeline" ? (
+                      <>
                     <div className="wx-card-pad timeline-card" ref={timelineCardRef}>
                       <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                         <div className="wx-row-title">{wt.logs.timelineTitle}</div>
@@ -3268,6 +3371,19 @@ export function MainWorkbench({
                               />
                             </label>
                           </div>
+                          {lastLearnedNotice && (
+                            <div className="edit-learn-banner" style={{ marginBottom: 10 }}>
+                              <span>{lastLearnedNotice}</span>
+                              <button
+                                type="button"
+                                className="wx-btn"
+                                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                onClick={() => setHistorySubTab("memory")}
+                              >
+                                {wt.logs.subTabMemory}
+                              </button>
+                            </div>
+                          )}
                           <div className="detail-entries-list">
                             {dayDetail.entries
                               .filter((entry) => {
@@ -3276,40 +3392,727 @@ export function MainWorkbench({
                                 return (
                                   entry.polished_text.toLowerCase().includes(q) ||
                                   entry.raw_text.toLowerCase().includes(q) ||
+                                  (entry.app_context || "").toLowerCase().includes(q) ||
                                   entry.time.includes(q)
                                 );
                               })
-                              .map((entry) => (
-                              <div
-                                key={entry.id}
-                                ref={(el) => {
-                                  detailRefs.current[entry.id] = el;
-                                }}
-                                className={`detail-entry-card ${
-                                  highlightedEntryId === entry.id ? "highlighted" : ""
-                                }`}
-                              >
-                                <div className="detail-entry-meta">
-                                  <span>
-                                    <span className="detail-entry-time">{entry.time}</span> ·{" "}
-                                    {entry.mode_label} ({entry.template_label} · {entry.model}
-                                    {entry.duration_ms !== null ? ` · ${entry.duration_ms} ms` : ""})
-                                  </span>
-                                  <span>{entry.delivery_status}</span>
-                                </div>
-                                <div className="detail-entry-polished">
-                                  {entry.polished_text || entry.raw_text}
-                                </div>
-                                {entry.raw_text && entry.polished_text && entry.raw_text !== entry.polished_text && (
-                                  <div className="detail-entry-raw">
-                                    {wt.logs.rawLabel}: {entry.raw_text}
+                              .map((entry) => {
+                                const isEditingThis = editingEntryId === entry.id;
+                                return (
+                                  <div
+                                    key={entry.id}
+                                    ref={(el) => {
+                                      detailRefs.current[entry.id] = el;
+                                    }}
+                                    className={`detail-entry-card ${
+                                      highlightedEntryId === entry.id ? "highlighted" : ""
+                                    }`}
+                                  >
+                                    <div className="detail-entry-meta">
+                                      <span>
+                                        <span className="detail-entry-time">{entry.time}</span> ·{" "}
+                                        {entry.mode_label} ({entry.template_label} · {entry.model}
+                                        {entry.duration_ms !== null ? ` · ${entry.duration_ms} ms` : ""})
+                                        {entry.app_context && (
+                                          <span className="detail-app-badge">{entry.app_context}</span>
+                                        )}
+                                        {entry.edited && (
+                                          <span className="detail-edited-badge">{wt.logs.editedBadge}</span>
+                                        )}
+                                      </span>
+                                      <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                                        <span>{entry.delivery_status}</span>
+                                        {!isEditingThis && (
+                                          <button
+                                            type="button"
+                                            className="wx-btn"
+                                            style={{ padding: "2px 9px", fontSize: 11.5 }}
+                                            onClick={() => {
+                                              setEditingEntryId(entry.id);
+                                              setEditingEntryText(entry.polished_text || entry.raw_text);
+                                            }}
+                                          >
+                                            {wt.logs.editBtn}
+                                          </button>
+                                        )}
+                                      </span>
+                                    </div>
+                                    {isEditingThis ? (
+                                      <div className="detail-entry-edit-box">
+                                        <textarea
+                                          className="detail-entry-textarea"
+                                          value={editingEntryText}
+                                          placeholder={wt.logs.editPlaceholder}
+                                          onChange={(e) => setEditingEntryText(e.target.value)}
+                                        />
+                                        <div className="wx-row-actions">
+                                          <button
+                                            type="button"
+                                            className="wx-btn primary"
+                                            disabled={savingEntryEdit || !editingEntryText.trim()}
+                                            onClick={async () => {
+                                              if (!selectedDate) return;
+                                              setSavingEntryEdit(true);
+                                              try {
+                                                const res = await invoke<EditHistoryEntryResult>(
+                                                  "edit_history_entry_and_learn",
+                                                  {
+                                                    date: selectedDate,
+                                                    entryId: entry.id,
+                                                    newPolishedText: editingEntryText,
+                                                    scope: historyScope,
+                                                  },
+                                                );
+                                                setDayDetail((prev) =>
+                                                  prev
+                                                    ? {
+                                                        ...prev,
+                                                        entries: prev.entries.map((it) =>
+                                                          it.id === res.entry.id ? res.entry : it,
+                                                        ),
+                                                      }
+                                                    : prev,
+                                                );
+                                                setPersonalMemory(res.memory);
+                                                setEditingEntryId(null);
+                                                const learnedBits: string[] = [];
+                                                for (const r of res.learned.learned_rules) {
+                                                  learnedBits.push(`${r.wrong} → ${r.right}`);
+                                                }
+                                                for (const t of res.learned.learned_terms) {
+                                                  learnedBits.push(`+${t.term}`);
+                                                }
+                                                for (const sn of res.learned.style_notes) {
+                                                  learnedBits.push(sn);
+                                                }
+                                                const msg =
+                                                  learnedBits.length > 0
+                                                    ? `${wt.logs.editLearnedToast}：${learnedBits.join("；")}`
+                                                    : wt.logs.editLearnedToast;
+                                                setLastLearnedNotice(msg);
+                                                showToast(msg);
+                                              } catch (err) {
+                                                showToast(String(err));
+                                              } finally {
+                                                setSavingEntryEdit(false);
+                                              }
+                                            }}
+                                          >
+                                            {wt.logs.saveEditBtn}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="wx-btn"
+                                            disabled={savingEntryEdit}
+                                            onClick={() => setEditingEntryId(null)}
+                                          >
+                                            {wt.logs.cancelEditBtn}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ) : (
+                                      <div className="detail-entry-polished">
+                                        {entry.polished_text || entry.raw_text}
+                                      </div>
+                                    )}
+                                    {entry.raw_text && entry.polished_text && entry.raw_text !== entry.polished_text && (
+                                      <div className="detail-entry-raw">
+                                        {wt.logs.rawLabel}: {entry.raw_text}
+                                      </div>
+                                    )}
                                   </div>
-                                )}
-                              </div>
-                            ))}
+                                );
+                              })}
                           </div>
                         </div>
                       </div>
+                    )}
+                      </>
+                    ) : (
+                      <>
+                        {/* Personal Learning & Memory Center */}
+                        <div className="wx-card-pad" style={{ gap: 12 }}>
+                          <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                            <div>
+                              <div className="wx-row-title">{wt.logs.subTabMemory}</div>
+                              <div className="wx-row-desc" style={{ marginTop: 3 }}>
+                                {wt.logs.memoryIntro}
+                              </div>
+                            </div>
+                            <div className="wx-row-actions">
+                              <button
+                                type="button"
+                                className="wx-btn primary"
+                                disabled={analyzingMemory}
+                                onClick={async () => {
+                                  setAnalyzingMemory(true);
+                                  try {
+                                    const mem = await invoke<PersonalMemoryStore>("analyze_history_for_memory", {
+                                      scope: historyScope,
+                                    });
+                                    setPersonalMemory(mem);
+                                    await refreshPersonalMemory(historyScope);
+                                    showToast(wt.logs.editLearnedToast);
+                                  } catch (err) {
+                                    showToast(String(err));
+                                  } finally {
+                                    setAnalyzingMemory(false);
+                                  }
+                                }}
+                              >
+                                {analyzingMemory ? wt.logs.analyzingBtn : wt.logs.analyzeNowBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="wx-btn"
+                                onClick={async () => {
+                                  if (!window.confirm(wt.logs.clearMemoryConfirm)) return;
+                                  const mem = await invoke<PersonalMemoryStore>("clear_personal_memory", {
+                                    scope: historyScope,
+                                  }).catch(() => null);
+                                  if (mem) setPersonalMemory(mem);
+                                }}
+                              >
+                                {wt.logs.clearMemoryBtn}
+                              </button>
+                            </div>
+                          </div>
+
+                          {personalMemory && (
+                            <div className="wx-row" style={{ padding: "8px 0 0", borderTop: "1px solid var(--border)" }}>
+                              <div className="wx-row-text">
+                                <div className="wx-row-title">{wt.logs.autoLearnTitle}</div>
+                                <div className="wx-row-desc">
+                                  {wt.logs.autoLearnDesc} ({personalMemory.style_profile.total_edits_learned} edits / {personalMemory.style_profile.total_entries_analyzed} entries)
+                                </div>
+                              </div>
+                              <Switch
+                                checked={personalMemory.style_profile.auto_learn_enabled}
+                                ariaLabel={wt.logs.autoLearnTitle}
+                                onToggle={async () => {
+                                  const nextStyle: PersonalStyleProfile = {
+                                    ...personalMemory.style_profile,
+                                    auto_learn_enabled: !personalMemory.style_profile.auto_learn_enabled,
+                                  };
+                                  const updated = await invoke<PersonalMemoryStore>("update_personal_style_profile", {
+                                    scope: historyScope,
+                                    styleProfile: nextStyle,
+                                  }).catch(() => null);
+                                  if (updated) setPersonalMemory(updated);
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        {personalMemory && (
+                          <>
+                            {/* 1. Learned Correction Rules */}
+                            <div className="wx-card-pad" style={{ gap: 10 }}>
+                              <div>
+                                <div className="wx-row-title">{wt.logs.corrCardTitle}</div>
+                                <div className="wx-row-desc">{wt.logs.corrCardDesc}</div>
+                              </div>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                <input
+                                  className="wx-input"
+                                  style={{ flex: "1 1 160px" }}
+                                  placeholder={wt.logs.corrWrongPlaceholder}
+                                  value={newRuleWrong}
+                                  onChange={(e) => setNewRuleWrong(e.target.value)}
+                                />
+                                <input
+                                  className="wx-input"
+                                  style={{ flex: "1 1 160px" }}
+                                  placeholder={wt.logs.corrRightPlaceholder}
+                                  value={newRuleRight}
+                                  onChange={(e) => setNewRuleRight(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="wx-btn primary"
+                                  disabled={!newRuleWrong.trim() || !newRuleRight.trim()}
+                                  onClick={async () => {
+                                    const updated = await invoke<PersonalMemoryStore>("upsert_memory_correction_rule", {
+                                      scope: historyScope,
+                                      wrong: newRuleWrong,
+                                      right: newRuleRight,
+                                      appContextHint: null,
+                                    }).catch((e) => {
+                                      showToast(String(e));
+                                      return null;
+                                    });
+                                    if (updated) {
+                                      setPersonalMemory(updated);
+                                      setNewRuleWrong("");
+                                      setNewRuleRight("");
+                                    }
+                                  }}
+                                >
+                                  {wt.logs.addRuleBtn}
+                                </button>
+                              </div>
+                              {personalMemory.correction_rules.filter((r) => r.status !== "dismissed").length === 0 ? (
+                                <div className="wx-row-desc">{wt.logs.emptyRules}</div>
+                              ) : (
+                                <div className="memory-list-stack">
+                                  {personalMemory.correction_rules
+                                    .filter((r) => r.status !== "dismissed")
+                                    .map((rule) => (
+                                      <div
+                                        key={rule.id}
+                                        className={`memory-item-row ${rule.status === "pending" ? "pending" : ""}`}
+                                      >
+                                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                          <span className={`memory-status-pill ${rule.status}`}>
+                                            {rule.status === "active" ? wt.logs.statusActive : wt.logs.statusPending}
+                                          </span>
+                                          <strong>{rule.wrong}</strong>
+                                          <span style={{ color: "var(--muted)" }}>→</span>
+                                          <strong style={{ color: "var(--accent)" }}>{rule.right}</strong>
+                                          <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                                            ×{rule.occurrences}{rule.app_context_hint ? ` · ${rule.app_context_hint}` : ""}
+                                          </span>
+                                        </div>
+                                        <div className="wx-row-actions">
+                                          {rule.status === "pending" ? (
+                                            <button
+                                              type="button"
+                                              className="wx-btn primary"
+                                              style={{ padding: "3px 10px", fontSize: 12 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("update_memory_rule_status", {
+                                                  scope: historyScope,
+                                                  ruleId: rule.id,
+                                                  status: "active" as MemoryItemStatus,
+                                                  delete: false,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {wt.logs.adoptBtn}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              className="wx-btn"
+                                              style={{ padding: "3px 10px", fontSize: 12 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("update_memory_rule_status", {
+                                                  scope: historyScope,
+                                                  ruleId: rule.id,
+                                                  status: "pending" as MemoryItemStatus,
+                                                  delete: false,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {wt.logs.pauseBtn}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="wx-btn"
+                                            style={{ padding: "3px 10px", fontSize: 12 }}
+                                            onClick={async () => {
+                                              const u = await invoke<PersonalMemoryStore>("update_memory_rule_status", {
+                                                scope: historyScope,
+                                                ruleId: rule.id,
+                                                status: "dismissed" as MemoryItemStatus,
+                                                delete: true,
+                                              }).catch(() => null);
+                                              if (u) setPersonalMemory(u);
+                                            }}
+                                          >
+                                            {wt.logs.deleteBtn}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 2. Auto-Discovered High-Frequency Proper Nouns */}
+                            <div className="wx-card-pad" style={{ gap: 10 }}>
+                              <div>
+                                <div className="wx-row-title">{wt.logs.termsCardTitle}</div>
+                                <div className="wx-row-desc">{wt.logs.termsCardDesc}</div>
+                              </div>
+                              {personalMemory.discovered_terms.filter((t) => t.status !== "dismissed").length === 0 ? (
+                                <div className="wx-row-desc">{wt.logs.emptyTerms}</div>
+                              ) : (
+                                <div className="memory-list-stack">
+                                  {personalMemory.discovered_terms
+                                    .filter((t) => t.status !== "dismissed")
+                                    .slice(0, 30)
+                                    .map((term) => (
+                                      <div
+                                        key={term.id}
+                                        className={`memory-item-row ${term.status === "pending" ? "pending" : ""}`}
+                                      >
+                                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                                          <span className={`memory-status-pill ${term.status}`}>
+                                            {term.status === "active" ? wt.logs.statusActive : wt.logs.statusPending}
+                                          </span>
+                                          <strong>{term.term}</strong>
+                                          <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                                            {term.category} · ×{term.frequency} ({term.days_seen.length}d)
+                                          </span>
+                                        </div>
+                                        <div className="wx-row-actions">
+                                          {term.status === "pending" ? (
+                                            <button
+                                              type="button"
+                                              className="wx-btn primary"
+                                              style={{ padding: "3px 10px", fontSize: 12 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
+                                                  scope: historyScope,
+                                                  termId: term.id,
+                                                  status: "active" as MemoryItemStatus,
+                                                  delete: false,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {wt.logs.adoptBtn}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              className="wx-btn"
+                                              style={{ padding: "3px 10px", fontSize: 12 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
+                                                  scope: historyScope,
+                                                  termId: term.id,
+                                                  status: "pending" as MemoryItemStatus,
+                                                  delete: false,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {wt.logs.pauseBtn}
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            className="wx-btn"
+                                            style={{ padding: "3px 10px", fontSize: 12 }}
+                                            onClick={async () => {
+                                              const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
+                                                scope: historyScope,
+                                                termId: term.id,
+                                                status: "dismissed" as MemoryItemStatus,
+                                                delete: true,
+                                              }).catch(() => null);
+                                              if (u) setPersonalMemory(u);
+                                            }}
+                                          >
+                                            {wt.logs.deleteBtn}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 3. Per-App Expression Profiles */}
+                            <div className="wx-card-pad" style={{ gap: 10 }}>
+                              <div>
+                                <div className="wx-row-title">{wt.logs.appCardTitle}</div>
+                                <div className="wx-row-desc">{wt.logs.appCardDesc}</div>
+                              </div>
+                              {personalMemory.app_profiles.length === 0 ? (
+                                <div className="wx-row-desc">{wt.logs.emptyApps}</div>
+                              ) : (
+                                <div className="memory-two-col">
+                                  {personalMemory.app_profiles.map((prof) => (
+                                    <div key={prof.app_key} className="memory-sub-card">
+                                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                        <div>
+                                          <strong>{prof.display_name}</strong>
+                                          <div className="wx-row-desc" style={{ marginTop: 2 }}>
+                                            {prof.sample_count} samples · {prof.tone_hint}
+                                          </div>
+                                        </div>
+                                        <Switch
+                                          checked={prof.enabled}
+                                          ariaLabel={prof.display_name}
+                                          onToggle={async () => {
+                                            const nextProf: AppStyleProfile = { ...prof, enabled: !prof.enabled };
+                                            const u = await invoke<PersonalMemoryStore>("upsert_app_style_profile", {
+                                              scope: historyScope,
+                                              profile: nextProf,
+                                            }).catch(() => null);
+                                            if (u) setPersonalMemory(u);
+                                          }}
+                                        />
+                                      </div>
+                                      <div className="wx-row-desc" style={{ marginTop: 0 }}>
+                                        {prof.punctuation_pref} · {prof.formatting_pref}
+                                      </div>
+                                      <div style={{ display: "flex", gap: 6 }}>
+                                        <input
+                                          className="wx-input"
+                                          placeholder={wt.logs.appCustomPlaceholder}
+                                          value={editingAppCustom[prof.app_key] ?? prof.custom_instruction}
+                                          onChange={(e) =>
+                                            setEditingAppCustom((prev) => ({
+                                              ...prev,
+                                              [prof.app_key]: e.target.value,
+                                            }))
+                                          }
+                                        />
+                                        <button
+                                          type="button"
+                                          className="wx-btn"
+                                          onClick={async () => {
+                                            const nextProf: AppStyleProfile = {
+                                              ...prof,
+                                              custom_instruction: editingAppCustom[prof.app_key] ?? prof.custom_instruction,
+                                            };
+                                            const u = await invoke<PersonalMemoryStore>("upsert_app_style_profile", {
+                                              scope: historyScope,
+                                              profile: nextProf,
+                                            }).catch(() => null);
+                                            if (u) {
+                                              setPersonalMemory(u);
+                                              showToast(wt.logs.editLearnedToast);
+                                            }
+                                          }}
+                                        >
+                                          {wt.logs.saveStyleBtn}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 4. Per-Project Glossaries & Active Focus */}
+                            <div className="wx-card-pad" style={{ gap: 10 }}>
+                              <div>
+                                <div className="wx-row-title">{wt.logs.projCardTitle}</div>
+                                <div className="wx-row-desc">{wt.logs.projCardDesc}</div>
+                              </div>
+                              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                <input
+                                  className="wx-input"
+                                  style={{ flex: "1 1 160px" }}
+                                  placeholder={wt.logs.projNamePlaceholder}
+                                  value={newProjName}
+                                  onChange={(e) => setNewProjName(e.target.value)}
+                                />
+                                <input
+                                  className="wx-input"
+                                  style={{ flex: "2 1 220px" }}
+                                  placeholder={wt.logs.projGlossaryPlaceholder}
+                                  value={newProjGlossary}
+                                  onChange={(e) => setNewProjGlossary(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  className="wx-btn primary"
+                                  disabled={!newProjName.trim()}
+                                  onClick={async () => {
+                                    const terms = newProjGlossary
+                                      .split(/[,，、;；]/)
+                                      .map((s) => s.trim())
+                                      .filter(Boolean);
+                                    const proj: ProjectMemory = {
+                                      id: "",
+                                      name: newProjName.trim(),
+                                      aliases: [],
+                                      glossary: terms,
+                                      recent_context: "",
+                                      active_dates: [],
+                                      enabled: true,
+                                      updated_at: "",
+                                    };
+                                    const u = await invoke<PersonalMemoryStore>("upsert_project_memory", {
+                                      scope: historyScope,
+                                      project: proj,
+                                    }).catch((e) => {
+                                      showToast(String(e));
+                                      return null;
+                                    });
+                                    if (u) {
+                                      setPersonalMemory(u);
+                                      setNewProjName("");
+                                      setNewProjGlossary("");
+                                    }
+                                  }}
+                                >
+                                  {wt.logs.addProjBtn}
+                                </button>
+                              </div>
+                              {personalMemory.project_memories.length === 0 ? (
+                                <div className="wx-row-desc">{wt.logs.emptyProjects}</div>
+                              ) : (
+                                <div className="memory-two-col">
+                                  {personalMemory.project_memories.map((proj) => {
+                                    const isFocused = personalMemory.active_focus_project === proj.name;
+                                    return (
+                                      <div key={proj.id} className="memory-sub-card">
+                                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                            <strong>{proj.name}</strong>
+                                            {isFocused && (
+                                              <span className="memory-status-pill active">{wt.logs.projFocusActive}</span>
+                                            )}
+                                          </div>
+                                          <div className="wx-row-actions">
+                                            <button
+                                              type="button"
+                                              className={`wx-btn ${isFocused ? "primary" : ""}`}
+                                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("set_active_focus_project", {
+                                                  scope: historyScope,
+                                                  projectName: isFocused ? null : proj.name,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {isFocused ? wt.logs.projClearFocusBtn : wt.logs.projFocusBtn}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="wx-btn"
+                                              style={{ padding: "2px 8px", fontSize: 11.5 }}
+                                              onClick={async () => {
+                                                const u = await invoke<PersonalMemoryStore>("delete_project_memory", {
+                                                  scope: historyScope,
+                                                  projectId: proj.id,
+                                                }).catch(() => null);
+                                                if (u) setPersonalMemory(u);
+                                              }}
+                                            >
+                                              {wt.logs.deleteBtn}
+                                            </button>
+                                          </div>
+                                        </div>
+                                        {proj.recent_context && (
+                                          <div className="wx-row-desc" style={{ marginTop: 0 }}>
+                                            {proj.recent_context}
+                                          </div>
+                                        )}
+                                        <div style={{ display: "flex", gap: 6 }}>
+                                          <input
+                                            className="wx-input"
+                                            placeholder={wt.logs.projGlossaryPlaceholder}
+                                            value={editingProjGlossary[proj.id] ?? proj.glossary.join(", ")}
+                                            onChange={(e) =>
+                                              setEditingProjGlossary((prev) => ({
+                                                ...prev,
+                                                [proj.id]: e.target.value,
+                                              }))
+                                            }
+                                          />
+                                          <button
+                                            type="button"
+                                            className="wx-btn"
+                                            onClick={async () => {
+                                              const terms = (editingProjGlossary[proj.id] ?? "")
+                                                .split(/[,，、;；]/)
+                                                .map((s) => s.trim())
+                                                .filter(Boolean);
+                                              const u = await invoke<PersonalMemoryStore>("upsert_project_memory", {
+                                                scope: historyScope,
+                                                project: { ...proj, glossary: terms },
+                                              }).catch(() => null);
+                                              if (u) {
+                                                setPersonalMemory(u);
+                                                showToast(wt.logs.editLearnedToast);
+                                              }
+                                            }}
+                                          >
+                                            {wt.logs.saveStyleBtn}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 5. Personal Formatting & Tone Habit Card */}
+                            <div className="wx-card-pad" style={{ gap: 10 }}>
+                              <div>
+                                <div className="wx-row-title">{wt.logs.styleCardTitle}</div>
+                                <div className="wx-row-desc">{wt.logs.styleCardDesc}</div>
+                              </div>
+                              <div className="memory-check-grid">
+                                {(
+                                  [
+                                    ["avoid_trailing_period_in_chat", wt.logs.styleNoPeriodChat],
+                                    ["prefer_bullet_lists_for_long", wt.logs.styleBulletLong],
+                                    ["prefer_arabic_numbers", wt.logs.styleArabicNum],
+                                    ["prefer_cjk_latin_spacing", wt.logs.styleCjkSpace],
+                                  ] as const
+                                ).map(([field, label]) => (
+                                  <label key={field} className="memory-check-item">
+                                    <input
+                                      type="checkbox"
+                                      checked={personalMemory.style_profile[field]}
+                                      onChange={async (e) => {
+                                        const nextStyle: PersonalStyleProfile = {
+                                          ...personalMemory.style_profile,
+                                          [field]: e.target.checked,
+                                        };
+                                        const u = await invoke<PersonalMemoryStore>("update_personal_style_profile", {
+                                          scope: historyScope,
+                                          styleProfile: nextStyle,
+                                        }).catch(() => null);
+                                        if (u) setPersonalMemory(u);
+                                      }}
+                                    />
+                                    <span>{label}</span>
+                                  </label>
+                                ))}
+                              </div>
+                              <div>
+                                <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                                  {wt.logs.styleNotesLabel}
+                                </div>
+                                <div style={{ display: "flex", gap: 8 }}>
+                                  <input
+                                    className="wx-input"
+                                    placeholder={wt.logs.styleNotesPlaceholder}
+                                    value={draftStyleNotes}
+                                    onChange={(e) => setDraftStyleNotes(e.target.value)}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="wx-btn primary"
+                                    onClick={async () => {
+                                      const nextStyle: PersonalStyleProfile = {
+                                        ...personalMemory.style_profile,
+                                        custom_notes: draftStyleNotes,
+                                      };
+                                      const u = await invoke<PersonalMemoryStore>("update_personal_style_profile", {
+                                        scope: historyScope,
+                                        styleProfile: nextStyle,
+                                      }).catch(() => null);
+                                      if (u) {
+                                        setPersonalMemory(u);
+                                        showToast(wt.logs.editLearnedToast);
+                                      }
+                                    }}
+                                  >
+                                    {wt.logs.saveStyleBtn}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </>
+                        )}
+                      </>
                     )}
                   </>
                 )}
@@ -3956,14 +4759,26 @@ export function MainWorkbench({
                         </div>
 
                         <div>
-                          <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-                            {wt.engine.apiKeyLabel}
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
+                            <div className="wx-row-desc" style={{ marginTop: 0 }}>
+                              {wt.engine.apiKeyLabel}
+                            </div>
+                            {cloudKeyEncrypted && (
+                              <span className="cloud-key-encrypted-badge">
+                                <AppIcon name="lock" size={12} />
+                                <span>{wt.engine.apiKeyEncryptedBadge(snapshot?.cloud_api_key_masked || "••••")}</span>
+                              </span>
+                            )}
                           </div>
                           <div style={{ display: "flex", gap: 8 }}>
                             <input
                               type={showCloudKey ? "text" : "password"}
                               className="wx-input"
-                              placeholder={wt.engine.apiKeyPlaceholder}
+                              placeholder={
+                                cloudKeyEncrypted
+                                  ? wt.engine.apiKeyEncryptedPlaceholder
+                                  : wt.engine.apiKeyPlaceholder
+                              }
                               value={draftCloudApi.api_key}
                               onChange={(e) =>
                                 setDraftCloudApi((prev) => ({ ...prev, api_key: e.target.value }))
@@ -3976,6 +4791,24 @@ export function MainWorkbench({
                             >
                               {showCloudKey ? wt.engine.hideKeyBtn : wt.engine.showKeyBtn}
                             </button>
+                            {cloudKeyEncrypted && (
+                              <button
+                                type="button"
+                                className="wx-btn"
+                                onClick={() => {
+                                  void invoke<AppSnapshot>("clear_cloud_api_key")
+                                    .then((snap) => {
+                                      setSnapshot(snap);
+                                      syncConfigInputs(snap.config);
+                                      setCloudTestResult(null);
+                                      showToast(wt.engine.clearKeyToast);
+                                    })
+                                    .catch((e) => showToast(String(e)));
+                                }}
+                              >
+                                {wt.engine.clearKeyBtn}
+                              </button>
+                            )}
                           </div>
                         </div>
 
@@ -4069,7 +4902,12 @@ export function MainWorkbench({
                               try {
                                 const res = await invoke<LlmHealthStatus>(
                                   "test_cloud_api_connection",
-                                  { cloudApi: draftCloudApi },
+                                  {
+                                    cloudApi: {
+                                      ...draftCloudApi,
+                                      api_key: effectiveCloudApiKey,
+                                    },
+                                  },
                                 );
                                 setCloudTestResult(res);
                               } catch (err) {
@@ -4091,14 +4929,14 @@ export function MainWorkbench({
                             type="button"
                             className="wx-btn primary"
                             onClick={async () => {
-                              if (!draftCloudApi.api_key.trim()) {
+                              if (!effectiveCloudApiKey) {
                                 showToast(wt.toasts.cloudNeedKeyToast);
                                 return;
                               }
                               const det =
                                 detectedCloud ??
                                 (await invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
-                                  apiKey: draftCloudApi.api_key,
+                                  apiKey: effectiveCloudApiKey,
                                   baseUrl: draftCloudApi.base_url,
                                   apiFormat: draftCloudApi.api_format,
                                   model: draftCloudApi.model,
@@ -4106,12 +4944,13 @@ export function MainWorkbench({
                               const normalized: CloudApiConfig = det
                                 ? {
                                     ...draftCloudApi,
+                                    api_key: effectiveCloudApiKey,
                                     provider_name: det.provider_name,
                                     base_url: det.base_url,
                                     model: det.model,
                                   }
-                                : draftCloudApi;
-                              setDraftCloudApi(normalized);
+                                : { ...draftCloudApi, api_key: effectiveCloudApiKey };
+                              setDraftCloudApi({ ...normalized, api_key: "" });
                               requestCloudActivation(async (privacyPatch) => {
                                 await persistConfigPatch(
                                   { ...privacyPatch, engine_source: "cloud", cloud_api: normalized },
@@ -4507,6 +5346,8 @@ export function MainWorkbench({
           setSelectedDate(null);
           setDayDetail(null);
           setRecentEntries([]);
+          setPersonalMemory(null);
+          setEditingEntryId(null);
           setMeetingHistory([]);
           setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
           setPinModalMode("setup");

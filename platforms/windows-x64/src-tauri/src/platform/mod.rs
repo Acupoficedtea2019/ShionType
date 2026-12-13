@@ -292,7 +292,11 @@ pub fn get_foreground_window_context() -> Option<String> {
     {
         return windows::get_foreground_window_context();
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        return macos::get_foreground_window_context();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         None
     }
@@ -410,7 +414,11 @@ pub fn is_hotkey_binding_currently_pressed(binding: &crate::state::HotkeyBinding
     {
         return windows::is_hotkey_binding_currently_pressed(binding);
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        return macos::is_hotkey_binding_currently_pressed(binding);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = binding;
         false
@@ -433,7 +441,10 @@ pub fn sync_startup_and_wake_daemon(auto_start_on_login: bool, wake_daemon_enabl
     #[cfg(target_os = "windows")]
     windows::sync_startup_and_wake_daemon(auto_start_on_login, wake_daemon_enabled);
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    macos::sync_startup_and_wake_daemon(auto_start_on_login, wake_daemon_enabled);
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = (auto_start_on_login, wake_daemon_enabled);
     }

@@ -949,6 +949,8 @@ mod tests {
                 raw_text: "发货仓盘点今天核对完高周转区".to_string(),
                 polished_text: "发货仓盘点今天核对完高周转区。".to_string(),
                 delivery_status: "选区覆盖".to_string(),
+                app_context: String::new(),
+                edited: false,
             },
             StoredLogEntry {
                 id: "2".to_string(),
@@ -961,6 +963,8 @@ mod tests {
                 raw_text: "10加21等于".to_string(),
                 polished_text: "10 + 21 = 31".to_string(),
                 delivery_status: "选区覆盖".to_string(),
+                app_context: String::new(),
+                edited: false,
             },
         ]
     }

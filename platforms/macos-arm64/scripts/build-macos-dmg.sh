@@ -28,13 +28,8 @@ npm run build
 echo "==> Running Rust unit tests..."
 cargo test --release --manifest-path src-tauri/Cargo.toml --target "$TARGET"
 
-echo "==> Building macOS .app and .dmg..."
-npm run tauri build -- --target "$TARGET" --bundles dmg
+echo "==> Building macOS .app bundle..."
+npm run tauri build -- --target "$TARGET" --bundles app
 
-DMG_PATH="$(find src-tauri/target/"$TARGET"/release/bundle/dmg -maxdepth 1 -name '*.dmg' | head -n 1)"
-echo ""
-echo "==> Done! macOS DMG ready at:"
-echo "    $DMG_PATH"
-echo "    Double-click to drag ShionType into Applications."
-echo "    (If unsigned warning appears on first launch, right-click Open -> Open, or run:"
-echo "     xattr -cr /Applications/ShionType.app)"
+echo "==> Running dual-track signing and DMG packaging..."
+bash "$ROOT_DIR/scripts/sign-and-package-dmg.sh" "$TARGET" "$ROOT_DIR"

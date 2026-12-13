@@ -199,6 +199,8 @@ export interface AppSnapshot {
   weather_preview: string | null;
   setup_required: boolean;
   meeting: MeetingLiveState;
+  cloud_api_key_encrypted?: boolean;
+  cloud_api_key_masked?: string;
 }
 
 export interface AudioDeviceInfo {
@@ -367,6 +369,8 @@ export interface StoredLogEntry {
   raw_text: string;
   polished_text: string;
   delivery_status: string;
+  app_context?: string;
+  edited?: boolean;
 }
 
 export interface ProjectActionItem {
@@ -415,4 +419,90 @@ export interface HistoryWorkerStatus {
   state: string;
   active_date: string | null;
   message: string;
+}
+
+export type MemoryItemStatus = "active" | "pending" | "dismissed";
+
+export interface LearnedCorrectionRule {
+  id: string;
+  wrong: string;
+  right: string;
+  occurrences: number;
+  confidence: number;
+  status: MemoryItemStatus;
+  source: string;
+  app_context_hint: string | null;
+  updated_at: string;
+}
+
+export interface DiscoveredTerm {
+  id: string;
+  term: string;
+  category: string;
+  frequency: number;
+  days_seen: string[];
+  confidence: number;
+  status: MemoryItemStatus;
+  updated_at: string;
+}
+
+export interface AppStyleProfile {
+  app_key: string;
+  display_name: string;
+  tone_hint: string;
+  punctuation_pref: string;
+  formatting_pref: string;
+  custom_instruction: string;
+  sample_count: number;
+  edit_signals: number;
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface ProjectMemory {
+  id: string;
+  name: string;
+  aliases: string[];
+  glossary: string[];
+  recent_context: string;
+  active_dates: string[];
+  enabled: boolean;
+  updated_at: string;
+}
+
+export interface PersonalStyleProfile {
+  tone_summary: string;
+  formatting_summary: string;
+  avoid_trailing_period_in_chat: boolean;
+  prefer_bullet_lists_for_long: boolean;
+  prefer_arabic_numbers: boolean;
+  prefer_cjk_latin_spacing: boolean;
+  custom_notes: string;
+  total_edits_learned: number;
+  total_entries_analyzed: number;
+  auto_learn_enabled: boolean;
+  updated_at: string;
+}
+
+export interface PersonalMemoryStore {
+  schema_version: number;
+  active_focus_project: string | null;
+  correction_rules: LearnedCorrectionRule[];
+  discovered_terms: DiscoveredTerm[];
+  app_profiles: AppStyleProfile[];
+  project_memories: ProjectMemory[];
+  style_profile: PersonalStyleProfile;
+}
+
+export interface EditLearnSummary {
+  learned_rules: LearnedCorrectionRule[];
+  learned_terms: DiscoveredTerm[];
+  updated_app_key: string | null;
+  style_notes: string[];
+}
+
+export interface EditHistoryEntryResult {
+  entry: StoredLogEntry;
+  learned: EditLearnSummary;
+  memory: PersonalMemoryStore;
 }

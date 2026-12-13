@@ -2,8 +2,9 @@ use crate::platform::{
     compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
 };
 use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
-use std::ffi::c_void;
-use std::os::raw::c_ulong;
+use std::ffi::{c_void, CStr};
+use std::os::raw::{c_char, c_ulong};
+use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -93,6 +94,7 @@ extern "C" {
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
     fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -114,6 +116,14 @@ extern "C" {
         encoding: u32,
         is_external_representation: u8,
     ) -> *mut c_void;
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringGetCString(
+        the_string: *const c_void,
+        buffer: *mut c_char,
+        buffer_size: isize,
+        encoding: u32,
+    ) -> u8;
     fn CFRelease(cf: *mut c_void);
     fn CFMachPortCreateRunLoopSource(
         allocator: *mut c_void,
@@ -365,8 +375,180 @@ pub fn hide_overlay_window(window: &tauri::WebviewWindow) {
     let _ = window.hide();
 }
 
+unsafe fn cfstring_to_rust(cf_obj: *mut c_void) -> Option<String> {
+    if cf_obj.is_null() || CFGetTypeID(cf_obj) != CFStringGetTypeID() {
+        return None;
+    }
+    let mut buf = [0u8; 1024];
+    let ok = CFStringGetCString(
+        cf_obj,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+    ) != 0;
+    if !ok {
+        return None;
+    }
+    let s = CStr::from_ptr(buf.as_ptr() as *const c_char)
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 pub fn get_foreground_hwnd() -> isize {
     0
+}
+
+pub fn get_foreground_window_context() -> Option<String> {
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let system = AXUIElementCreateSystemWide();
+        if system.is_null() {
+            return None;
+        }
+
+        let focused_app = ax_copy_attr(system, "AXFocusedApplication");
+        let app_name = if !focused_app.is_null() {
+            let t = ax_copy_attr(focused_app, "AXTitle");
+            let res = cfstring_to_rust(t);
+            if !t.is_null() {
+                CFRelease(t);
+            }
+            res
+        } else {
+            None
+        };
+
+        let focused_win = if !focused_app.is_null() {
+            let w = ax_copy_attr(focused_app, "AXFocusedWindow");
+            if !w.is_null() {
+                w
+            } else {
+                ax_copy_attr(system, "AXFocusedWindow")
+            }
+        } else {
+            ax_copy_attr(system, "AXFocusedWindow")
+        };
+
+        let win_title = if !focused_win.is_null() {
+            let t = ax_copy_attr(focused_win, "AXTitle");
+            let res = cfstring_to_rust(t).unwrap_or_default();
+            if !t.is_null() {
+                CFRelease(t);
+            }
+            CFRelease(focused_win);
+            res
+        } else {
+            String::new()
+        };
+
+        if !focused_app.is_null() {
+            CFRelease(focused_app);
+        }
+        CFRelease(system);
+
+        crate::platform::format_window_context_label(app_name.as_deref(), &win_title)
+    }
+}
+
+fn macos_launch_agent_plist_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("LaunchAgents")
+            .join("com.shiontype.desktop.plist"),
+    )
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+pub fn sync_startup_and_wake_daemon(auto_start_on_login: bool, _wake_daemon_enabled: bool) {
+    let Some(plist_path) = macos_launch_agent_plist_path() else {
+        return;
+    };
+    if !auto_start_on_login {
+        let _ = std::fs::remove_file(plist_path);
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(parent) = plist_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let exe_escaped = xml_escape(&exe.to_string_lossy());
+    let plist_body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key>\n\
+  <string>com.shiontype.desktop</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array>\n\
+    <string>{exe_escaped}</string>\n\
+    <string>--background</string>\n\
+  </array>\n\
+  <key>RunAtLoad</key>\n\
+  <true/>\n\
+</dict>\n\
+</plist>\n"
+    );
+    let _ = std::fs::write(plist_path, plist_body);
+}
+
+pub fn is_hotkey_binding_currently_pressed(binding: &HotkeyBinding) -> bool {
+    if binding.key.trim().is_empty() {
+        return false;
+    }
+    let Some(main_kc) = key_name_to_mac_keycode(&binding.key) else {
+        return false;
+    };
+    unsafe {
+        if !CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, main_kc) {
+            return false;
+        }
+        for m in &binding.modifiers {
+            let down = match m.as_str() {
+                "Ctrl" | "Control" => {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x3B)
+                        || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x3E)
+                }
+                "Alt" | "Option" => {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x3A)
+                        || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x3D)
+                }
+                "Shift" => {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x38)
+                        || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x3C)
+                }
+                "Win" | "Super" | "Cmd" | "Command" => {
+                    CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x37)
+                        || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, 0x36)
+                }
+                _ => false,
+            };
+            if !down {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 pub fn is_accessibility_trusted() -> bool {

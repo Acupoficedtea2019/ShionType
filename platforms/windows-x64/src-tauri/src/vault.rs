@@ -39,6 +39,10 @@ pub struct StoredLogEntry {
     pub raw_text: String,
     pub polished_text: String,
     pub delivery_status: String,
+    #[serde(default)]
+    pub app_context: String,
+    #[serde(default)]
+    pub edited: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,6 +538,8 @@ fn entry_from_conversion(entry: &ConversionLogEntry) -> StoredLogEntry {
         raw_text: entry.raw_text.clone(),
         polished_text: entry.polished_text.clone(),
         delivery_status: entry.delivery_status.clone(),
+        app_context: entry.app_context.clone(),
+        edited: false,
     }
 }
 
@@ -590,6 +596,7 @@ pub fn parse_legacy_markdown_log(date: &str, content: &str) -> Vec<StoredLogEntr
         let mut raw_text = String::new();
         let mut polished_lines: Vec<String> = Vec::new();
         let mut delivery_status = String::new();
+        let mut app_context = String::new();
         let mut in_polished = false;
 
         for line in lines {
@@ -599,6 +606,9 @@ pub fn parse_legacy_markdown_log(date: &str, content: &str) -> Vec<StoredLogEntr
             } else if let Some(val) = line.strip_prefix("- **整理结果**：") {
                 in_polished = true;
                 polished_lines.push(val.trim_end().to_string());
+            } else if let Some(val) = line.strip_prefix("- **应用上下文**：") {
+                in_polished = false;
+                app_context = val.trim().to_string();
             } else if let Some(val) = line.strip_prefix("- **状态**：") {
                 in_polished = false;
                 delivery_status = val.trim().to_string();
@@ -624,6 +634,8 @@ pub fn parse_legacy_markdown_log(date: &str, content: &str) -> Vec<StoredLogEntr
             raw_text,
             polished_text,
             delivery_status,
+            app_context,
+            edited: false,
         });
     }
 
@@ -640,8 +652,13 @@ pub fn format_day_markdown(date: &str, entries: &[StoredLogEntry]) -> String {
             .duration_ms
             .map(|ms| format!("{ms} ms"))
             .unwrap_or_else(|| "-".to_string());
+        let app_line = if e.app_context.trim().is_empty() {
+            String::new()
+        } else {
+            format!("- **应用上下文**：{}\n", e.app_context.replace('\n', " "))
+        };
         out.push_str(&format!(
-            "## {} · {} ({} · {} · {})\n- **原始转写**：{}\n- **整理结果**：{}\n- **状态**：{}\n\n---\n",
+            "## {} · {} ({} · {} · {})\n- **原始转写**：{}\n- **整理结果**：{}\n{app_line}- **状态**：{}\n\n---\n",
             e.time,
             e.mode_label,
             e.template_label,
@@ -918,6 +935,12 @@ impl VaultManager {
             if sum_dir.is_dir() {
                 let _ = fs::remove_dir_all(&sum_dir);
             }
+            for mem_name in ["personal_memory.shionmem", "personal_memory.json"] {
+                let p = dir.join(mem_name);
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
         if let Some(m_dir) = meetings_dir {
             if m_dir.is_dir() {
@@ -1098,6 +1121,121 @@ impl VaultManager {
         }
         Ok(None)
     }
+
+    pub fn update_day_entry_scoped(
+        &self,
+        vault_root_dir: &Path,
+        scope: crate::state::RecordScope,
+        date: &str,
+        entry_id: &str,
+        new_polished_text: &str,
+    ) -> Result<(StoredLogEntry, StoredLogEntry), String> {
+        let date = validate_date_str(date)?;
+        self.require_unlocked(vault_root_dir)?;
+
+        let mut candidate_dirs = vec![scoped_logs_dir(vault_root_dir, scope)];
+        if scope == crate::state::RecordScope::Local {
+            candidate_dirs.push(vault_root_dir.to_path_buf());
+        }
+
+        for dir in candidate_dirs {
+            let shionlog_path = dir.join(format!("{date}.shionlog"));
+            if shionlog_path.is_file() {
+                let Some(secret) = self.unlocked_secret.as_ref() else {
+                    return Err("隐私锁未解锁".to_string());
+                };
+                let content = fs::read_to_string(&shionlog_path)
+                    .map_err(|e| format!("读取加密日志失败: {e}"))?;
+                let mut items = Vec::new();
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let pt = decrypt_envelope(secret, trimmed)?;
+                    if let Ok(item) = serde_json::from_slice::<StoredLogEntry>(&pt) {
+                        items.push(item);
+                    }
+                }
+                if let Some(pos) = items.iter().position(|e| e.id == entry_id) {
+                    let before = items[pos].clone();
+                    items[pos].polished_text = new_polished_text.to_string();
+                    items[pos].edited = true;
+                    let updated = items[pos].clone();
+
+                    let pk = load_public_key_bytes(vault_root_dir)?;
+                    let tmp_path = dir.join(format!("{date}.shionlog.tmp"));
+                    {
+                        let mut file = OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .open(&tmp_path)
+                            .map_err(|e| format!("打开临时加密日志文件失败: {e}"))?;
+                        for item in &items {
+                            let pt = serde_json::to_vec(item)
+                                .map_err(|e| format!("序列化更新记录失败: {e}"))?;
+                            let env = encrypt_envelope(&pk, &pt)?;
+                            writeln!(file, "{env}")
+                                .map_err(|e| format!("写入更新密文行失败: {e}"))?;
+                        }
+                    }
+                    if fs::rename(&tmp_path, &shionlog_path).is_err() {
+                        let _ = fs::remove_file(&shionlog_path);
+                        fs::rename(&tmp_path, &shionlog_path)
+                            .map_err(|e| format!("替换加密日志文件失败: {e}"))?;
+                    }
+                    return Ok((before, updated));
+                }
+            }
+
+            let md_path = dir.join(format!("{date}.md"));
+            if md_path.is_file() {
+                let raw = fs::read_to_string(&md_path)
+                    .map_err(|e| format!("读取日志文件失败: {e}"))?;
+                let mut items = parse_legacy_markdown_log(date, &raw);
+                if let Some(pos) = items.iter().position(|e| e.id == entry_id) {
+                    let before = items[pos].clone();
+                    items[pos].polished_text = new_polished_text.to_string();
+                    items[pos].edited = true;
+                    let updated = items[pos].clone();
+                    let formatted = format_day_markdown(date, &items);
+                    fs::write(&md_path, formatted)
+                        .map_err(|e| format!("写入更新日志文件失败: {e}"))?;
+                    return Ok((before, updated));
+                }
+            }
+        }
+
+        Err(format!("未找到日期 {date} 下对应的记录 ({entry_id})"))
+    }
+
+    pub fn load_memory_decrypted_scoped(
+        &self,
+        vault_root_dir: &Path,
+        scope: crate::state::RecordScope,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.require_unlocked(vault_root_dir)?;
+        let scoped = scoped_logs_dir(vault_root_dir, scope);
+        let enc_path = scoped.join("personal_memory.shionmem");
+        if enc_path.is_file() {
+            let Some(secret) = self.unlocked_secret.as_ref() else {
+                return Err("隐私锁未解锁，无法读取个人记忆".to_string());
+            };
+            let raw = fs::read_to_string(&enc_path)
+                .map_err(|e| format!("读取加密个人记忆失败: {e}"))?;
+            let pt = decrypt_envelope(secret, &raw)?;
+            return Ok(Some(pt));
+        }
+
+        let plain_path = scoped.join("personal_memory.json");
+        if plain_path.is_file() {
+            let raw = fs::read(&plain_path)
+                .map_err(|e| format!("读取个人记忆文件失败: {e}"))?;
+            return Ok(Some(raw));
+        }
+        Ok(None)
+    }
 }
 
 fn collect_dates_from_dir(dir: &Path, dates: &mut BTreeSet<String>) {
@@ -1227,7 +1365,43 @@ fn migrate_plaintext_dir_to_vault(logs_dir: &Path, public_key: &[u8; 32]) -> Res
             }
         }
     }
+
+    let plain_mem = logs_dir.join("personal_memory.json");
+    if plain_mem.is_file() {
+        if let Ok(bytes) = fs::read(&plain_mem) {
+            if let Ok(env) = encrypt_envelope(public_key, &bytes) {
+                let target = logs_dir.join("personal_memory.shionmem");
+                if fs::write(&target, env).is_ok() {
+                    let _ = fs::remove_file(&plain_mem);
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+pub fn save_memory_encrypted_or_plain_scoped(
+    vault_root_dir: &Path,
+    scope: crate::state::RecordScope,
+    json_bytes: &[u8],
+) -> Result<(), String> {
+    let target_dir = scoped_logs_dir(vault_root_dir, scope);
+    fs::create_dir_all(&target_dir).map_err(|e| format!("创建个人记忆目录失败: {e}"))?;
+
+    if is_vault_initialized(vault_root_dir) {
+        let pk = load_public_key_bytes(vault_root_dir)?;
+        let env = encrypt_envelope(&pk, json_bytes)?;
+        let target = target_dir.join("personal_memory.shionmem");
+        fs::write(&target, env).map_err(|e| format!("写入加密个人记忆失败: {e}"))?;
+        let plain = target_dir.join("personal_memory.json");
+        if plain.is_file() {
+            let _ = fs::remove_file(plain);
+        }
+        return Ok(());
+    }
+
+    let plain = target_dir.join("personal_memory.json");
+    fs::write(plain, json_bytes).map_err(|e| format!("写入个人记忆失败: {e}"))
 }
 
 /// Appends a conversion entry to encrypted `.shionlog` if vault is initialized (without needing unlock),
@@ -1358,6 +1532,7 @@ mod tests {
             raw_text: "测试原始语音".to_string(),
             polished_text: "测试整理后的文本。".to_string(),
             delivery_status: "选区覆盖".to_string(),
+            app_context: String::new(),
         };
         let (path, stored) = append_encrypted_or_plain_log(&dir, &entry).unwrap();
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("shionlog"));
@@ -1446,6 +1621,7 @@ mod tests {
             raw_text: "本地私密日记内容".to_string(),
             polished_text: "本地私密日记内容。".to_string(),
             delivery_status: "已粘贴".to_string(),
+            app_context: String::new(),
         };
         let cloud_entry = ConversionLogEntry {
             mode_label: "云端整理".to_string(),
@@ -1455,6 +1631,7 @@ mod tests {
             raw_text: "云端邮件草稿".to_string(),
             polished_text: "云端邮件草稿。".to_string(),
             delivery_status: "已粘贴".to_string(),
+            app_context: String::new(),
         };
 
         let (local_path, stored_l) = append_encrypted_or_plain_log_scoped(
@@ -1501,6 +1678,8 @@ mod tests {
                     raw_text: "legacy".to_string(),
                     polished_text: "legacy local".to_string(),
                     delivery_status: "ok".to_string(),
+                    app_context: String::new(),
+                    edited: false,
                 })
                 .unwrap(),
             )
@@ -1575,6 +1754,74 @@ mod tests {
         // 5. Locked vault denial
         mgr.lock();
         assert!(mgr.decrypt_audio_file(&logs_dir, &dst_enc).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_day_entry_and_personal_memory_vault_round_trip() {
+        let dir = temp_dir("mem_entry_edit");
+        let mut mgr = VaultManager::new();
+
+        // 1. Plain mode memory + entry append + edit
+        let entry = ConversionLogEntry {
+            mode_label: "极速模式".to_string(),
+            template_label: "智能顺滑".to_string(),
+            model: "Qwen3.5-4B".to_string(),
+            duration_ms: Some(210),
+            raw_text: "测试石音输入法".to_string(),
+            polished_text: "测试石音输入法。".to_string(),
+            delivery_status: "已粘贴".to_string(),
+            app_context: "WeChat".to_string(),
+        };
+        let (_p, stored) = append_encrypted_or_plain_log_scoped(
+            &dir,
+            crate::state::RecordScope::Local,
+            &entry,
+        )
+        .unwrap();
+        save_memory_encrypted_or_plain_scoped(
+            &dir,
+            crate::state::RecordScope::Local,
+            br#"{"schema_version":1,"style_profile":{"tone_summary":"test"}}"#,
+        )
+        .unwrap();
+        assert!(dir.join("local").join("personal_memory.json").is_file());
+
+        // 2. Initialize vault -> migrates personal_memory.json -> .shionmem and .md -> .shionlog
+        mgr.setup_pin(&dir, "A1B2C3", "A1B2C3").unwrap();
+        assert!(dir.join("local").join("personal_memory.shionmem").is_file());
+        assert!(!dir.join("local").join("personal_memory.json").is_file());
+
+        let entries = mgr
+            .read_day_entries_scoped(&dir, crate::state::RecordScope::Local, &stored.date)
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let eid = entries[0].id.clone();
+
+        let (before, updated) = mgr
+            .update_day_entry_scoped(
+                &dir,
+                crate::state::RecordScope::Local,
+                &stored.date,
+                &eid,
+                "测试 ShionType。",
+            )
+            .unwrap();
+        assert_eq!(before.polished_text, "测试石音输入法。");
+        assert_eq!(updated.polished_text, "测试 ShionType。");
+        assert!(updated.edited);
+
+        let entries_after = mgr
+            .read_day_entries_scoped(&dir, crate::state::RecordScope::Local, &stored.date)
+            .unwrap();
+        assert_eq!(entries_after[0].polished_text, "测试 ShionType。");
+
+        let mem_bytes = mgr
+            .load_memory_decrypted_scoped(&dir, crate::state::RecordScope::Local)
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&mem_bytes).contains("tone_summary"));
 
         let _ = fs::remove_dir_all(&dir);
     }

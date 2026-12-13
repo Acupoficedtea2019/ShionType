@@ -1,13 +1,16 @@
 mod asr;
 mod audio;
 mod extensions;
+mod fact_guard;
 mod history_projects;
 mod hotwords;
 mod installer;
 mod llm;
 mod llm_server;
 mod meeting;
+mod personal_memory;
 mod platform;
+mod secrets;
 mod state;
 mod storage;
 mod vault;
@@ -342,7 +345,7 @@ async fn commit_quick_segment(
     let (
         endpoint,
         system_prompts,
-        hotwords,
+        mut hotwords,
         snippets,
         punctuation_style,
         configured_template,
@@ -391,6 +394,20 @@ async fn commit_quick_segment(
     } else {
         EngineSource::Local
     });
+    let mem_store_snap = state.snapshot_personal_memory(log_scope);
+    let mem_ctx = personal_memory::build_dictation_memory_context(
+        &mem_store_snap,
+        app_context.as_deref(),
+        &raw_trimmed,
+    );
+    for extra_hw in mem_ctx.extra_hotwords {
+        if !hotwords
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&extra_hw))
+        {
+            hotwords.push(extra_hw);
+        }
+    }
     let weather_snap = state.weather_cache.read().ok().and_then(|g| g.clone());
     if finish_session {
         emit_snapshot(&app, &state);
@@ -513,13 +530,14 @@ async fn commit_quick_segment(
             snippet_used: false,
         }
     } else {
-        match llm::polish_text_via_endpoint(
+        match llm::polish_text_via_endpoint_with_memory(
             &endpoint,
             effective_template,
             punctuation_style,
             &hotwords,
             prev_ctx,
             app_context.as_deref(),
+            mem_ctx.memory_prompt_hint.as_deref(),
             &pre_corrected,
             &system_prompts,
         )
@@ -649,6 +667,7 @@ async fn commit_quick_segment(
                 raw_text: raw_trimmed,
                 polished_text: cleaned.clone(),
                 delivery_status: delivery,
+                app_context: app_context.clone().unwrap_or_default(),
             };
             let (log_path, stored_opt) =
                 match vault::append_encrypted_or_plain_log_scoped(&logs_dir, log_scope, &log_entry)
@@ -706,6 +725,7 @@ async fn commit_quick_segment(
                 raw_text: raw_trimmed,
                 polished_text: String::new(),
                 delivery_status: format!("整理失败: {err}"),
+                app_context: app_context.clone().unwrap_or_default(),
             };
             if let Ok((_, stored)) =
                 vault::append_encrypted_or_plain_log_scoped(&logs_dir, log_scope, &log_entry)
@@ -1345,6 +1365,25 @@ fn get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
 }
 
 #[tauri::command]
+fn clear_cloud_api_key(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    secrets::clear_stored_cloud_api_key();
+    let snapshot = {
+        let mut guard = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        guard.config.cloud_api.api_key.clear();
+        if guard.config.engine_source == EngineSource::Cloud {
+            guard.llm_ready = false;
+        }
+        storage::save_config(&state.data_dir, &guard.config)?;
+        guard.snapshot()
+    };
+    let _ = app.emit("state-changed", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
 fn set_mode(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1367,8 +1406,13 @@ fn set_mode(
 fn update_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: AppConfig,
+    mut config: AppConfig,
 ) -> Result<AppSnapshot, String> {
+    if config.cloud_api.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+        if let Ok(rt) = state.runtime.lock() {
+            config.cloud_api.api_key = rt.config.cloud_api.api_key.clone();
+        }
+    }
     storage::save_config(&state.data_dir, &config)?;
     if let Ok(mut hk_guard) = state.hotkey_config.write() {
         *hk_guard = config.to_hotkey_runtime_config();
@@ -2229,7 +2273,18 @@ async fn start_setup_install(
         steps[3].status = "active".to_string();
 
         if is_cloud_setup {
-            let cloud_cfg = request.cloud_api.clone().unwrap_or_default();
+            let mut cloud_cfg = request.cloud_api.clone().unwrap_or_default();
+            if cloud_cfg.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+                if let Some(saved_key) = app_clone
+                    .state::<AppState>()
+                    .runtime
+                    .lock()
+                    .ok()
+                    .map(|rt| rt.config.cloud_api.api_key.clone())
+                {
+                    cloud_cfg.api_key = saved_key;
+                }
+            }
             if cloud_cfg.api_key.trim().is_empty() {
                 fail_step(
                     &app_clone,
@@ -2494,6 +2549,9 @@ async fn start_setup_install(
                     .cloud_api
                     .clone()
                     .unwrap_or_else(|| rt.config.cloud_api.clone());
+                if cloud_cfg.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+                    cloud_cfg.api_key = rt.config.cloud_api.api_key.clone();
+                }
                 let detected = llm::detect_cloud_api(
                     &cloud_cfg.api_key,
                     &cloud_cfg.base_url,
@@ -2685,6 +2743,7 @@ fn lock_vault_and_clear_sensitive_runtime(
     };
 
     if vault::is_vault_initialized(&st.logs_dir) {
+        st.clear_in_memory_personal_memories();
         let mut clear_meeting = false;
         if let Ok(mut rt) = st.runtime.lock() {
             if rt.meeting.current_record.is_some() {
@@ -2772,7 +2831,14 @@ fn setup_vault_pin(
         .vault
         .lock()
         .map_err(|_| "vault lock poisoned".to_string())?;
-    vault.setup_pin_with_meetings(&state.logs_dir, Some(&state.meetings_dir), &pin, &confirm_pin)
+    let st = vault.setup_pin_with_meetings(
+        &state.logs_dir,
+        Some(&state.meetings_dir),
+        &pin,
+        &confirm_pin,
+    )?;
+    state.hydrate_personal_memories_locked(&vault);
+    Ok(st)
 }
 
 #[tauri::command]
@@ -2781,7 +2847,9 @@ fn unlock_vault(state: State<'_, AppState>, pin: String) -> Result<VaultStatus, 
         .vault
         .lock()
         .map_err(|_| "vault lock poisoned".to_string())?;
-    vault.unlock(&state.logs_dir, &pin)
+    let st = vault.unlock(&state.logs_dir, &pin)?;
+    state.hydrate_personal_memories_locked(&vault);
+    Ok(st)
 }
 
 #[tauri::command]
@@ -2807,6 +2875,7 @@ fn change_vault_pin(
 fn reset_vault_and_wipe(app: AppHandle, state: State<'_, AppState>) -> Result<VaultStatus, String> {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     state.clear_today_buffers(&today);
+    state.clear_in_memory_personal_memories();
     let st = {
         let mut vault = state
             .vault
@@ -2942,6 +3011,7 @@ async fn summarize_history_day_now(
     let json_bytes =
         serde_json::to_vec(&summary).map_err(|e| format!("序列化总结失败: {e}"))?;
     vault::save_summary_encrypted_or_plain_scoped(&state.logs_dir, scope, &date, &json_bytes)?;
+    ingest_summary_into_personal_memory(&app, &state, scope, Some(&summary), &entries);
     let _ = app.emit("history-projects-updated", &date);
     emit_history_worker_status(
         &app,
@@ -2973,6 +3043,474 @@ fn get_history_worker_status(state: State<'_, AppState>) -> HistoryWorkerStatus 
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| HistoryWorkerStatus::idle("等待空闲时段整理"))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct EditHistoryEntryResult {
+    entry: vault::StoredLogEntry,
+    learned: personal_memory::EditLearnSummary,
+    memory: personal_memory::PersonalMemoryStore,
+}
+
+fn ensure_memory_unlocked_if_vault(state: &AppState) -> Result<(), String> {
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    vault.require_unlocked(&state.logs_dir)
+}
+
+fn persist_personal_memory_scope(
+    app: &AppHandle,
+    state: &AppState,
+    scope: RecordScope,
+    store: &personal_memory::PersonalMemoryStore,
+) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec(store).map_err(|e| format!("序列化个人记忆失败: {e}"))?;
+    vault::save_memory_encrypted_or_plain_scoped(&state.logs_dir, scope, &bytes)?;
+    let _ = app.emit("personal-memory-updated", scope);
+    Ok(())
+}
+
+fn ingest_summary_into_personal_memory(
+    app: &AppHandle,
+    state: &AppState,
+    scope: RecordScope,
+    summary: Option<&DailyProjectSummary>,
+    entries: &[vault::StoredLogEntry],
+) {
+    // Only ingest directly into decrypted memory when Vault is uninitialized or unlocked,
+    // preventing overwriting encrypted .shionmem with an empty unhydrated memory while locked.
+    let vault_ready = state
+        .vault
+        .lock()
+        .map(|v| !vault::is_vault_initialized(&state.logs_dir) || v.is_unlocked())
+        .unwrap_or(false);
+    if !vault_ready {
+        return;
+    }
+
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let updated_snapshot = {
+        let Ok(mut guard) = target.lock() else {
+            return;
+        };
+        personal_memory::ingest_daily_summary(&mut guard, summary, entries);
+        guard.clone()
+    };
+    let _ = persist_personal_memory_scope(app, state, scope, &updated_snapshot);
+}
+
+#[tauri::command]
+fn edit_history_entry_and_learn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    date: String,
+    entry_id: String,
+    new_polished_text: String,
+    scope: Option<RecordScope>,
+) -> Result<EditHistoryEntryResult, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let cleaned = new_polished_text.trim();
+    if cleaned.is_empty() {
+        return Err("修改后的内容不能为空".to_string());
+    }
+
+    let (before_entry, updated_entry) = {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        vault.update_day_entry_scoped(&state.logs_dir, scope, &date, &entry_id, cleaned)?
+    };
+    state.update_today_buffer_entry(scope, &date, &entry_id, cleaned);
+
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let (learned, mem_snapshot) = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        let summary = personal_memory::learn_from_manual_edit(&mut guard, &before_entry, cleaned);
+        (summary, guard.clone())
+    };
+    persist_personal_memory_scope(&app, &state, scope, &mem_snapshot)?;
+
+    Ok(EditHistoryEntryResult {
+        entry: updated_entry,
+        learned,
+        memory: mem_snapshot,
+    })
+}
+
+#[tauri::command]
+fn get_personal_memory(
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    Ok(state.snapshot_personal_memory(scope))
+}
+
+#[tauri::command]
+fn analyze_history_for_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let days = {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let dates = vault.list_log_dates_scoped(&state.logs_dir, scope)?;
+        let mut list = Vec::with_capacity(dates.len());
+        for date in dates.into_iter().rev() {
+            let entries = vault.read_day_entries_scoped(&state.logs_dir, scope, &date)?;
+            let summary = vault
+                .load_summary_decrypted_scoped(&state.logs_dir, scope, &date)
+                .ok()
+                .flatten()
+                .and_then(|b| serde_json::from_slice::<DailyProjectSummary>(&b).ok());
+            list.push((date, entries, summary));
+        }
+        list
+    };
+
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        personal_memory::rebuild_from_history(&mut guard, &days);
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn update_memory_rule_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    rule_id: String,
+    status: personal_memory::MemoryItemStatus,
+    delete: Option<bool>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        if delete.unwrap_or(false) {
+            guard.correction_rules.retain(|r| r.id != rule_id);
+        } else if let Some(rule) = guard.correction_rules.iter_mut().find(|r| r.id == rule_id) {
+            rule.status = status;
+            if status == personal_memory::MemoryItemStatus::Active {
+                rule.confidence = rule.confidence.max(0.95);
+            }
+            rule.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn upsert_memory_correction_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    wrong: String,
+    right: String,
+    app_context_hint: Option<String>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    if wrong.trim().is_empty() || right.trim().is_empty() {
+        return Err("纠错词条的错误写法和标准写法均不能为空".to_string());
+    }
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        personal_memory::upsert_correction_rule(
+            &mut guard,
+            &wrong,
+            &right,
+            0.98,
+            "manual_add",
+            app_context_hint.as_deref(),
+            true,
+        );
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn update_discovered_term_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    term_id: String,
+    status: personal_memory::MemoryItemStatus,
+    delete: Option<bool>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        if delete.unwrap_or(false) {
+            guard.discovered_terms.retain(|t| t.id != term_id);
+        } else if let Some(term) = guard.discovered_terms.iter_mut().find(|t| t.id == term_id) {
+            term.status = status;
+            if status == personal_memory::MemoryItemStatus::Active {
+                term.confidence = term.confidence.max(0.95);
+            }
+            term.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        }
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn upsert_app_style_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    profile: personal_memory::AppStyleProfile,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    if profile.app_key.trim().is_empty() {
+        return Err("应用标识不能为空".to_string());
+    }
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        let mut next = profile;
+        next.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        if let Some(pos) = guard
+            .app_profiles
+            .iter()
+            .position(|p| p.app_key == next.app_key)
+        {
+            guard.app_profiles[pos] = next;
+        } else {
+            guard.app_profiles.push(next);
+        }
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn delete_app_style_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    app_key: String,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        guard.app_profiles.retain(|p| p.app_key != app_key);
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn upsert_project_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    project: personal_memory::ProjectMemory,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    if project.name.trim().is_empty() {
+        return Err("项目名称不能为空".to_string());
+    }
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        let mut next = project;
+        if next.id.trim().is_empty() {
+            next.id = format!("proj_{}", chrono::Local::now().timestamp_millis());
+        }
+        next.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        if let Some(pos) = guard
+            .project_memories
+            .iter()
+            .position(|p| p.id == next.id || p.name.eq_ignore_ascii_case(&next.name))
+        {
+            guard.project_memories[pos] = next;
+        } else {
+            guard.project_memories.push(next);
+        }
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn delete_project_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    project_id: String,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        let removed_name = guard
+            .project_memories
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.name.clone());
+        guard.project_memories.retain(|p| p.id != project_id);
+        if removed_name.is_some() && guard.active_focus_project == removed_name {
+            guard.active_focus_project = None;
+        }
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_active_focus_project(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    project_name: Option<String>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        guard.active_focus_project = project_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn update_personal_style_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+    style_profile: personal_memory::PersonalStyleProfile,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        guard.style_profile = style_profile;
+        guard.style_profile.updated_at =
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn clear_personal_memory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+) -> Result<personal_memory::PersonalMemoryStore, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    ensure_memory_unlocked_if_vault(&state)?;
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let snapshot = {
+        let mut guard = target
+            .lock()
+            .map_err(|_| "personal memory lock poisoned".to_string())?;
+        *guard = personal_memory::PersonalMemoryStore::default();
+        guard.clone()
+    };
+    persist_personal_memory_scope(&app, &state, scope, &snapshot)?;
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -3067,7 +3605,7 @@ async fn polish_raw_text(
     template: PolishTemplate,
 ) -> Result<PolishResult, String> {
     state.mark_user_activity();
-    let (endpoint, system_prompts, hotwords) = {
+    let (endpoint, system_prompts, mut hotwords) = {
         let mut guard = state
             .runtime
             .lock()
@@ -3089,16 +3627,24 @@ async fn polish_raw_text(
     } else {
         EngineSource::Local
     });
+    let mem_snap = state.snapshot_personal_memory(log_scope);
+    let mem_ctx = personal_memory::build_dictation_memory_context(&mem_snap, None, &raw_text);
+    for extra in mem_ctx.extra_hotwords {
+        if !hotwords.iter().any(|h| h.eq_ignore_ascii_case(&extra)) {
+            hotwords.push(extra);
+        }
+    }
     emit_snapshot(&app, &state);
 
     let pre_corrected = hotwords::apply_pinyin_hotwords(&raw_text, &hotwords);
-    let outcome = llm::polish_text_via_endpoint(
+    let outcome = llm::polish_text_via_endpoint_with_memory(
         &endpoint,
         template,
         PunctuationStyle::Smart,
         &hotwords,
         None,
         None,
+        mem_ctx.memory_prompt_hint.as_deref(),
         &pre_corrected,
         &system_prompts,
     )
@@ -3113,6 +3659,7 @@ async fn polish_raw_text(
             raw_text: raw_text.clone(),
             polished_text: res.cleaned_text.clone(),
             delivery_status: "工作台输出".to_string(),
+            app_context: String::new(),
         },
         Err(err) => ConversionLogEntry {
             mode_label: "诊断工作台".to_string(),
@@ -3122,6 +3669,7 @@ async fn polish_raw_text(
             raw_text: raw_text.clone(),
             polished_text: String::new(),
             delivery_status: format!("整理失败: {err}"),
+            app_context: String::new(),
         },
     };
     let (log_path, stored_opt) = match vault::append_encrypted_or_plain_log_scoped(
@@ -3274,11 +3822,17 @@ async fn check_llm_health(
 
 #[tauri::command]
 fn detect_cloud_api_config(
-    api_key: String,
+    state: State<'_, AppState>,
+    mut api_key: String,
     base_url: String,
     api_format: CloudApiFormat,
     model: String,
 ) -> llm::DetectedCloudEndpoint {
+    if api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+        if let Ok(rt) = state.runtime.lock() {
+            api_key = rt.config.cloud_api.api_key.clone();
+        }
+    }
     llm::detect_cloud_api(&api_key, &base_url, api_format, &model)
 }
 
@@ -3286,8 +3840,13 @@ fn detect_cloud_api_config(
 async fn test_cloud_api_connection(
     app: AppHandle,
     state: State<'_, AppState>,
-    cloud_api: CloudApiConfig,
+    mut cloud_api: CloudApiConfig,
 ) -> Result<LlmHealthStatus, String> {
+    if cloud_api.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+        if let Ok(rt) = state.runtime.lock() {
+            cloud_api.api_key = rt.config.cloud_api.api_key.clone();
+        }
+    }
     let status = llm::test_cloud_connection(&cloud_api).await;
     let is_cloud = state
         .runtime
@@ -5206,6 +5765,11 @@ pub fn run() {
                 today_log_path,
                 setup_required,
             );
+            if !vault::is_vault_initialized(&state.logs_dir) {
+                if let Ok(v) = state.vault.lock() {
+                    state.hydrate_personal_memories_locked(&v);
+                }
+            }
             let hk_cfg_arc = Arc::clone(&state.hotkey_config);
             let capture_arc = Arc::clone(&state.hotkey_capture_mode);
             let toggle_active_arc = Arc::clone(&state.toggle_session_active);
@@ -5795,6 +6359,13 @@ pub fn run() {
                                             RecordScope::Cloud => last_cloud_buf_fp = Some(fp),
                                         }
                                     }
+                                    ingest_summary_into_personal_memory(
+                                        &idle_app,
+                                        &st,
+                                        target_scope,
+                                        Some(&summary),
+                                        &entries,
+                                    );
                                     let _ = idle_app.emit("history-projects-updated", &target_date);
                                 }
                             }
@@ -5848,6 +6419,7 @@ pub fn run() {
             get_snapshot,
             set_mode,
             update_config,
+            clear_cloud_api_key,
             hide_main_window,
             minimize_main_window,
             set_hotkey_capture_mode,
@@ -5905,6 +6477,19 @@ pub fn run() {
             summarize_history_day_now,
             export_day_log_markdown,
             get_history_worker_status,
+            edit_history_entry_and_learn,
+            get_personal_memory,
+            analyze_history_for_memory,
+            update_memory_rule_status,
+            upsert_memory_correction_rule,
+            update_discovered_term_status,
+            upsert_app_style_profile,
+            delete_app_style_profile,
+            upsert_project_memory,
+            delete_project_memory,
+            set_active_focus_project,
+            update_personal_style_profile,
+            clear_personal_memory,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShionType");
