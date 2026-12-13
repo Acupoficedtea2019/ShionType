@@ -1,0 +1,56 @@
+name: Build macOS DMG (Apple Silicon)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-macos-dmg:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: platforms/macos-arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: platforms/macos-arm64/package-lock.json
+
+      - name: Setup Rust (aarch64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platforms/macos-arm64/src-tauri
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --release --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
+
+      - name: Build ShionType .dmg
+        run: npm run tauri build -- --target aarch64-apple-darwin --bundles dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShionType-macOS-AppleSilicon-DMG
+          path: platforms/macos-arm64/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error

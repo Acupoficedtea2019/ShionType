@@ -1,0 +1,60 @@
+# Dependencies & Build Outputs
+node_modules
+node_modules/
+dist/
+dist-ssr/
+src-tauri/target
+src-tauri/target/
+
+# Local Models, Binaries & User Drafts
+models
+models/
+drafts/
+*.gguf
+*.onnx
+*.ort
+*.bin
+src-tauri/binaries/*.exe
+src-tauri/binaries/llama-server*
+
+# Logs & Environment
+logs/
+glossary/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+.env
+.env.*
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+*.swp
+*.lnk
+ShionType-*-src.zip
+.vscode/
+.idea/
+
+# Per-platform build caches & release binaries
+platforms/*/node_modules
+platforms/*/node_modules/
+platforms/*/dist/
+platforms/*/src-tauri/target
+platforms/*/src-tauri/target/
+platforms/*/models
+platforms/*/models/
+platforms/*/drafts/
+platforms/*/logs/
+platforms/*/glossary/
+platforms/*/src-tauri/binaries/*.exe
+platforms/*/src-tauri/binaries/llama-server*
+platforms/*/releases/*.exe
+platforms/*/releases/*.dmg
+platforms/*/releases/*.zip
+*.msi
+
+# Root release installers
+/releases/*.exe
+/releases/*.dmg
+/releases/*.zip

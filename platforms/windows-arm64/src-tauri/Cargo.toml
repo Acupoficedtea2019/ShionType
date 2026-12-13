@@ -1,0 +1,46 @@
+[package]
+name = "shion-type"
+version = "0.8.0"
+description = "Offline-first low-latency AI voice input & dictation workbench"
+authors = ["ShionType Contributors"]
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "shion_type_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.dev]
+debug = 0
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+cpal = "0.15"
+arboard = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+chrono = { version = "0.4", features = ["serde"] }
+sherpa-onnx = "2.0.4"
+
+[target.'cfg(not(any(target_os = "windows", target_os = "macos")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

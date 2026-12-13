@@ -1,0 +1,831 @@
+use crate::platform::{compute_overlay_anchor_pos, HotkeyAction, LogicalRect};
+use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
+use std::ffi::c_void;
+use std::os::raw::c_ulong;
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use std::time::Duration;
+use tauri::{LogicalPosition, Position};
+
+const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
+const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_TAP_OPTION_DEFAULT: u32 = 0;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+const K_AX_VALUE_CGRECT_TYPE: i32 = 3;
+
+const K_CG_EVENT_KEY_DOWN: u32 = 10;
+const K_CG_EVENT_KEY_UP: u32 = 11;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+
+const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+const SYNTHETIC_EVENT_TAG: i64 = 0x4F53_5449;
+
+const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+const NX_DEVICE_L_CTL: u64 = 0x0000_0001;
+const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
+const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
+const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+const NX_DEVICE_R_CTL: u64 = 0x0000_2000;
+
+const K_VK_RETURN: u16 = 0x24;
+const K_VK_ESCAPE: u16 = 0x35;
+const K_VK_DELETE: u16 = 0x33;
+const K_VK_ANSI_V: u16 = 0x09;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(
+        source: *mut c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventGetFlags(event: *mut c_void) -> u64;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *mut c_void,
+        string_length: c_ulong,
+        unicode_string: *const u16,
+    );
+    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+    fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: unsafe extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
+    fn CFStringCreateWithBytes(
+        alloc: *const c_void,
+        bytes: *const u8,
+        num_bytes: isize,
+        encoding: u32,
+        is_external_representation: u8,
+    ) -> *mut c_void;
+    fn CFRelease(cf: *mut c_void);
+    fn CFMachPortCreateRunLoopSource(
+        allocator: *mut c_void,
+        port: *mut c_void,
+        order: isize,
+    ) -> *mut c_void;
+    fn CFRunLoopGetCurrent() -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRun();
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateSystemWide() -> *mut c_void;
+    fn AXUIElementCopyAttributeValue(
+        element: *mut c_void,
+        attribute: *mut c_void,
+        value: *mut *mut c_void,
+    ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: *mut c_void,
+        parameterized_attribute: *mut c_void,
+        parameter: *mut c_void,
+        result: *mut *mut c_void,
+    ) -> i32;
+    fn AXValueGetValue(value: *mut c_void, value_type: i32, value_ptr: *mut c_void) -> u8;
+}
+
+unsafe fn ax_cf_str(s: &str) -> *mut c_void {
+    CFStringCreateWithBytes(
+        ptr::null(),
+        s.as_ptr(),
+        s.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+        0,
+    )
+}
+
+unsafe fn ax_copy_attr(element: *mut c_void, attr_name: &str) -> *mut c_void {
+    let key = ax_cf_str(attr_name);
+    if key.is_null() {
+        return ptr::null_mut();
+    }
+    let mut out: *mut c_void = ptr::null_mut();
+    let err = AXUIElementCopyAttributeValue(element, key, &mut out);
+    CFRelease(key);
+    if err == 0 {
+        out
+    } else {
+        if !out.is_null() {
+            CFRelease(out);
+        }
+        ptr::null_mut()
+    }
+}
+
+fn detect_cursor_anchor_logical() -> Option<LogicalRect> {
+    unsafe {
+        if AXIsProcessTrusted() != 0 {
+            let system = AXUIElementCreateSystemWide();
+            if !system.is_null() {
+                let focused = ax_copy_attr(system, "AXFocusedUIElement");
+                CFRelease(system);
+
+                if !focused.is_null() {
+                    // Tier 1: Exact text caret bounds via AXSelectedTextRange + AXBoundsForRange.
+                    let range = ax_copy_attr(focused, "AXSelectedTextRange");
+                    if !range.is_null() {
+                        let bounds_attr = ax_cf_str("AXBoundsForRange");
+                        let mut bounds_val: *mut c_void = ptr::null_mut();
+                        let ok = !bounds_attr.is_null()
+                            && AXUIElementCopyParameterizedAttributeValue(
+                                focused,
+                                bounds_attr,
+                                range,
+                                &mut bounds_val,
+                            ) == 0;
+                        if !bounds_attr.is_null() {
+                            CFRelease(bounds_attr);
+                        }
+                        CFRelease(range);
+
+                        if ok && !bounds_val.is_null() {
+                            let mut rect = CGRect::default();
+                            let got = AXValueGetValue(
+                                bounds_val,
+                                K_AX_VALUE_CGRECT_TYPE,
+                                (&mut rect as *mut CGRect).cast(),
+                            ) != 0;
+                            CFRelease(bounds_val);
+                            if got
+                                && rect.size.height > 1.0
+                                && rect.size.height < 160.0
+                                && (rect.origin.x.abs() > 0.5 || rect.origin.y.abs() > 0.5)
+                            {
+                                CFRelease(focused);
+                                return Some(LogicalRect {
+                                    x: rect.origin.x,
+                                    y: rect.origin.y,
+                                    w: rect.size.width.clamp(2.0, 16.0),
+                                    h: rect.size.height,
+                                });
+                            }
+                        } else if !bounds_val.is_null() {
+                            CFRelease(bounds_val);
+                        }
+                    }
+
+                    // Tier 2: Focused input field position & size fallback.
+                    let pos_val = ax_copy_attr(focused, "AXPosition");
+                    let size_val = ax_copy_attr(focused, "AXSize");
+                    CFRelease(focused);
+
+                    let mut pt = CGPoint::default();
+                    let mut sz = CGSize::default();
+                    let got_pt = !pos_val.is_null()
+                        && AXValueGetValue(
+                            pos_val,
+                            K_AX_VALUE_CGPOINT_TYPE,
+                            (&mut pt as *mut CGPoint).cast(),
+                        ) != 0;
+                    let got_sz = !size_val.is_null()
+                        && AXValueGetValue(
+                            size_val,
+                            K_AX_VALUE_CGSIZE_TYPE,
+                            (&mut sz as *mut CGSize).cast(),
+                        ) != 0;
+                    if !pos_val.is_null() {
+                        CFRelease(pos_val);
+                    }
+                    if !size_val.is_null() {
+                        CFRelease(size_val);
+                    }
+
+                    if got_pt && got_sz && sz.width > 12.0 && sz.height > 12.0 && sz.height <= 260.0
+                    {
+                        return Some(LogicalRect {
+                            x: pt.x,
+                            y: pt.y,
+                            w: 4.0,
+                            h: sz.height,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Tier 3: Mouse pointer position (global CG logical coordinates).
+        let ev = CGEventCreate(ptr::null_mut());
+        if !ev.is_null() {
+            let pt = CGEventGetLocation(ev);
+            CFRelease(ev);
+            return Some(LogicalRect {
+                x: pt.x,
+                y: pt.y,
+                w: 6.0,
+                h: 16.0,
+            });
+        }
+    }
+    None
+}
+
+pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
+    let mut monitors: Vec<LogicalRect> = window
+        .available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let scale = m.scale_factor().max(0.5);
+            let p = m.position();
+            let s = m.size();
+            LogicalRect {
+                x: p.x as f64 / scale,
+                y: p.y as f64 / scale,
+                w: s.width as f64 / scale,
+                h: s.height as f64 / scale,
+            }
+        })
+        .collect();
+
+    if monitors.is_empty() {
+        if let Ok(Some(m)) = window.primary_monitor() {
+            let scale = m.scale_factor().max(0.5);
+            let p = m.position();
+            let s = m.size();
+            monitors.push(LogicalRect {
+                x: p.x as f64 / scale,
+                y: p.y as f64 / scale,
+                w: s.width as f64 / scale,
+                h: s.height as f64 / scale,
+            });
+        }
+    }
+
+    let Some(&primary) = monitors.first() else {
+        return;
+    };
+
+    let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
+    let (win_w, win_h) = window
+        .outer_size()
+        .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+        .unwrap_or((340.0, 44.0));
+
+    if let Some(anchor) = detect_cursor_anchor_logical() {
+        let mon = monitors
+            .iter()
+            .copied()
+            .find(|m| {
+                anchor.x >= m.x
+                    && anchor.x <= m.x + m.w
+                    && anchor.y >= m.y
+                    && anchor.y <= m.y + m.h
+            })
+            .unwrap_or(primary);
+
+        let (x, y) = compute_overlay_anchor_pos(anchor, win_w, win_h, mon, 36.0, 108.0, 12.0);
+        let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
+    } else {
+        let x = primary.x + ((primary.w - win_w) / 2.0).max(0.0);
+        let y = primary.y + (primary.h - win_h - 128.0).max(36.0);
+        let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
+    }
+}
+
+pub fn configure_overlay_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let _ = window.set_shadow(false);
+    let _ = window.set_background_color(None);
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_visible_on_all_workspaces(true);
+    let _ = window.set_focusable(false);
+    let _ = window.set_ignore_cursor_events(true);
+    Ok(())
+}
+
+pub fn get_foreground_hwnd() -> isize {
+    0
+}
+
+pub fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
+    let target = match kind {
+        "input" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
+        "mic" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+        _ => "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    };
+    Command::new("open")
+        .arg(target)
+        .spawn()
+        .map_err(|e| format!("打开系统设置失败: {e}"))?;
+    Ok(())
+}
+
+unsafe fn post_tagged_key(keycode: u16, key_down: bool, flags: Option<u64>) -> Result<(), String> {
+    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM);
+    let ev = CGEventCreateKeyboardEvent(src, keycode, key_down);
+    if !src.is_null() {
+        CFRelease(src);
+    }
+    if ev.is_null() {
+        return Err("CGEventCreateKeyboardEvent returned null".to_string());
+    }
+    CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_TAG);
+    if let Some(f) = flags {
+        CGEventSetFlags(ev, f);
+    }
+    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+    CFRelease(ev);
+    Ok(())
+}
+
+pub fn send_cmd_v() -> Result<(), String> {
+    unsafe {
+        post_tagged_key(K_VK_ANSI_V, true, Some(K_CG_EVENT_FLAG_MASK_COMMAND))?;
+        post_tagged_key(K_VK_ANSI_V, false, Some(K_CG_EVENT_FLAG_MASK_COMMAND))?;
+    }
+    Ok(())
+}
+
+pub fn type_text_unicode(text: &str) -> Result<(), String> {
+    type_text_unicode_paced(text, 4)
+}
+
+pub fn type_text_unicode_paced(text: &str, per_char_delay_ms: u64) -> Result<(), String> {
+    let sanitized = text.replace('\r', " ").replace('\n', " ");
+    let utf16: Vec<u16> = sanitized.encode_utf16().collect();
+    if utf16.is_empty() {
+        return Ok(());
+    }
+
+    unsafe {
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM);
+        for unit in utf16 {
+            let down = CGEventCreateKeyboardEvent(src, 0, true);
+            let up = CGEventCreateKeyboardEvent(src, 0, false);
+            if down.is_null() || up.is_null() {
+                if !down.is_null() {
+                    CFRelease(down);
+                }
+                if !up.is_null() {
+                    CFRelease(up);
+                }
+                if !src.is_null() {
+                    CFRelease(src);
+                }
+                return Err("CGEventCreateKeyboardEvent failed for Unicode input".to_string());
+            }
+            CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_TAG);
+            CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_EVENT_TAG);
+            CGEventKeyboardSetUnicodeString(down, 1, &unit);
+            CGEventKeyboardSetUnicodeString(up, 1, &unit);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(down);
+            CFRelease(up);
+            if per_char_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(per_char_delay_ms));
+            }
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+    }
+    Ok(())
+}
+
+pub fn send_backspaces(count: usize) -> Result<(), String> {
+    for _ in 0..count {
+        unsafe {
+            post_tagged_key(K_VK_DELETE, true, None)?;
+            post_tagged_key(K_VK_DELETE, false, None)?;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(())
+}
+
+pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
+    match name.trim() {
+        "RightAlt" | "AltRight" => Some(0x3D),
+        "LeftAlt" | "AltLeft" => Some(0x3A),
+        "RightCtrl" | "ControlRight" => Some(0x3E),
+        "LeftCtrl" | "ControlLeft" => Some(0x3B),
+        "RightShift" | "ShiftRight" => Some(0x3C),
+        "LeftShift" | "ShiftLeft" => Some(0x38),
+        "LeftWin" | "MetaLeft" => Some(0x37),
+        "RightWin" | "MetaRight" => Some(0x36),
+        "CapsLock" => Some(0x39),
+        "Space" => Some(0x31),
+        "Tab" => Some(0x30),
+        "Backquote" => Some(0x32),
+        "Minus" => Some(0x1B),
+        "Equal" => Some(0x18),
+        "F1" => Some(0x7A),
+        "F2" => Some(0x78),
+        "F3" => Some(0x63),
+        "F4" => Some(0x76),
+        "F5" => Some(0x60),
+        "F6" => Some(0x61),
+        "F7" => Some(0x62),
+        "F8" => Some(0x64),
+        "F9" => Some(0x65),
+        "F10" => Some(0x6D),
+        "F11" => Some(0x67),
+        "F12" => Some(0x6F),
+        "KeyA" | "A" => Some(0x00),
+        "KeyB" | "B" => Some(0x0B),
+        "KeyC" | "C" => Some(0x08),
+        "KeyD" | "D" => Some(0x02),
+        "KeyE" | "E" => Some(0x0E),
+        "KeyF" | "F" => Some(0x03),
+        "KeyG" | "G" => Some(0x05),
+        "KeyH" | "H" => Some(0x04),
+        "KeyI" | "I" => Some(0x22),
+        "KeyJ" | "J" => Some(0x26),
+        "KeyK" | "K" => Some(0x28),
+        "KeyL" | "L" => Some(0x25),
+        "KeyM" | "M" => Some(0x2E),
+        "KeyN" | "N" => Some(0x2D),
+        "KeyO" | "O" => Some(0x1F),
+        "KeyP" | "P" => Some(0x23),
+        "KeyQ" | "Q" => Some(0x0C),
+        "KeyR" | "R" => Some(0x0F),
+        "KeyS" | "S" => Some(0x01),
+        "KeyT" | "T" => Some(0x11),
+        "KeyU" | "U" => Some(0x20),
+        "KeyV" | "V" => Some(0x09),
+        "KeyW" | "W" => Some(0x0D),
+        "KeyX" | "X" => Some(0x07),
+        "KeyY" | "Y" => Some(0x10),
+        "KeyZ" | "Z" => Some(0x06),
+        "Digit0" | "0" => Some(0x1D),
+        "Digit1" | "1" => Some(0x12),
+        "Digit2" | "2" => Some(0x13),
+        "Digit3" | "3" => Some(0x14),
+        "Digit4" | "4" => Some(0x15),
+        "Digit5" | "5" => Some(0x17),
+        "Digit6" | "6" => Some(0x16),
+        "Digit7" | "7" => Some(0x1A),
+        "Digit8" | "8" => Some(0x1C),
+        "Digit9" | "9" => Some(0x19),
+        _ => None,
+    }
+}
+
+fn modifier_flag_mask(modifier: &str) -> u64 {
+    match modifier {
+        "Alt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        "Ctrl" => K_CG_EVENT_FLAG_MASK_CONTROL,
+        "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
+        "Win" | "Super" => K_CG_EVENT_FLAG_MASK_COMMAND,
+        _ => 0,
+    }
+}
+
+fn modifier_keycode_is_down(keycode: u16, flags: u64) -> Option<bool> {
+    match keycode {
+        0x3D => Some((flags & NX_DEVICE_R_ALT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0),
+        0x3A => Some((flags & NX_DEVICE_L_ALT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0),
+        0x3E => Some((flags & NX_DEVICE_R_CTL) != 0 || (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0),
+        0x3B => Some((flags & NX_DEVICE_L_CTL) != 0 || (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0),
+        0x3C => Some((flags & NX_DEVICE_R_SHIFT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0),
+        0x38 => Some((flags & NX_DEVICE_L_SHIFT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0),
+        0x37 => Some((flags & NX_DEVICE_L_CMD) != 0 || (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0),
+        0x36 => Some((flags & NX_DEVICE_R_CMD) != 0 || (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0),
+        0x39 => Some((flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0),
+        _ => None,
+    }
+}
+
+fn is_modifier_keycode(keycode: u16) -> bool {
+    matches!(
+        keycode,
+        0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E
+    )
+}
+
+fn matches_binding(keycode: u16, flags: u64, binding: &HotkeyBinding) -> bool {
+    if binding.key.trim().is_empty() {
+        return false;
+    }
+    let Some(target) = key_name_to_mac_keycode(&binding.key) else {
+        return false;
+    };
+    if keycode != target {
+        return false;
+    }
+    binding.modifiers.iter().all(|m| {
+        let mask = modifier_flag_mask(m.as_str());
+        mask != 0 && (flags & mask) != 0
+    })
+}
+
+struct HookSharedState {
+    config: Arc<RwLock<HotkeyRuntimeConfig>>,
+    capture_mode: Arc<AtomicBool>,
+    toggle_active: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<HotkeyAction>,
+    hold_held: AtomicBool,
+    toggle_key_held: AtomicBool,
+    review_held: AtomicBool,
+    tap_port: AtomicPtr<c_void>,
+}
+
+static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
+
+unsafe extern "C" fn cg_event_callback(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    _user_info: *mut c_void,
+) -> *mut c_void {
+    let Some(shared) = HOOK_STATE.get() else {
+        return event;
+    };
+
+    if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+        || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+    {
+        let tap = shared.tap_port.load(Ordering::Relaxed);
+        if !tap.is_null() {
+            CGEventTapEnable(tap, true);
+        }
+        return event;
+    }
+
+    if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == SYNTHETIC_EVENT_TAG {
+        return event;
+    }
+
+    if shared.capture_mode.load(Ordering::Relaxed) {
+        return event;
+    }
+
+    let keycode = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+    let flags = CGEventGetFlags(event);
+
+    let (is_down, is_up) = match event_type {
+        K_CG_EVENT_KEY_DOWN => (true, false),
+        K_CG_EVENT_KEY_UP => (false, true),
+        K_CG_EVENT_FLAGS_CHANGED => match modifier_keycode_is_down(keycode, flags) {
+            Some(true) => (true, false),
+            Some(false) => (false, true),
+            None => return event,
+        },
+        _ => return event,
+    };
+
+    let Ok(cfg) = shared.config.try_read() else {
+        return event;
+    };
+
+    if is_up {
+        if let Some(ref tb) = cfg.toggle_binding {
+            if key_name_to_mac_keycode(&tb.key) == Some(keycode) {
+                shared.toggle_key_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref rb) = cfg.review_binding {
+            if key_name_to_mac_keycode(&rb.key) == Some(keycode) {
+                shared.review_held.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    if shared.hold_held.load(Ordering::Relaxed) {
+        if is_down && keycode == K_VK_ESCAPE {
+            shared.hold_held.store(false, Ordering::SeqCst);
+            let _ = shared.event_tx.send(HotkeyAction::CancelListening);
+            return ptr::null_mut();
+        }
+
+        if let Some(ref hold_hk) = cfg.hold_binding {
+            let trigger_match = key_name_to_mac_keycode(&hold_hk.key) == Some(keycode);
+            let mod_released = hold_hk.modifiers.iter().any(|m| {
+                let mask = modifier_flag_mask(m.as_str());
+                mask != 0 && (flags & mask) == 0
+            });
+
+            if (is_up && trigger_match) || mod_released {
+                shared.hold_held.store(false, Ordering::SeqCst);
+                let _ = shared.event_tx.send(HotkeyAction::HoldUp);
+                if trigger_match && !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+                return event;
+            }
+
+            if is_down && trigger_match && !is_modifier_keycode(keycode) {
+                return ptr::null_mut();
+            }
+        } else {
+            shared.hold_held.store(false, Ordering::SeqCst);
+        }
+    }
+
+    if shared.toggle_active.load(Ordering::Relaxed) {
+        if is_down && keycode == K_VK_RETURN {
+            let _ = shared.event_tx.send(HotkeyAction::ToggleConfirmEnd);
+            return ptr::null_mut();
+        }
+        if is_down && keycode == K_VK_ESCAPE {
+            let _ = shared.event_tx.send(HotkeyAction::CancelListening);
+            return ptr::null_mut();
+        }
+        if is_down {
+            if let Some(ref toggle_hk) = cfg.toggle_binding {
+                if matches_binding(keycode, flags, toggle_hk) {
+                    if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
+                        let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
+                    }
+                    return ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    if !cfg.global_enabled {
+        return event;
+    }
+
+    if cfg.toggle_enabled && is_down {
+        if let Some(ref toggle_hk) = cfg.toggle_binding {
+            if matches_binding(keycode, flags, toggle_hk) {
+                if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
+                    let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
+                }
+                if !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+                return event;
+            }
+        }
+    }
+
+    if cfg.hold_enabled && is_down {
+        if let Some(ref hold_hk) = cfg.hold_binding {
+            if matches_binding(keycode, flags, hold_hk) {
+                if !shared.hold_held.swap(true, Ordering::SeqCst) {
+                    let _ = shared.event_tx.send(HotkeyAction::HoldDown);
+                }
+                if !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+                return event;
+            }
+        }
+    }
+
+    if is_down {
+        if let Some(ref review_hk) = cfg.review_binding {
+            if matches_binding(keycode, flags, review_hk) {
+                if !shared.review_held.swap(true, Ordering::SeqCst) {
+                    let _ = shared.event_tx.send(HotkeyAction::ReviewToggle);
+                }
+                if !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    event
+}
+
+pub fn start_hotkey_hook(
+    config: Arc<RwLock<HotkeyRuntimeConfig>>,
+    capture_mode: Arc<AtomicBool>,
+    toggle_active: Arc<AtomicBool>,
+    event_tx: mpsc::Sender<HotkeyAction>,
+) {
+    let _ = HOOK_STATE.set(HookSharedState {
+        config,
+        capture_mode,
+        toggle_active,
+        event_tx,
+        hold_held: AtomicBool::new(false),
+        toggle_key_held: AtomicBool::new(false),
+        review_held: AtomicBool::new(false),
+        tap_port: AtomicPtr::new(ptr::null_mut()),
+    });
+
+    std::thread::spawn(|| unsafe {
+        let mask = (1_u64 << K_CG_EVENT_KEY_DOWN)
+            | (1_u64 << K_CG_EVENT_KEY_UP)
+            | (1_u64 << K_CG_EVENT_FLAGS_CHANGED);
+        let tap = CGEventTapCreate(
+            K_CG_SESSION_EVENT_TAP,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_DEFAULT,
+            mask,
+            cg_event_callback,
+            ptr::null_mut(),
+        );
+        if tap.is_null() {
+            eprintln!("warning: CGEventTapCreate failed; Accessibility / Input Monitoring permission may be required.");
+            return;
+        }
+        if let Some(shared) = HOOK_STATE.get() {
+            shared.tap_port.store(tap, Ordering::SeqCst);
+        }
+        let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
+        if source.is_null() {
+            CFRelease(tap);
+            return;
+        }
+        let run_loop = CFRunLoopGetCurrent();
+        CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+        CFRunLoopRun();
+        CFRelease(source);
+        CFRelease(tap);
+    });
+}
+
+pub fn detect_system_language() -> &'static str {
+    if let Ok(output) = std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLanguages"])
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                let cleaned = line
+                    .trim()
+                    .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '"' | '\''))
+                    .trim()
+                    .to_ascii_lowercase();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if cleaned.starts_with("zh") {
+                    return "zh";
+                }
+                return "en";
+            }
+        }
+    }
+
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let normalized = val.trim().to_ascii_lowercase();
+            if !normalized.is_empty() {
+                if normalized.starts_with("zh") {
+                    return "zh";
+                }
+                return "en";
+            }
+        }
+    }
+
+    "en"
+}
