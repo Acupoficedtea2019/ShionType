@@ -18,4 +18,4 @@
 export SHERPA_ONNX_ARCHIVE_DIR="$HOME/sherpa-cache"
 bash scripts/build-macos-dmg.sh
 ```
-或直接通过仓库根目录下的 `.github/workflows/build-macos-dmg.yml` 在 GitHub Actions (`macos-14`) 云端自动构建并生成 `.dmg` 安装包。
+或直接通过仓库根目录下的 `.github/workflows/build-macos-dmg.yml` 在 GitHub Actions (`macos-15`) 云端自动构建并生成 `.dmg` 安装包。
