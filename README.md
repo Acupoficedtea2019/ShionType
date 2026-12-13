@@ -15,6 +15,7 @@
   <a href="#时间轴工作复盘">时间轴工作复盘</a> ·
   <a href="#本地与云端双引擎">本地与云端双引擎</a> ·
   <a href="#多场景特色体验">多场景特色体验</a> ·
+  <a href="#工作架构与流程图">架构与流程</a> ·
   <a href="#跨平台支持">跨平台支持</a>
 </p>
 
@@ -84,6 +85,86 @@ flowchart LR
   <br>
   <sub><b>桌面悬浮陪伴</b> · 时音动态形象与极简实时识别字幕气泡自由切换</sub>
 </p>
+
+## 工作架构与流程图
+
+ShionType 采用 **Tauri v2（Rust 核心 + React 19 / TypeScript 前端）** 驱动桌面端，将低延迟本机音频/语音识别（ASR）嵌入 Rust 进程内部，将大模型（LLM）通过 Sidecar / 云端接口进行推理隔离，并由空闲后台调度器自动完成每日时间轴工作复盘。
+
+### 系统总体架构
+
+```mermaid
+flowchart TB
+    subgraph UI_LAYER["交互界面层 (React 19 + TypeScript)"]
+        UI1["主工作台 · 语音输入 / 会议纪要 / 历史时间轴 / 引擎管理"]
+        UI2["无焦点悬浮窗 · 时音动态陪伴 / 极简实时识别字幕"]
+    end
+
+    subgraph CORE_LAYER["Rust 核心与平台适配层 (Tauri v2)"]
+        CORE["状态机与调度中心 · Tauri IPC 命令与事件流"]
+        PLAT["跨平台薄适配 · Win32 底层钩子 / macOS CGEventTap / 剪贴板保护粘贴"]
+        AUDIO["音频引擎 · 16kHz PCM 采集与线上会议双轨内录"]
+        WORKER["空闲后台复盘调度器 · 前台抢占让路与失败退避"]
+    end
+
+    subgraph AI_LAYER["双阶段推理引擎层"]
+        ASR["进程内本地 ASR · sherpa-onnx (Silero VAD + Paraformer / SenseVoice / Qwen3-ASR / Whisper)"]
+        LOCAL_LLM["本地大模型 · llama-server Sidecar / 骁龙 X GenieX NPU (Qwen3.5)"]
+        CLOUD_LLM["云端大模型 · DeepSeek / OpenAI / Anthropic 兼容接口"]
+    end
+
+    subgraph STORE_LAYER["物理隔离与加密存储层"]
+        VAULT_L["本地记录库 · logs/local (.shionlog / 本地会议)"]
+        VAULT_C["云端记录库 · logs/cloud (.shionlog / 云端会议)"]
+    end
+
+    UI1 <-->|"IPC 实时状态推送"| CORE
+    UI2 <-->|"实时转写草稿与声纹波纹"| CORE
+    CORE <--> PLAT
+    CORE -->|"16kHz 单声道帧"| AUDIO
+    AUDIO -->|"实时音频流"| ASR
+    ASR -->|"流式草稿 + 精识别文本"| CORE
+    CORE <-->|"本地日志仅走本机推理"| LOCAL_LLM
+    CORE <-->|"云端会话与云端复盘"| CLOUD_LLM
+    CORE <-->|"本地作用域加密落盘"| VAULT_L
+    CORE <-->|"云端作用域独立落盘"| VAULT_C
+    WORKER -->|"按作用域读取未整理日期"| VAULT_L
+    WORKER -->|"按作用域读取未整理日期"| VAULT_C
+    WORKER -->|"空闲时段调用对应模型"| LOCAL_LLM
+    WORKER -->|"空闲时段调用对应模型"| CLOUD_LLM
+```
+
+### 核心工作流程图
+
+```mermaid
+flowchart LR
+    subgraph FG["前台实时链路 · 听写与会议"]
+        F1["全局快捷键 / 会议触发"] --> F2["音频采集 + Silero VAD 断句"]
+        F2 --> F3["Streaming Paraformer 实时草稿上屏"]
+        F2 --> F4["二阶段精识别 (SenseVoice / Qwen3-ASR / Whisper)"]
+        F4 --> F5["专有热词纠偏 & 口令/算式直出"]
+        F5 --> F6["本地 LLM 或云端 API 语境润色"]
+        F6 --> F7["写入光标 / 会议纪要 + 按作用域落盘 [HH:MM:SS]"]
+    end
+
+    subgraph BG["后台复盘链路 · 时间轴梳理"]
+        B1["空闲检测 (前台语音/会议触发即刻让路)"] --> B2["读取当日带时间戳日志"]
+        B2 --> B3["严格路由对应引擎 (本地日志→本地模型 / 云端日志→云端模型)"]
+        B3 --> B4["强约束 JSON 解析 + 畸形修复 + 时间戳防伪核验"]
+        B4 --> B5["生成历史时间轴项目卡片 & 一键导出 Markdown"]
+    end
+
+    F7 -.->|"触发指纹变更"| B2
+```
+
+### 关键架构设计
+
+| 架构设计 | 核心优势 |
+| :--- | :--- |
+| **进程内 ASR + Sidecar LLM 隔离** | `sherpa-onnx` 直接零序列化消费 16kHz PCM 音频帧；`llama-server` 作为独立子进程隔离显存管理与异常重启，互不拖垮。 |
+| **二阶段语音识别** | 说话瞬间先由流式引擎输出低延迟草稿与声纹波纹反馈，松手后交由高精度离线识别引擎进行终审复核。 |
+| **低延迟推理优化** | 显式关闭推理思考开销（`enable_thinking=false`）并开启前缀 KV Cache 复用，日常短句亚秒级完成整理；算式与口令规则直出免推理。 |
+| **前台优先抢占式复盘** | 后台历史整理仅在用户空闲时段静默执行；一旦按下听写或会议键立即发出取消信号让路，并支持失败指数退避。 |
+| **双作用域隔离与隐私锁** | 本地与云端日志物理分库存储并严格禁止越界访问，支持 6 位混合密码锁对历史记录与会议纪要进行本地加密存储。 |
 
 ## 跨平台支持
 

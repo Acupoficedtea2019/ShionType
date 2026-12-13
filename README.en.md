@@ -15,6 +15,7 @@
   <a href="#timeline-work-review">Timeline Work Review</a> ·
   <a href="#local-and-cloud-dual-engines">Local &amp; Cloud Dual Engines</a> ·
   <a href="#feature-highlights">Feature Highlights</a> ·
+  <a href="#architecture-and-workflow">Architecture &amp; Workflow</a> ·
   <a href="#cross-platform-support">Cross-Platform Support</a>
 </p>
 
@@ -84,6 +85,86 @@ flowchart LR
   <br>
   <sub><b>Desktop Companion</b> · Expressive Shion overlay or minimal live-caption bubble</sub>
 </p>
+
+## Architecture and Workflow
+
+ShionType is built on **Tauri v2 (Rust backend + React 19 / TypeScript UI)**. Low-latency speech recognition (ASR) runs directly inside the Rust process, LLMs run isolated via local Sidecar or cloud APIs, and an interruptible background scheduler continuously turns daily transcripts into timeline-organized work reviews.
+
+### System Architecture
+
+```mermaid
+flowchart TB
+    subgraph UI_LAYER["UI Layer (React 19 + TypeScript)"]
+        UI1["Main Workbench · Dictation / Meetings / History Timeline / Engine Control"]
+        UI2["Non-Activating Overlay · Animated Shion Mascot / Minimal Live Pill"]
+    end
+
+    subgraph CORE_LAYER["Rust Core & Platform Layer (Tauri v2)"]
+        CORE["State Machine & Dispatcher · Tauri IPC Commands & Events"]
+        PLAT["Thin OS Adapters · Win32 Low-Level Hooks / macOS CGEventTap / Clipboard-Safe Paste"]
+        AUDIO["Audio Pipeline · 16kHz PCM Capture & Dual-Track Online Meeting Loopback"]
+        WORKER["Idle History Worker · Foreground Preemption & Exponential Backoff"]
+    end
+
+    subgraph AI_LAYER["Two-Stage Inference Engines"]
+        ASR["In-Process Local ASR · sherpa-onnx (Silero VAD + Paraformer / SenseVoice / Qwen3-ASR / Whisper)"]
+        LOCAL_LLM["Local LLM · llama-server Sidecar / Snapdragon X GenieX NPU (Qwen3.5)"]
+        CLOUD_LLM["Cloud LLM · DeepSeek / OpenAI / Anthropic Compatible APIs"]
+    end
+
+    subgraph STORE_LAYER["Isolated & Encrypted Vault Storage"]
+        VAULT_L["Local Vault · logs/local (.shionlog / Local Meetings)"]
+        VAULT_C["Cloud Vault · logs/cloud (.shionlog / Cloud Meetings)"]
+    end
+
+    UI1 <-->|"IPC State & Events"| CORE
+    UI2 <-->|"Live Drafts & Audio Waveforms"| CORE
+    CORE <--> PLAT
+    CORE -->|"16kHz Mono PCM Frames"| AUDIO
+    AUDIO -->|"Audio Stream"| ASR
+    ASR -->|"Streaming Drafts + Pass-2 Transcripts"| CORE
+    CORE <-->|"Local Logs Stay On-Device"| LOCAL_LLM
+    CORE <-->|"Cloud Sessions & Cloud Review"| CLOUD_LLM
+    CORE <-->|"Encrypted Local Scope"| VAULT_L
+    CORE <-->|"Isolated Cloud Scope"| VAULT_C
+    WORKER -->|"Scan Unsummarized Dates"| VAULT_L
+    WORKER -->|"Scan Unsummarized Dates"| VAULT_C
+    WORKER -->|"Run Local Review on Idle"| LOCAL_LLM
+    WORKER -->|"Run Cloud Review on Idle"| CLOUD_LLM
+```
+
+### End-to-End Workflow
+
+```mermaid
+flowchart LR
+    subgraph FG["Foreground Real-Time Path · Dictation & Meetings"]
+        F1["Global Hotkey / Meeting Trigger"] --> F2["Audio Capture + Silero VAD Segmentation"]
+        F2 --> F3["Streaming Paraformer Live Drafts"]
+        F2 --> F4["Pass-2 High-Accuracy ASR (SenseVoice / Qwen3-ASR / Whisper)"]
+        F4 --> F5["Hotword Biasing & Snippets / Calc Fast-Path"]
+        F5 --> F6["Local LLM or Cloud API Refinement"]
+        F6 --> F7["Insert at Cursor / Save Minutes + Store [HH:MM:SS] Entry"]
+    end
+
+    subgraph BG["Background Review Path · Timeline Reflection"]
+        B1["Idle Check (Preempted Instantly on Foreground Input)"] --> B2["Read Daily Timestamped Logs"]
+        B2 --> B3["Strict Engine Routing (Local Logs→Local LLM / Cloud Logs→Cloud LLM)"]
+        B3 --> B4["JSON-Mode + Deterministic Repair + Timestamp Verification"]
+        B4 --> B5["Update Timeline Project Cards & One-Click Markdown Export"]
+    end
+
+    F7 -.->|"Fingerprint Updated"| B2
+```
+
+### Key Architectural Highlights
+
+| Architectural Choice | Why It Matters |
+| :--- | :--- |
+| **In-Process ASR + Sidecar LLM Isolation** | `sherpa-onnx` consumes 16kHz PCM frames with zero IPC serialization overhead, while `llama-server` runs isolated so model reloads or GPU faults never crash the app or lose drafts. |
+| **Two-Stage Speech Recognition** | Streaming Paraformer drives instant live previews while you speak, followed by high-accuracy second-pass decoding (SenseVoice, Qwen3-ASR, or Whisper) upon release. |
+| **Low-Latency LLM Pipeline** | Disables hidden thinking tokens (`enable_thinking=false`) and keeps prefix KV Cache warm for sub-second polishing; calculators and voice snippets bypass inference entirely. |
+| **Foreground-First Preemptive Review** | Background timeline summarization runs strictly when idle, yields immediately on any voice/meeting trigger, and applies exponential backoff on transient failures. |
+| **Scope Isolation & PIN Vault** | Physically separates local and cloud records across storage and prompts, backed by an optional 6-character alphanumeric local encryption lock. |
 
 ## Cross-Platform Support
 
