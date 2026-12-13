@@ -646,11 +646,20 @@ mod tests {
 
     #[test]
     fn make_whisper_cli_model_arg_avoids_non_ascii_parent_dirs() {
-        let bin_dir = Path::new(r"D:\测试目录\中文路径\shion-type-models\bin\whisper-server");
-        let model_path = Path::new(
-            r"D:\测试目录\中文路径\shion-type-models\asr\whisper\ggml-large-v3-turbo-q5_0.bin",
-        );
-        let arg = make_whisper_cli_model_arg(bin_dir, model_path);
+        let root = if cfg!(target_os = "windows") {
+            PathBuf::from(r"D:\")
+        } else {
+            PathBuf::from("/")
+        }
+        .join("测试目录")
+        .join("中文路径")
+        .join("shion-type-models");
+        let bin_dir = root.join("bin").join("whisper-server");
+        let model_path = root
+            .join("asr")
+            .join("whisper")
+            .join("ggml-large-v3-turbo-q5_0.bin");
+        let arg = make_whisper_cli_model_arg(&bin_dir, &model_path);
         assert!(arg.is_ascii());
         let expected = PathBuf::from("..")
             .join("..")
