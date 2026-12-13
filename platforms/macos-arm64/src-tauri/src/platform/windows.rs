@@ -677,6 +677,30 @@ fn vk_matches_modifier(vk: u32, modifier: &str) -> bool {
     }
 }
 
+fn is_modifier_vk(vk: u32) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
+    )
+}
+
+fn is_menu_or_win_modifier_vk(vk: u32) -> bool {
+    matches!(vk, 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C)
+}
+
+fn should_swallow_hold_keyup(vk: u32) -> bool {
+    !is_modifier_vk(vk)
+}
+
+fn send_menu_mask_key() {
+    const VK_MENU_MASK: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+    let inputs = [
+        key_input(VK_MENU_MASK, KEYBD_EVENT_FLAGS(0)),
+        key_input(VK_MENU_MASK, KEYEVENTF_KEYUP),
+    ];
+    let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+}
+
 fn matches_binding(vk: u32, binding: &HotkeyBinding) -> bool {
     if binding.key.trim().is_empty() {
         return false;
@@ -699,6 +723,7 @@ struct HookSharedState {
     toggle_active: Arc<AtomicBool>,
     event_tx: mpsc::Sender<HotkeyAction>,
     hold_held: AtomicBool,
+    hold_menu_mask_pending: AtomicBool,
     toggle_key_held: AtomicBool,
     review_held: AtomicBool,
     meeting_offline_held: AtomicBool,
@@ -741,6 +766,18 @@ unsafe extern "system" fn ll_keyboard_proc(
 
     // Always release debounce latches on key-up so keys never stick if disabled mid-press.
     if is_up {
+        if !shared.hold_held.load(Ordering::Relaxed)
+            && cfg
+                .hold_binding
+                .as_ref()
+                .and_then(|b| key_name_to_vk(&b.key))
+                == Some(vk)
+            && shared.hold_menu_mask_pending.swap(false, Ordering::SeqCst)
+            && is_menu_or_win_modifier_vk(vk)
+            && (msg == WM_SYSKEYUP || (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+        {
+            send_menu_mask_key();
+        }
         if let Some(ref tb) = cfg.toggle_binding {
             if key_name_to_vk(&tb.key) == Some(vk) {
                 shared.toggle_key_held.store(false, Ordering::SeqCst);
@@ -810,9 +847,17 @@ unsafe extern "system" fn ll_keyboard_proc(
 
             if is_up && (trigger_match || modifier_released) {
                 shared.hold_held.store(false, Ordering::SeqCst);
+                let _ = shared.hold_menu_mask_pending.swap(false, Ordering::SeqCst);
                 let _ = shared.event_tx.send(HotkeyAction::HoldUp);
-                if trigger_match {
+                if trigger_match && should_swallow_hold_keyup(vk) {
                     return LRESULT(1);
+                }
+                if trigger_match
+                    && is_menu_or_win_modifier_vk(vk)
+                    && (msg == WM_SYSKEYUP
+                        || (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+                {
+                    send_menu_mask_key();
                 }
                 return CallNextHookEx(None, n_code, w_param, l_param);
             }
@@ -871,6 +916,9 @@ unsafe extern "system" fn ll_keyboard_proc(
         if let Some(ref hold_hk) = cfg.hold_binding {
             if is_down && matches_binding(vk, hold_hk) {
                 if !shared.hold_held.swap(true, Ordering::SeqCst) {
+                    if is_menu_or_win_modifier_vk(vk) {
+                        shared.hold_menu_mask_pending.store(true, Ordering::SeqCst);
+                    }
                     let _ = shared.event_tx.send(HotkeyAction::HoldDown);
                 }
                 return LRESULT(1);
@@ -902,6 +950,7 @@ pub fn start_hotkey_hook(
         toggle_active,
         event_tx,
         hold_held: AtomicBool::new(false),
+        hold_menu_mask_pending: AtomicBool::new(false),
         toggle_key_held: AtomicBool::new(false),
         review_held: AtomicBool::new(false),
         meeting_offline_held: AtomicBool::new(false),
@@ -1359,5 +1408,24 @@ mod tests {
         assert!(is_cursor_disturbing_vk(0x0D)); // VK_RETURN
         assert!(!is_cursor_disturbing_vk(0xA5)); // VK_RMENU (RightAlt)
         assert!(!is_cursor_disturbing_vk(0xA2)); // VK_LCONTROL (LeftCtrl)
+    }
+
+    #[test]
+    fn modifier_keyup_never_swallowed_to_prevent_stuck_keys() {
+        for vk in [0xA5, 0xA4, 0xA2, 0xA3, 0xA0, 0xA1, 0x5B, 0x5C] {
+            assert!(is_modifier_vk(vk));
+            assert!(!should_swallow_hold_keyup(vk));
+        }
+
+        for vk in [0x12, 0xA4, 0xA5, 0x5B, 0x5C] {
+            assert!(is_menu_or_win_modifier_vk(vk));
+        }
+        for vk in [0xA2, 0xA0, 0x20] {
+            assert!(!is_menu_or_win_modifier_vk(vk));
+        }
+
+        for vk in [0x20, 0x77, 0x14] {
+            assert!(should_swallow_hold_keyup(vk));
+        }
     }
 }
