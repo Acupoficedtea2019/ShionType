@@ -676,6 +676,7 @@ async fn commit_quick_segment(
                     Err(_) => (None, None),
                 };
             if let Some(stored) = stored_opt {
+                observe_entry_into_personal_memory(&app, &st, log_scope, &stored);
                 st.record_today_entry(log_scope, stored);
             }
 
@@ -3071,6 +3072,37 @@ fn persist_personal_memory_scope(
     vault::save_memory_encrypted_or_plain_scoped(&state.logs_dir, scope, &bytes)?;
     let _ = app.emit("personal-memory-updated", scope);
     Ok(())
+}
+
+fn observe_entry_into_personal_memory(
+    app: &AppHandle,
+    state: &AppState,
+    scope: RecordScope,
+    entry: &vault::StoredLogEntry,
+) {
+    let vault_ready = state
+        .vault
+        .lock()
+        .map(|v| !vault::is_vault_initialized(&state.logs_dir) || v.is_unlocked())
+        .unwrap_or(false);
+    if !vault_ready {
+        return;
+    }
+
+    let target = match scope {
+        RecordScope::Local => &state.personal_memory_local,
+        RecordScope::Cloud => &state.personal_memory_cloud,
+    };
+    let updated_snapshot = {
+        let Ok(mut guard) = target.lock() else {
+            return;
+        };
+        if !personal_memory::observe_dictation_entry(&mut guard, entry) {
+            return;
+        }
+        guard.clone()
+    };
+    let _ = persist_personal_memory_scope(app, state, scope, &updated_snapshot);
 }
 
 fn ingest_summary_into_personal_memory(

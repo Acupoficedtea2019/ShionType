@@ -3061,8 +3061,7 @@ export function MainWorkbench({
                             <span>{wt.logs.subTabMemory}</span>
                             {(() => {
                               const pendingCount =
-                                (personalMemory?.correction_rules.filter((r) => r.status === "pending").length ?? 0) +
-                                (personalMemory?.discovered_terms.filter((t) => t.status === "pending").length ?? 0);
+                                personalMemory?.correction_rules.filter((r) => r.status === "pending").length ?? 0;
                               return pendingCount > 0 ? (
                                 <span className="history-subtab-badge">{pendingCount}</span>
                               ) : null;
@@ -3749,11 +3748,11 @@ export function MainWorkbench({
                                     .map((term) => (
                                       <div
                                         key={term.id}
-                                        className={`memory-item-row ${term.status === "pending" ? "pending" : ""}`}
+                                        className="memory-item-row"
                                       >
                                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                          <span className={`memory-status-pill ${term.status}`}>
-                                            {term.status === "active" ? wt.logs.statusActive : wt.logs.statusPending}
+                                          <span className="memory-status-pill active">
+                                            {wt.logs.statusAutoLearned}
                                           </span>
                                           <strong>{term.term}</strong>
                                           <span className="wx-row-desc" style={{ marginTop: 0 }}>
@@ -3761,41 +3760,6 @@ export function MainWorkbench({
                                           </span>
                                         </div>
                                         <div className="wx-row-actions">
-                                          {term.status === "pending" ? (
-                                            <button
-                                              type="button"
-                                              className="wx-btn primary"
-                                              style={{ padding: "3px 10px", fontSize: 12 }}
-                                              onClick={async () => {
-                                                const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
-                                                  scope: historyScope,
-                                                  termId: term.id,
-                                                  status: "active" as MemoryItemStatus,
-                                                  delete: false,
-                                                }).catch(() => null);
-                                                if (u) setPersonalMemory(u);
-                                              }}
-                                            >
-                                              {wt.logs.adoptBtn}
-                                            </button>
-                                          ) : (
-                                            <button
-                                              type="button"
-                                              className="wx-btn"
-                                              style={{ padding: "3px 10px", fontSize: 12 }}
-                                              onClick={async () => {
-                                                const u = await invoke<PersonalMemoryStore>("update_discovered_term_status", {
-                                                  scope: historyScope,
-                                                  termId: term.id,
-                                                  status: "pending" as MemoryItemStatus,
-                                                  delete: false,
-                                                }).catch(() => null);
-                                                if (u) setPersonalMemory(u);
-                                              }}
-                                            >
-                                              {wt.logs.pauseBtn}
-                                            </button>
-                                          )}
                                           <button
                                             type="button"
                                             className="wx-btn"
@@ -3805,7 +3769,7 @@ export function MainWorkbench({
                                                 scope: historyScope,
                                                 termId: term.id,
                                                 status: "dismissed" as MemoryItemStatus,
-                                                delete: true,
+                                                delete: false,
                                               }).catch(() => null);
                                               if (u) setPersonalMemory(u);
                                             }}

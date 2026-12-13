@@ -852,7 +852,7 @@ impl AppState {
 
     pub fn hydrate_personal_memories_locked(&self, vault: &crate::vault::VaultManager) {
         for scope in [RecordScope::Local, RecordScope::Cloud] {
-            let loaded = vault
+            let mut loaded = vault
                 .load_memory_decrypted_scoped(&self.logs_dir, scope)
                 .ok()
                 .flatten()
@@ -860,6 +860,7 @@ impl AppState {
                     serde_json::from_slice::<crate::personal_memory::PersonalMemoryStore>(&bytes).ok()
                 })
                 .unwrap_or_default();
+            crate::personal_memory::normalize_loaded_memory(&mut loaded);
             let target = match scope {
                 RecordScope::Local => &self.personal_memory_local,
                 RecordScope::Cloud => &self.personal_memory_cloud,

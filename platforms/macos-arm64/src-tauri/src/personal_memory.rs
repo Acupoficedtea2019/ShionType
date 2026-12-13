@@ -584,19 +584,15 @@ fn upsert_discovered_term(
         {
             existing.term = t_trim.to_string();
         }
-        if force_active || existing.days_seen.len() >= 2 || existing.frequency >= 4 {
-            existing.status = MemoryItemStatus::Active;
-            existing.confidence = existing.confidence.max(0.90);
-        }
+        // High-frequency proper nouns activate autonomously (never sit in pending confirmation)
+        existing.status = MemoryItemStatus::Active;
+        existing.confidence = existing.confidence.max(0.90);
         existing.updated_at = now;
         return Some(existing.clone());
     }
 
-    let status = if force_active || confidence >= 0.85 {
-        MemoryItemStatus::Active
-    } else {
-        MemoryItemStatus::Pending
-    };
+    let status = MemoryItemStatus::Active;
+    let effective_conf = confidence.max(0.90);
     let days_seen = date_opt
         .filter(|d| !d.trim().is_empty())
         .map(|d| vec![d.to_string()])
@@ -607,7 +603,7 @@ fn upsert_discovered_term(
         category: category.to_string(),
         frequency: freq_delta.max(1),
         days_seen,
-        confidence,
+        confidence: effective_conf,
         status,
         updated_at: now,
     };
@@ -930,6 +926,58 @@ pub fn ingest_daily_summary(
     refresh_style_summaries(&mut store.style_profile);
 }
 
+/// Promotes any legacy pending discovered terms to Active when loading persisted memory.
+pub fn normalize_loaded_memory(store: &mut PersonalMemoryStore) {
+    for term in &mut store.discovered_terms {
+        if term.status == MemoryItemStatus::Pending {
+            term.status = MemoryItemStatus::Active;
+            term.confidence = term.confidence.max(0.90);
+        }
+    }
+}
+
+/// Lightweight real-time learner called after each completed dictation to autonomously track
+/// per-app samples and activate discovered proper nouns without waiting for manual action.
+pub fn observe_dictation_entry(store: &mut PersonalMemoryStore, entry: &StoredLogEntry) -> bool {
+    if !store.style_profile.auto_learn_enabled {
+        return false;
+    }
+
+    let mut changed = false;
+    let now = now_ts();
+
+    if !entry.app_context.trim().is_empty() {
+        if let Some(profile) = ensure_app_profile(store, &entry.app_context) {
+            profile.sample_count = profile.sample_count.saturating_add(1);
+            profile.updated_at = now;
+            changed = true;
+        }
+    }
+
+    let text = if !entry.polished_text.trim().is_empty() {
+        entry.polished_text.trim()
+    } else {
+        entry.raw_text.trim()
+    };
+    for term in extract_ascii_proper_terms(text) {
+        if upsert_discovered_term(
+            store,
+            &term,
+            "自动发现专有名词",
+            Some(&entry.date),
+            1,
+            0.90,
+            false,
+        )
+        .is_some()
+        {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
 /// Scans all available history days + summaries into memory while preserving user-confirmed rules,
 /// custom instructions, dismissals, and pinned projects.
 pub fn rebuild_from_history(
@@ -1222,5 +1270,42 @@ mod tests {
         let hint = ctx.memory_prompt_hint.unwrap();
         assert!(hint.contains("Cursor IDE"));
         assert!(hint.contains("ShionType v0.9.6"));
+    }
+
+    #[test]
+    fn high_frequency_terms_auto_activate_without_manual_adoption() {
+        let mut store = PersonalMemoryStore::default();
+        let e1 = make_entry("2026-12-14", "使用 FactGuard 校验 WhisperTurbo 的参数", "Cursor · lib.rs");
+        assert!(observe_dictation_entry(&mut store, &e1));
+        assert!(store
+            .discovered_terms
+            .iter()
+            .any(|t| t.term == "FactGuard" && t.status == MemoryItemStatus::Active));
+        assert!(store
+            .discovered_terms
+            .iter()
+            .any(|t| t.term == "WhisperTurbo" && t.status == MemoryItemStatus::Active));
+
+        // Legacy pending items normalize automatically on load
+        store.discovered_terms.push(DiscoveredTerm {
+            id: "legacy_pending".to_string(),
+            term: "LegacyTerm".to_string(),
+            category: "专有名词".to_string(),
+            frequency: 2,
+            days_seen: vec!["2026-12-10".to_string()],
+            confidence: 0.72,
+            status: MemoryItemStatus::Pending,
+            updated_at: "2026-12-10 10:00:00".to_string(),
+        });
+        normalize_loaded_memory(&mut store);
+        assert_eq!(
+            store
+                .discovered_terms
+                .iter()
+                .find(|t| t.id == "legacy_pending")
+                .unwrap()
+                .status,
+            MemoryItemStatus::Active
+        );
     }
 }
