@@ -13,15 +13,14 @@ pub fn drafts_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("drafts")
 }
 
-/// Resolve `<project_root>/logs` so daily conversion logs sit inside the workspace folder.
-pub fn resolve_logs_dir() -> PathBuf {
+fn resolve_workspace_subdir(name: &str) -> PathBuf {
     if let Ok(cwd) = std::env::current_dir() {
         if cwd.join("package.json").is_file() || cwd.join("docs").is_dir() {
-            return cwd.join("logs");
+            return cwd.join(name);
         }
         if let Some(parent) = cwd.parent() {
             if parent.join("package.json").is_file() || parent.join("docs").is_dir() {
-                return parent.join("logs");
+                return parent.join(name);
             }
         }
     }
@@ -30,14 +29,24 @@ pub fn resolve_logs_dir() -> PathBuf {
         if let Some(exe_dir) = exe.parent() {
             for ancestor in exe_dir.ancestors().take(5) {
                 if ancestor.join("package.json").is_file() || ancestor.join("docs").is_dir() {
-                    return ancestor.join("logs");
+                    return ancestor.join(name);
                 }
             }
-            return exe_dir.join("logs");
+            return exe_dir.join(name);
         }
     }
 
-    PathBuf::from("logs")
+    PathBuf::from(name)
+}
+
+/// Resolve `<project_root>/logs` so daily conversion logs sit inside the workspace folder.
+pub fn resolve_logs_dir() -> PathBuf {
+    resolve_workspace_subdir("logs")
+}
+
+/// Resolve `<project_root>/meetings` so recorded WAVs and meeting minutes sit inside the workspace folder.
+pub fn resolve_meetings_dir() -> PathBuf {
+    resolve_workspace_subdir("meetings")
 }
 
 pub fn today_log_file_path(logs_dir: &Path) -> PathBuf {
@@ -302,6 +311,9 @@ fn is_table_header(cells: &[String]) -> bool {
 }
 
 fn try_split_snippet(line: &str, allow_colon: bool, enabled_opt: Option<bool>) -> Option<VoiceSnippet> {
+    if line.contains("<=") || line.contains("<-") || line.contains('←') {
+        return None;
+    }
     let strong_delims = [" => ", "=>", " -> ", "->", " → ", "→", "::", "\t"];
     for delim in strong_delims {
         if let Some((left, right)) = line.split_once(delim) {
@@ -341,6 +353,23 @@ fn try_split_snippet(line: &str, allow_colon: bool, enabled_opt: Option<bool>) -
 }
 
 fn extract_hotwords(line: &str) -> Vec<String> {
+    for delim in ["<=", "<-", "←"] {
+        if let Some((left, right)) = line.split_once(delim) {
+            let canonical = strip_inline_md(left);
+            if canonical.is_empty() {
+                return Vec::new();
+            }
+            let aliases: Vec<String> = right
+                .split(['、', '，', ',', '；', ';'])
+                .map(strip_inline_md)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if aliases.is_empty() {
+                return vec![canonical];
+            }
+            return vec![format!("{canonical} <= {}", aliases.join(", "))];
+        }
+    }
     line.split(['、', '，', ',', '；', ';'])
         .map(strip_inline_md)
         .filter(|w| !w.is_empty())
@@ -652,5 +681,23 @@ mod tests {
         let parsed = parse_glossary_content(&exported, GlossaryImportTarget::Auto);
         assert_eq!(parsed.hotwords, hotwords);
         assert_eq!(parsed.snippets, snippets);
+    }
+
+    #[test]
+    fn parse_glossary_preserves_hotword_alias_rules() {
+        let md = "\
+## 专有热词
+- **Claude** <= 克劳德, 可劳德
+- Kimi <- 基米、奇米
+";
+        let auto_parsed = parse_glossary_content(md, GlossaryImportTarget::Auto);
+        assert_eq!(
+            auto_parsed.hotwords,
+            vec!["Claude <= 克劳德, 可劳德", "Kimi <= 基米, 奇米"]
+        );
+        assert!(auto_parsed.snippets.is_empty());
+
+        let hw_only = parse_glossary_content("- `ShionType` <= 时音输入法\n", GlossaryImportTarget::Hotwords);
+        assert_eq!(hw_only.hotwords, vec!["ShionType <= 时音输入法"]);
     }
 }

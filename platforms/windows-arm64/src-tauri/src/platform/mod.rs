@@ -4,9 +4,11 @@ mod macos;
 mod windows;
 
 use crate::state::HotkeyRuntimeConfig;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::Duration;
+
+static CLIPBOARD_OP_GEN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -16,6 +18,8 @@ pub enum HotkeyAction {
     ToggleConfirmEnd,
     CancelListening,
     ReviewToggle,
+    MeetingOfflineToggle,
+    MeetingOnlineToggle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +95,114 @@ pub fn get_foreground_hwnd() -> isize {
     }
 }
 
+fn sanitize_window_context_part(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\r' | '\n' | '\t' | '<' | '>') || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Formats a concise, privacy-safe active window label (<= 48 chars), stripping control/tag chars
+/// and ignoring our own workbench window so it never biases dictation.
+pub fn format_window_context_label(exe_name: Option<&str>, window_title: &str) -> Option<String> {
+    let exe_clean = exe_name
+        .map(sanitize_window_context_part)
+        .map(|s| {
+            let trimmed = s.trim();
+            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+                trimmed[..trimmed.len() - 4].trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty());
+
+    if exe_clean
+        .as_deref()
+        .is_some_and(|e| e.eq_ignore_ascii_case("shion-type"))
+    {
+        return None;
+    }
+
+    let title_clean = sanitize_window_context_part(window_title);
+    let combined = match (exe_clean.as_deref(), title_clean.as_str()) {
+        (Some(exe), "") => exe.to_string(),
+        (Some(exe), title) => {
+            if title.to_ascii_lowercase().contains(&exe.to_ascii_lowercase()) {
+                title.to_string()
+            } else {
+                format!("{exe} · {title}")
+            }
+        }
+        (None, "") => return None,
+        (None, title) => title.to_string(),
+    };
+
+    let truncated: String = combined.chars().take(48).collect();
+    let final_str = truncated.trim().to_string();
+    if final_str.is_empty() {
+        None
+    } else {
+        Some(final_str)
+    }
+}
+
+pub fn get_foreground_window_context() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::get_foreground_window_context();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+pub fn has_editable_focus() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::has_editable_focus();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+fn set_clipboard_text_with_retry(
+    clipboard: &mut arboard::Clipboard,
+    text: &str,
+) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match clipboard.set_text(text.to_string()) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(format!("write clipboard failed: {last_err}"))
+}
+
+pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    CLIPBOARD_OP_GEN.fetch_add(1, Ordering::SeqCst);
+    let mut clipboard =
+        arboard::Clipboard::new().map_err(|e| format!("open clipboard failed: {e}"))?;
+    set_clipboard_text_with_retry(&mut clipboard, text)?;
+    Ok(())
+}
+
 pub fn is_accessibility_trusted() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -148,15 +260,48 @@ pub fn resolve_ui_language(pref: &str) -> &'static str {
     }
 }
 
-pub fn ensure_single_instance_or_activate_existing() -> bool {
+pub fn ensure_single_instance_or_activate_existing(focus_existing: bool) -> bool {
     #[cfg(target_os = "windows")]
     {
-        return windows::acquire_single_instance_or_focus_existing();
+        return windows::acquire_single_instance_or_focus_existing(focus_existing);
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = focus_existing;
         true
     }
+}
+
+pub fn is_hotkey_binding_currently_pressed(binding: &crate::state::HotkeyBinding) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::is_hotkey_binding_currently_pressed(binding);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = binding;
+        false
+    }
+}
+
+pub fn arm_hold_hotkey_latched() {
+    #[cfg(target_os = "windows")]
+    windows::arm_hold_hotkey_latched();
+}
+
+pub fn sync_startup_and_wake_daemon(auto_start_on_login: bool, wake_daemon_enabled: bool) {
+    #[cfg(target_os = "windows")]
+    windows::sync_startup_and_wake_daemon(auto_start_on_login, wake_daemon_enabled);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (auto_start_on_login, wake_daemon_enabled);
+    }
+}
+
+pub fn run_hotkey_wake_daemon() {
+    #[cfg(target_os = "windows")]
+    windows::run_hotkey_wake_daemon();
 }
 
 pub fn start_hotkey_hook(
@@ -212,6 +357,55 @@ pub fn send_backspaces(count: usize) -> Result<(), String> {
     }
 }
 
+pub fn reset_cursor_disturbed() {
+    #[cfg(target_os = "windows")]
+    windows::reset_cursor_disturbed();
+}
+
+pub fn is_cursor_disturbed() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::is_cursor_disturbed();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn is_foreground_terminal() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::is_foreground_terminal();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+pub fn select_left_chars(count: usize) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::select_left_chars(count);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::select_left_chars(count);
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = count;
+        Err("Shift+Left selection unsupported on this OS".to_string())
+    }
+}
+
+pub fn compute_selection_settle_ms(replace_chars: usize) -> u64 {
+    45u64
+        .saturating_add((replace_chars as u64 / 8).saturating_mul(5))
+        .clamp(45, 320)
+}
+
 /// Returns `(common_prefix_char_count, common_prefix_byte_len_in_target)` across Unicode scalars.
 pub fn compute_lcp_unicode(a: &str, b: &str) -> (usize, usize) {
     let mut char_count = 0usize;
@@ -237,6 +431,9 @@ pub fn replace_inline_draft_with_final(
     if initial_hwnd != 0 && get_foreground_hwnd() != initial_hwnd {
         return Err("前台窗口已切换，已熔断防误删".to_string());
     }
+    if is_cursor_disturbed() {
+        return Err("检测到光标位置变动，已熔断防误删".to_string());
+    }
 
     let typed_chars = typed_draft.chars().count();
     let (lcp_chars, lcp_bytes) = if final_text.contains('\n') {
@@ -244,14 +441,34 @@ pub fn replace_inline_draft_with_final(
     } else {
         compute_lcp_unicode(typed_draft, final_text)
     };
+    let replace_chars = typed_chars.saturating_sub(lcp_chars);
+    let suffix = &final_text[lcp_bytes..];
 
-    let bs_count = typed_chars.saturating_sub(lcp_chars);
-    if bs_count > 0 {
-        send_backspaces(bs_count)?;
+    if replace_chars == 0 && suffix.is_empty() {
+        return Ok("对话框内原地一致");
+    }
+
+    if replace_chars > 0 && !is_foreground_terminal() && select_left_chars(replace_chars).is_ok() {
+        std::thread::sleep(Duration::from_millis(compute_selection_settle_ms(
+            replace_chars,
+        )));
+        if suffix.is_empty() {
+            send_backspaces(1)?;
+            return Ok("对话框内选区覆盖");
+        }
+        paste_text_preserving_clipboard(suffix, restore_delay_ms)?;
+        return Ok(if final_text.contains('\n') {
+            "对话框内多行选区覆盖"
+        } else {
+            "对话框内选区覆盖"
+        });
+    }
+
+    if replace_chars > 0 {
+        send_backspaces(replace_chars)?;
         std::thread::sleep(Duration::from_millis(35));
     }
 
-    let suffix = &final_text[lcp_bytes..];
     if suffix.is_empty() {
         return Ok("对话框内原地覆盖");
     }
@@ -296,22 +513,38 @@ pub fn inject_text_streaming(
 }
 
 pub fn paste_text_preserving_clipboard(text: &str, restore_delay_ms: u64) -> Result<(), String> {
+    let my_gen = CLIPBOARD_OP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let mut clipboard =
         arboard::Clipboard::new().map_err(|e| format!("open clipboard failed: {e}"))?;
     let previous = clipboard.get_text().ok();
 
-    clipboard
-        .set_text(text.to_string())
-        .map_err(|e| format!("write clipboard failed: {e}"))?;
+    set_clipboard_text_with_retry(&mut clipboard, text)?;
+    drop(clipboard);
 
-    // Give clipboard owners a brief moment to settle before sending Ctrl+V / Cmd+V.
-    std::thread::sleep(Duration::from_millis(35));
+    // Give clipboard owners time to settle before sending Ctrl+V / Cmd+V.
+    std::thread::sleep(Duration::from_millis(50));
 
     send_paste_shortcut()?;
 
-    std::thread::sleep(Duration::from_millis(restore_delay_ms.max(40)));
+    // Let the foreground app process the paste shortcut before returning control.
+    std::thread::sleep(Duration::from_millis(80));
+
     if let Some(prev) = previous {
-        let _ = clipboard.set_text(prev);
+        if prev != text {
+            let expected_text = text.to_string();
+            let wait_ms = restore_delay_ms.max(800);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(wait_ms));
+                if CLIPBOARD_OP_GEN.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if cb.get_text().ok().as_deref() == Some(expected_text.as_str()) {
+                        let _ = set_clipboard_text_with_retry(&mut cb, &prev);
+                    }
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -415,5 +648,34 @@ mod tests {
             12.0,
         );
         assert!(y4 >= 36.0);
+    }
+
+    #[test]
+    fn compute_selection_settle_ms_scales_and_clamps() {
+        assert_eq!(compute_selection_settle_ms(0), 45);
+        assert_eq!(compute_selection_settle_ms(7), 45);
+        assert_eq!(compute_selection_settle_ms(8), 50);
+        assert_eq!(compute_selection_settle_ms(200), 170);
+        assert_eq!(compute_selection_settle_ms(500), 320);
+        assert_eq!(compute_selection_settle_ms(2000), 320);
+    }
+
+    #[test]
+    fn format_window_context_label_sanitizes_dedupes_and_truncates() {
+        assert_eq!(
+            format_window_context_label(Some("shion-type.exe"), "ShionType"),
+            None
+        );
+        assert_eq!(
+            format_window_context_label(Some("Code.exe"), "llm.rs - Visual Studio Code"),
+            Some("llm.rs - Visual Studio Code".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("Cursor.exe"), "<script>\nmain.rs\t工作区"),
+            Some("Cursor · script main.rs 工作区".to_string())
+        );
+        let long_title = "这是一个非常长的窗口标题用来测试四十八个字符的安全截断逻辑不会在多字节字符边界上崩溃并且保持输出简洁";
+        let formatted = format_window_context_label(Some("WeChat.exe"), long_title).unwrap();
+        assert!(formatted.chars().count() <= 48);
     }
 }

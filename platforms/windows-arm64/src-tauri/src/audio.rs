@@ -248,6 +248,28 @@ impl AudioRecorder {
     }
 }
 
+pub(crate) fn mix_interleaved_f32_to_16k_mono(
+    data: &[f32],
+    channels: usize,
+    src_rate: u32,
+) -> (Vec<f32>, f32) {
+    if data.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    let ch = channels.max(1);
+    let mut mono = Vec::with_capacity(data.len() / ch + 1);
+    let mut sq_sum = 0.0_f32;
+    for frame in data.chunks(ch) {
+        let sum: f32 = frame.iter().copied().sum();
+        let val = sum / frame.len() as f32;
+        sq_sum += val * val;
+        mono.push(val);
+    }
+    let rms = (sq_sum / mono.len().max(1) as f32).sqrt().clamp(0.0, 1.0);
+    let resampled = downsample_antialiased(&mono, src_rate.max(1), TARGET_SAMPLE_RATE);
+    (resampled, rms)
+}
+
 fn push_interleaved_f32(
     data: &[f32],
     channels: usize,
@@ -259,23 +281,13 @@ fn push_interleaved_f32(
     if data.is_empty() {
         return;
     }
-    let mut mono = Vec::with_capacity(data.len() / channels + 1);
-    let mut sq_sum = 0.0_f32;
-    for frame in data.chunks(channels) {
-        let sum: f32 = frame.iter().copied().sum();
-        let val = sum / frame.len() as f32;
-        sq_sum += val * val;
-        mono.push(val);
-    }
-
-    let rms = (sq_sum / mono.len().max(1) as f32).sqrt().clamp(0.0, 1.0);
+    let (resampled, rms) = mix_interleaved_f32_to_16k_mono(data, channels, src_rate);
     if let Ok(mut peak) = peak_out.lock() {
         if rms > *peak {
             *peak = rms;
         }
     }
 
-    let resampled = downsample_antialiased(&mono, src_rate, TARGET_SAMPLE_RATE);
     if let Ok(mut guard) = total_samples.lock() {
         *guard += resampled.len();
     }

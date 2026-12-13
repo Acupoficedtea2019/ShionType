@@ -59,6 +59,86 @@ pub fn parse_port_from_url(base_url: &str) -> u16 {
     18080
 }
 
+pub fn build_llama_server_args(
+    model_path: &Path,
+    port: u16,
+    backend: LlmBackend,
+    threads: usize,
+    enable_speculative: bool,
+    enable_advanced_kv: bool,
+) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+    ];
+
+    match backend {
+        LlmBackend::Cuda | LlmBackend::Metal | LlmBackend::OpenCl | LlmBackend::Vulkan => {
+            args.push("-ngl".to_string());
+            args.push("99".to_string());
+        }
+        LlmBackend::Cpu | LlmBackend::QnnNpu => {
+            args.push("-ngl".to_string());
+            args.push("0".to_string());
+            args.push("-t".to_string());
+            args.push(threads.to_string());
+        }
+    }
+
+    args.extend([
+        "-c".to_string(),
+        "8192".to_string(),
+        "-ctk".to_string(),
+        "q8_0".to_string(),
+        "-ctv".to_string(),
+        "q8_0".to_string(),
+        "--cache-prompt".to_string(),
+        "--chat-template-kwargs".to_string(),
+        r#"{"enable_thinking":false}"#.to_string(),
+    ]);
+
+    if enable_advanced_kv {
+        args.extend([
+            "-np".to_string(),
+            "1".to_string(),
+            "-fa".to_string(),
+            "on".to_string(),
+            "--cache-reuse".to_string(),
+            "256".to_string(),
+        ]);
+    }
+
+    if enable_speculative {
+        args.extend([
+            "--spec-type".to_string(),
+            "ngram-simple".to_string(),
+            "--spec-ngram-simple-size-n".to_string(),
+            "4".to_string(),
+            "--spec-ngram-simple-size-m".to_string(),
+            "16".to_string(),
+            "--spec-ngram-simple-min-hits".to_string(),
+            "1".to_string(),
+        ]);
+    }
+
+    args
+}
+
+fn log_indicates_unsupported_flag(log_text: &str) -> bool {
+    let lower = log_text.to_ascii_lowercase();
+    lower.contains("invalid argument")
+        || lower.contains("unknown argument")
+        || lower.contains("unrecognized")
+        || lower.contains("error while handling argument")
+        || lower.contains("--spec-")
+        || lower.contains("--cache-reuse")
+        || lower.contains("--flash-attn")
+}
+
 pub struct LlamaServerHandle {
     child: Child,
 }
@@ -149,103 +229,83 @@ impl LlamaServerHandle {
         crate::installer::ensure_macos_dylib_symlinks(&bin_dir);
         crate::installer::ensure_executable_bit(&binary_path);
 
-        let port_str = port.to_string();
         let max_threads = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
             10
         } else {
             12
         };
-        let threads_str = std::thread::available_parallelism()
+        let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(8)
-            .clamp(4, max_threads)
-            .to_string();
-
-        let mut args: Vec<String> = vec![
-            "-m".to_string(),
-            model_path.to_string_lossy().into_owned(),
-            "--host".to_string(),
-            "127.0.0.1".to_string(),
-            "--port".to_string(),
-            port_str,
-        ];
-
-        match backend {
-            LlmBackend::Cuda | LlmBackend::Metal | LlmBackend::OpenCl | LlmBackend::Vulkan => {
-                args.push("-ngl".to_string());
-                args.push("99".to_string());
-            }
-            LlmBackend::Cpu | LlmBackend::QnnNpu => {
-                args.push("-ngl".to_string());
-                args.push("0".to_string());
-                args.push("-t".to_string());
-                args.push(threads_str);
-            }
-        }
-
-        args.extend([
-            "-c".to_string(),
-            "8192".to_string(),
-            "-ctk".to_string(),
-            "q8_0".to_string(),
-            "-ctv".to_string(),
-            "q8_0".to_string(),
-            "--cache-prompt".to_string(),
-            "--chat-template-kwargs".to_string(),
-            r#"{"enable_thinking":false}"#.to_string(),
-        ]);
+            .clamp(4, max_threads);
 
         let log_path = bin_dir.join("llama-server.log");
-        let stderr_stdio = std::fs::File::create(&log_path)
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
+        let profiles = [(true, true), (false, true), (false, false)];
 
-        let mut cmd = Command::new(&binary_path);
-        cmd.current_dir(&bin_dir)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio);
+        for (idx, &(enable_speculative, enable_advanced_kv)) in profiles.iter().enumerate() {
+            let args = build_llama_server_args(
+                &model_path,
+                port,
+                backend,
+                threads,
+                enable_speculative,
+                enable_advanced_kv,
+            );
 
-        #[cfg(target_os = "macos")]
-        {
-            cmd.env("DYLD_LIBRARY_PATH", &bin_dir);
-        }
+            let stderr_stdio = std::fs::File::create(&log_path)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
 
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+            let mut cmd = Command::new(&binary_path);
+            cmd.current_dir(&bin_dir)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr_stdio);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 llama-server 失败 ({}): {e}", binary_path.display()))?;
+            #[cfg(target_os = "macos")]
+            {
+                cmd.env("DYLD_LIBRARY_PATH", &bin_dir);
+            }
 
-        // Catch immediate crash (e.g., missing dylib or CUDA DLL).
-        std::thread::sleep(Duration::from_millis(250));
-        if let Ok(Some(status)) = child.try_wait() {
-            let log_tail = std::fs::read_to_string(&log_path)
-                .ok()
-                .map(|s| {
-                    let trimmed = s.trim();
-                    let chars: Vec<char> = trimmed.chars().collect();
-                    if chars.len() > 400 {
-                        chars[chars.len() - 400..].iter().collect::<String>()
-                    } else {
-                        trimmed.to_string()
-                    }
-                })
-                .filter(|s| !s.is_empty());
-            return match log_tail {
-                Some(tail) => Err(format!(
+            #[cfg(target_os = "windows")]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("启动 llama-server 失败 ({}): {e}", binary_path.display()))?;
+
+            // Catch immediate crash (e.g., unsupported flag, missing dylib, or CUDA DLL).
+            std::thread::sleep(Duration::from_millis(250));
+            let Some(status) = child.try_wait().ok().flatten() else {
+                return Ok(Self { child });
+            };
+
+            let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+            if idx + 1 < profiles.len() && log_indicates_unsupported_flag(&raw_log) {
+                continue;
+            }
+
+            let trimmed = raw_log.trim();
+            let chars: Vec<char> = trimmed.chars().collect();
+            let tail = if chars.len() > 400 {
+                chars[chars.len() - 400..].iter().collect::<String>()
+            } else {
+                trimmed.to_string()
+            };
+            return if tail.is_empty() {
+                Err(format!("llama-server 启动后立即退出，退出码: {status}"))
+            } else {
+                Err(format!(
                     "llama-server 启动后立即退出，退出码: {status}\n详情: {tail}"
-                )),
-                None => Err(format!("llama-server 启动后立即退出，退出码: {status}")),
+                ))
             };
         }
 
-        Ok(Self { child })
+        Err("llama-server 启动失败".to_string())
     }
 
     pub fn is_alive(&mut self) -> bool {
@@ -275,5 +335,27 @@ mod tests {
         assert_eq!(parse_port_from_url("http://127.0.0.1:18080"), 18080);
         assert_eq!(parse_port_from_url("http://localhost:9090/v1"), 9090);
         assert_eq!(parse_port_from_url("http://127.0.0.1"), 18080);
+    }
+
+    #[test]
+    fn build_llama_server_args_includes_perf_and_speculative_flags() {
+        let model = Path::new("Qwen3.5-4B-Q4_K_M.gguf");
+        let full = build_llama_server_args(model, 18080, LlmBackend::Cuda, 8, true, true);
+        assert!(full.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(full.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(full.windows(2).any(|w| w == ["--cache-reuse", "256"]));
+        assert!(full.windows(2).any(|w| w == ["--spec-type", "ngram-simple"]));
+        assert!(full
+            .windows(2)
+            .any(|w| w == ["--spec-ngram-simple-size-n", "4"]));
+
+        let no_spec = build_llama_server_args(model, 18080, LlmBackend::Cpu, 6, false, true);
+        assert!(no_spec.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(!no_spec.contains(&"--spec-type".to_string()));
+        assert!(no_spec.windows(2).any(|w| w == ["-t", "6"]));
+
+        let compat = build_llama_server_args(model, 18080, LlmBackend::Metal, 8, false, false);
+        assert!(!compat.contains(&"-np".to_string()));
+        assert!(!compat.contains(&"-fa".to_string()));
     }
 }

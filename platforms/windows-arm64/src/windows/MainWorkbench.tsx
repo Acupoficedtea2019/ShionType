@@ -1,29 +1,167 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { formatHotkeyLocalized, getMessages, resolveUiLanguage } from "../i18n";
+import { AppIcon, SHION_AVATAR, SHION_POSES, type AppIconName, type ShionPoseKey } from "../components/AppIcon";
+import { ShionAnimatedHero } from "../components/ShionAnimatedHero";
+import { OverlayBubbleView } from "../components/OverlayBubbleView";
+import { PinVaultModal, type PinModalMode } from "../components/PinVaultModal";
 import pkg from "../../package.json";
 import type {
   AppConfig,
   AppSnapshot,
+  AsrEngineMode,
   AsrModelStatus,
   AudioDeviceInfo,
-  AudioStopResult,
+  CloudApiConfig,
+  CloudApiFormat,
+  DailyProjectSummary,
+  DayReviewDetail,
+  DetectedCloudEndpoint,
+  DownloadMirror,
+  EngineSource,
   GlossaryImportResult,
   GlossaryImportTarget,
+  HistoryWorkerStatus,
   HotkeyBinding,
   LlmHealthStatus,
   MacosPermissionStatus,
-  PolishResult,
+  MeetingLiveState,
+  MeetingMode,
+  MeetingRecord,
+  MeetingRecordSummary,
+  OverlayStyle,
   PolishTemplate,
   PunctuationStyle,
+  Qwen3AsrDownloadProgress,
+  RecordScope,
   ResolvedLanguage,
+  StoredLogEntry,
+  SystemPromptConfig,
+  TimelineDayNode,
   UiLanguage,
+  VaultStatus,
   VoiceSnippet,
+  WhisperDownloadProgress,
+  WhisperStatus,
 } from "../types";
 
-type NavTab = "voice" | "longform" | "snippets" | "appearance" | "logs" | "engine";
-type RecordTarget = "toggle" | "hold" | "review";
+type NavTab =
+  | "voice"
+  | "meeting"
+  | "engine"
+  | "logs"
+  | "snippets"
+  | "prompts"
+  | "appearance";
+type PromptScenarioKey = keyof SystemPromptConfig;
+type RecordTarget = "toggle" | "hold" | "review" | "meeting_offline" | "meeting_online";
+type AppearancePreviewStage = "listen" | "record" | "polish" | "done" | "privacy";
+
+const APPEARANCE_PREVIEW_SEQUENCES: Record<
+  AppearancePreviewStage,
+  Array<{ pose: ShionPoseKey; ms: number }>
+> = {
+  listen: [
+    { pose: "listen", ms: 2800 },
+    { pose: "blink", ms: 140 },
+    { pose: "listen", ms: 2200 },
+    { pose: "listenNod", ms: 1400 },
+  ],
+  record: [
+    { pose: "writeA", ms: 240 },
+    { pose: "writeMid", ms: 220 },
+    { pose: "writeB", ms: 240 },
+    { pose: "writeMid", ms: 220 },
+    { pose: "writeC", ms: 280 },
+    { pose: "writeFlip", ms: 300 },
+    { pose: "pause", ms: 900 },
+  ],
+  polish: [
+    { pose: "pickUp", ms: 650 },
+    { pose: "vibeCode", ms: 1800 },
+    { pose: "think", ms: 1800 },
+  ],
+  done: [{ pose: "success", ms: 0 }],
+  privacy: [
+    { pose: "peekCover", ms: 3200 },
+    { pose: "peekGap", ms: 2400 },
+  ],
+};
+
+const DEFAULT_CLOUD_API: CloudApiConfig = {
+  provider_name: "DeepSeek",
+  api_format: "auto",
+  base_url: "https://api.deepseek.com",
+  model: "deepseek-chat",
+  api_key: "",
+  fallback_to_local: true,
+};
+
+const DEFAULT_SYSTEM_PROMPTS_FALLBACK: SystemPromptConfig = {
+  quick_clean: "",
+  longform: "",
+  meeting_minutes: "",
+  history_projects: "",
+};
+
+const CLOUD_PROVIDER_PRESETS: Array<{
+  id: string;
+  label: string;
+  format: CloudApiFormat;
+  baseUrl: string;
+  model: string;
+  providerName: string;
+}> = [
+  {
+    id: "deepseek",
+    label: "DeepSeek",
+    format: "auto",
+    baseUrl: "https://api.deepseek.com",
+    model: "deepseek-chat",
+    providerName: "DeepSeek",
+  },
+  {
+    id: "openai",
+    label: "OpenAI",
+    format: "openai",
+    baseUrl: "https://api.openai.com",
+    model: "gpt-4o-mini",
+    providerName: "OpenAI",
+  },
+  {
+    id: "anthropic",
+    label: "Anthropic (Claude)",
+    format: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    model: "claude-3-5-haiku-latest",
+    providerName: "Anthropic (Claude)",
+  },
+  {
+    id: "dashscope",
+    label: "阿里云百炼",
+    format: "openai",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+    providerName: "阿里云百炼 (Qwen)",
+  },
+  {
+    id: "ark",
+    label: "火山豆包",
+    format: "openai",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    model: "doubao-1-5-pro-32k",
+    providerName: "火山引擎豆包",
+  },
+  {
+    id: "glm",
+    label: "智谱 GLM",
+    format: "openai",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    model: "glm-4-flash",
+    providerName: "智谱 GLM",
+  },
+];
 
 const MODIFIER_KEYS = new Set([
   "RightAlt",
@@ -60,78 +198,22 @@ function formatMs(ms: number): string {
 }
 
 function NavIcon({ tab }: { tab: NavTab }) {
-  const props = {
-    width: 17,
-    height: 17,
-    viewBox: "0 0 24 24",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.85,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    style: { flexShrink: 0 },
+  const iconMap: Record<NavTab, AppIconName> = {
+    voice: "voice",
+    meeting: "wave",
+    snippets: "snippets",
+    appearance: "appearance",
+    logs: "logs",
+    engine: "engine",
+    prompts: "edit",
   };
-  switch (tab) {
-    case "voice":
-      return (
-        <svg {...props}>
-          <rect x="9" y="2.5" width="6" height="11" rx="3" />
-          <path d="M5 10.5a7 7 0 0 0 14 0" />
-          <line x1="12" y1="17.5" x2="12" y2="21.5" />
-        </svg>
-      );
-    case "longform":
-      return (
-        <svg {...props}>
-          <path d="M12 20h9" />
-          <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
-        </svg>
-      );
-    case "snippets":
-      return (
-        <svg {...props}>
-          <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
-          <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
-          <line x1="12" y1="22.08" x2="12" y2="12" />
-        </svg>
-      );
-    case "appearance":
-      return (
-        <svg {...props}>
-          <circle cx="9.5" cy="12" r="5" />
-          <circle cx="14.5" cy="12" r="5" />
-        </svg>
-      );
-    case "logs":
-      return (
-        <svg {...props}>
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-          <line x1="8" y1="13" x2="16" y2="13" />
-          <line x1="8" y1="17" x2="13" y2="17" />
-        </svg>
-      );
-    case "engine":
-      return (
-        <svg {...props}>
-          <rect x="4" y="4" width="16" height="16" rx="2.5" />
-          <rect x="9" y="9" width="6" height="6" rx="1" />
-          <line x1="9" y1="1.5" x2="9" y2="4" />
-          <line x1="15" y1="1.5" x2="15" y2="4" />
-          <line x1="9" y1="20" x2="9" y2="22.5" />
-          <line x1="15" y1="20" x2="15" y2="22.5" />
-        </svg>
-      );
-  }
+  return <AppIcon name={iconMap[tab]} size={17} />;
 }
 
 function SelectChevron() {
   return (
     <span className="wx-select-chevron" aria-hidden="true">
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1">
-        <path d="M8 9l4-4 4 4" strokeLinecap="round" strokeLinejoin="round" />
-        <path d="M8 15l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
+      <AppIcon name="chevron" size={13} />
     </span>
   );
 }
@@ -191,7 +273,7 @@ export function MainWorkbench({
   onOpenSetupWizard,
 }: {
   systemLang: ResolvedLanguage;
-  onOpenSetupWizard?: () => void;
+  onOpenSetupWizard?: (initialMode?: EngineSource) => void;
 }) {
   const [tab, setTab] = useState<NavTab>("voice");
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -199,17 +281,18 @@ export function MainWorkbench({
   const msg = getMessages(resolvedLang);
   const wt = msg.workbench;
   const [audioLevel, setAudioLevel] = useState<number>(0);
-
-  const [rawText, setRawText] = useState<string>("");
-  const [polishedText, setPolishedText] = useState<string>("");
-  const [template, setTemplate] = useState<PolishTemplate>("detailed_proofread");
-  const [busyPolish, setBusyPolish] = useState<boolean>(false);
   const [notice, setNotice] = useState<string>("");
-  const [lastCapture, setLastCapture] = useState<AudioStopResult | null>(null);
 
   const [devices, setDevices] = useState<AudioDeviceInfo[]>([]);
   const [llmHealth, setLlmHealth] = useState<LlmHealthStatus | null>(null);
   const [asrStatus, setAsrStatus] = useState<AsrModelStatus | null>(null);
+  const [whisperStatus, setWhisperStatus] = useState<WhisperStatus | null>(null);
+  const [whisperProgress, setWhisperProgress] = useState<WhisperDownloadProgress | null>(null);
+  const [whisperInstalling, setWhisperInstalling] = useState<boolean>(false);
+  const [qwen3Progress, setQwen3Progress] = useState<Qwen3AsrDownloadProgress | null>(null);
+  const [qwen3InstallingVariant, setQwen3InstallingVariant] = useState<"0.6b" | "1.7b" | null>(
+    null,
+  );
   const [newHotword, setNewHotword] = useState<string>("");
   const [newSnippetTrigger, setNewSnippetTrigger] = useState<string>("");
   const [newSnippetContent, setNewSnippetContent] = useState<string>("");
@@ -219,6 +302,7 @@ export function MainWorkbench({
   const [draftLlmBin, setDraftLlmBin] = useState<string>("models/bin/llama-server/llama-server.exe");
   const [draftLlmModelPath, setDraftLlmModelPath] = useState<string>("models/llm/Qwen3.5-4B-Q4_K_M.gguf");
   const [draftAsrDir, setDraftAsrDir] = useState<string>("models/asr");
+  const [draftCustomMirror, setDraftCustomMirror] = useState<string>("");
   const [draftDelay, setDraftDelay] = useState<number>(150);
   const [draftWeatherCity, setDraftWeatherCity] = useState<string>("");
   const [busyWeather, setBusyWeather] = useState<boolean>(false);
@@ -229,7 +313,65 @@ export function MainWorkbench({
   const noticeTimerRef = useRef<number | null>(null);
   const glossaryFileInputRef = useRef<HTMLInputElement | null>(null);
   const importTargetRef = useRef<GlossaryImportTarget>("auto");
-  const [todayLog, setTodayLog] = useState<string>("");
+  const detailRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const highlightTimerRef = useRef<number | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
+  const [pinModalMode, setPinModalMode] = useState<PinModalMode | null>(null);
+  const [privacyPopoverOpen, setPrivacyPopoverOpen] = useState<boolean>(false);
+  const privacyPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [voiceModeOpen, setVoiceModeOpen] = useState<boolean>(false);
+  const voiceModeRef = useRef<HTMLDivElement | null>(null);
+  const timelineCardRef = useRef<HTMLDivElement | null>(null);
+  const timelineNodeRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const timelineTrackRef = useRef<HTMLDivElement | null>(null);
+  const timelineBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const timelineBubbleRef = useRef<HTMLDivElement | null>(null);
+  const wheelLockRef = useRef<number>(0);
+  const [historyScope, setHistoryScope] = useState<RecordScope>("local");
+  const [timeline, setTimeline] = useState<TimelineDayNode[]>([]);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [dayDetail, setDayDetail] = useState<DayReviewDetail | null>(null);
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
+  const [hoveredBubblePos, setHoveredBubblePos] = useState<{
+    date: string;
+    left: number;
+    top: number;
+    placement: "top" | "bottom";
+    arrowLeft: number;
+  } | null>(null);
+  const [highlightedEntryId, setHighlightedEntryId] = useState<string | null>(null);
+  const [workerStatus, setWorkerStatus] = useState<HistoryWorkerStatus | null>(null);
+  const [summarizingDate, setSummarizingDate] = useState<string | null>(null);
+  const [recentEntries, setRecentEntries] = useState<StoredLogEntry[]>([]);
+  const [logSearch, setLogSearch] = useState<string>("");
+  const [previewStage, setPreviewStage] = useState<"listen" | "record" | "polish" | "done" | "privacy">("listen");
+  const [previewTick, setPreviewTick] = useState<number>(0);
+  const [meetingState, setMeetingState] = useState<MeetingLiveState | null>(null);
+  const [meetingScope, setMeetingScope] = useState<RecordScope>("local");
+  const [meetingHistory, setMeetingHistory] = useState<MeetingRecordSummary[]>([]);
+  const [meetingTab, setMeetingTab] = useState<"summary" | "transcript">("summary");
+  const [busyResummarize, setBusyResummarize] = useState<boolean>(false);
+
+  const [cloudConsentOpen, setCloudConsentOpen] = useState<boolean>(false);
+  const [cloudConsentCountdown, setCloudConsentCountdown] = useState<number>(10);
+  const [cloudConsentHotwords, setCloudConsentHotwords] = useState<boolean>(false);
+  const pendingCloudActionRef = useRef<
+    ((privacyPatch: Partial<AppConfig>) => Promise<void>) | null
+  >(null);
+
+  const [draftCloudApi, setDraftCloudApi] = useState<CloudApiConfig>(DEFAULT_CLOUD_API);
+  const [showCloudKey, setShowCloudKey] = useState<boolean>(false);
+  const [detectedCloud, setDetectedCloud] = useState<DetectedCloudEndpoint | null>(null);
+  const [cloudTesting, setCloudTesting] = useState<boolean>(false);
+  const [cloudTestResult, setCloudTestResult] = useState<LlmHealthStatus | null>(null);
+
+  const [defaultPrompts, setDefaultPrompts] = useState<SystemPromptConfig>(
+    DEFAULT_SYSTEM_PROMPTS_FALLBACK,
+  );
+  const [draftPrompts, setDraftPrompts] = useState<SystemPromptConfig>(
+    DEFAULT_SYSTEM_PROMPTS_FALLBACK,
+  );
+  const [activePromptKey, setActivePromptKey] = useState<PromptScenarioKey>("quick_clean");
 
   const showToast = useCallback((msg: string) => {
     setNotice(msg);
@@ -248,8 +390,15 @@ export function MainWorkbench({
     setDraftLlmBin(cfg.llm_binary_path);
     setDraftLlmModelPath(cfg.llm_model_path);
     setDraftAsrDir(cfg.asr_model_dir);
+    setDraftCustomMirror(cfg.custom_mirror_base ?? "");
     setDraftDelay(cfg.paste_restore_delay_ms);
     setDraftWeatherCity(cfg.weather_city ?? "");
+    if (cfg.cloud_api) {
+      setDraftCloudApi({ ...DEFAULT_CLOUD_API, ...cfg.cloud_api });
+    }
+    if (cfg.system_prompts) {
+      setDraftPrompts({ ...DEFAULT_SYSTEM_PROMPTS_FALLBACK, ...cfg.system_prompts });
+    }
   }, []);
 
   const refreshDevices = useCallback(async () => {
@@ -257,31 +406,133 @@ export function MainWorkbench({
     setDevices(devs);
   }, []);
 
-  const refreshTodayLog = useCallback(async () => {
-    const content = await invoke<string>("get_today_log").catch(() => "");
-    setTodayLog(content);
-  }, []);
+  const loadDayDetail = useCallback(
+    async (date: string, scopeOverride?: RecordScope) => {
+      const targetScope = scopeOverride ?? historyScope;
+      try {
+        const detail = await invoke<DayReviewDetail>("get_day_review_detail", {
+          date,
+          scope: targetScope,
+        });
+        setDayDetail(detail);
+        return detail;
+      } catch {
+        setDayDetail(null);
+        return null;
+      }
+    },
+    [historyScope],
+  );
+
+  const refreshHistoryTimeline = useCallback(
+    async (preferredDate?: string | null, scopeOverride?: RecordScope) => {
+      const targetScope = scopeOverride ?? historyScope;
+      try {
+        const [nodes, wk] = await Promise.all([
+          invoke<TimelineDayNode[]>("get_history_timeline", { scope: targetScope }),
+          invoke<HistoryWorkerStatus>("get_history_worker_status").catch(() => null),
+        ]);
+        if (wk) setWorkerStatus(wk);
+        setTimeline(nodes);
+        const latestDate = nodes[0]?.date ?? null;
+        const target =
+          preferredDate && nodes.some((n) => n.date === preferredDate)
+            ? preferredDate
+            : latestDate;
+        setSelectedDate(target);
+        if (target) {
+          const detail = await loadDayDetail(target, targetScope);
+          if (target === latestDate) {
+            setRecentEntries(detail?.entries.slice(-3).reverse() ?? []);
+          } else if (latestDate) {
+            const latestDetail = await invoke<DayReviewDetail>("get_day_review_detail", {
+              date: latestDate,
+              scope: targetScope,
+            }).catch(() => null);
+            setRecentEntries(latestDetail?.entries.slice(-3).reverse() ?? []);
+          }
+        } else {
+          setDayDetail(null);
+          setRecentEntries([]);
+        }
+      } catch {
+        setTimeline([]);
+        setDayDetail(null);
+        setRecentEntries([]);
+      }
+    },
+    [historyScope, loadDayDetail],
+  );
+
+  const openLogsWithVaultGuard = useCallback(async () => {
+    try {
+      const [st, wk] = await Promise.all([
+        invoke<VaultStatus>("get_vault_status"),
+        invoke<HistoryWorkerStatus>("get_history_worker_status").catch(() => null),
+      ]);
+      setVaultStatus(st);
+      if (wk) setWorkerStatus(wk);
+      if (!st.initialized) {
+        setPinModalMode("setup");
+        return;
+      }
+      if (!st.unlocked) {
+        setPinModalMode("unlock");
+        return;
+      }
+      await refreshHistoryTimeline(selectedDate, historyScope);
+    } catch {
+      // keep locked view
+    }
+  }, [historyScope, refreshHistoryTimeline, selectedDate]);
+
+  const refreshMeetingHistory = useCallback(
+    async (scopeOverride?: RecordScope) => {
+      const targetScope = scopeOverride ?? meetingScope;
+      const list = await invoke<MeetingRecordSummary[]>("list_meeting_records", {
+        scope: targetScope,
+      }).catch(() => []);
+      setMeetingHistory(list);
+    },
+    [meetingScope],
+  );
 
   const refreshEngines = useCallback(async () => {
-    const [devs, llm, asr] = await Promise.all([
+    const [devs, llm, asr, whisper] = await Promise.all([
       invoke<AudioDeviceInfo[]>("list_audio_devices").catch(() => []),
       invoke<LlmHealthStatus>("check_llm_health").catch(() => null),
       invoke<AsrModelStatus>("check_asr_status").catch(() => null),
+      invoke<WhisperStatus>("check_whisper_status").catch(() => null),
     ]);
     setDevices(devs);
     if (llm) setLlmHealth(llm);
     if (asr) setAsrStatus(asr);
+    if (whisper) setWhisperStatus(whisper);
   }, []);
 
   useEffect(() => {
     void invoke<AppSnapshot>("get_snapshot").then((snap) => {
       setSnapshot(snap);
       syncConfigInputs(snap.config);
-      if (snap.partial_text) setRawText(snap.partial_text);
-      if (snap.polished_text) setPolishedText(snap.polished_text);
+      if (snap.meeting) setMeetingState(snap.meeting);
     });
     void refreshEngines();
-    void refreshTodayLog();
+    void invoke<VaultStatus>("get_vault_status")
+      .then((st) => {
+        setVaultStatus(st);
+        if (st.unlocked) {
+          void refreshMeetingHistory(meetingScope);
+        } else {
+          setMeetingHistory([]);
+        }
+      })
+      .catch(() => {});
+    void invoke<HistoryWorkerStatus>("get_history_worker_status")
+      .then((wk) => setWorkerStatus(wk))
+      .catch(() => {});
+    void invoke<SystemPromptConfig>("get_default_system_prompts")
+      .then((defs) => setDefaultPrompts(defs))
+      .catch(() => {});
     if (IS_MAC) {
       void invoke<MacosPermissionStatus>("check_macos_permissions")
         .then((perm) => setMacPerm(perm))
@@ -291,30 +542,128 @@ export function MainWorkbench({
     const unlistenSnap = listen<AppSnapshot>("state-changed", (event) => {
       setSnapshot(event.payload);
       syncConfigInputs(event.payload.config);
-      if (event.payload.config.mode === "review" && event.payload.partial_text) {
-        setRawText(event.payload.partial_text);
+      if (event.payload.meeting) {
+        setMeetingState(event.payload.meeting);
       }
-      if (event.payload.polished_text) {
-        setPolishedText(event.payload.polished_text);
+    });
+    const unlistenMeeting = listen<MeetingLiveState>("meeting-updated", (event) => {
+      setMeetingState(event.payload);
+      if (event.payload.status === "completed") {
+        const targetScope: RecordScope =
+          snapshot?.config.engine_source === "cloud" &&
+          snapshot?.config.cloud_privacy_acknowledged &&
+          snapshot?.config.cloud_api?.api_key?.trim()
+            ? "cloud"
+            : "local";
+        void refreshMeetingHistory(targetScope);
       }
+    });
+    const unlistenMeetingTick = listen<{ elapsed_sec: number }>("meeting-tick", (event) => {
+      setMeetingState((prev) =>
+        prev ? { ...prev, elapsed_sec: event.payload.elapsed_sec } : prev,
+      );
     });
     const unlistenLevel = listen<number>("audio-level", (event) => {
       setAudioLevel(event.payload);
     });
+    const unlistenVaultLocked = listen("vault-locked", () => {
+      setVaultStatus((prev) => (prev ? { ...prev, unlocked: false } : prev));
+      setTimeline([]);
+      setSelectedDate(null);
+      setDayDetail(null);
+      setRecentEntries([]);
+      setHoveredDate(null);
+      setMeetingHistory([]);
+      setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
+    });
+    const unlistenHistoryUpdated = listen<string>("history-projects-updated", (event) => {
+      void invoke<VaultStatus>("get_vault_status")
+        .then((st) => {
+          setVaultStatus(st);
+          if (st.unlocked) {
+            void refreshHistoryTimeline(event.payload || selectedDate);
+          }
+        })
+        .catch(() => {});
+    });
+    const unlistenWorkerStatus = listen<HistoryWorkerStatus>("history-worker-status", (event) => {
+      setWorkerStatus(event.payload);
+    });
+    const unlistenWhisperProgress = listen<WhisperDownloadProgress>(
+      "whisper-download-progress",
+      (event) => {
+        const prog = event.payload;
+        setWhisperProgress(prog);
+        if (prog.finished) {
+          setWhisperInstalling(false);
+          void refreshEngines();
+          showToast(wt.toasts.whisperInstalled);
+        } else if (prog.failed) {
+          setWhisperInstalling(false);
+          showToast(wt.toasts.whisperInstallFailed(prog.error_message || prog.detail));
+        }
+      },
+    );
+    const unlistenQwen3Progress = listen<Qwen3AsrDownloadProgress>(
+      "qwen3-asr-download-progress",
+      (event) => {
+        const prog = event.payload;
+        setQwen3Progress(prog);
+        if (prog.finished) {
+          setQwen3InstallingVariant(null);
+          void refreshEngines();
+          showToast(wt.toasts.qwen3Installed(prog.variant));
+        } else if (prog.failed) {
+          setQwen3InstallingVariant(null);
+          showToast(wt.toasts.qwen3InstallFailed(prog.error_message || prog.detail));
+        }
+      },
+    );
 
     return () => {
       void unlistenSnap.then((fn) => fn());
+      void unlistenMeeting.then((fn) => fn());
+      void unlistenMeetingTick.then((fn) => fn());
       void unlistenLevel.then((fn) => fn());
+      void unlistenVaultLocked.then((fn) => fn());
+      void unlistenHistoryUpdated.then((fn) => fn());
+      void unlistenWorkerStatus.then((fn) => fn());
+      void unlistenWhisperProgress.then((fn) => fn());
+      void unlistenQwen3Progress.then((fn) => fn());
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
     };
-  }, [refreshEngines, refreshTodayLog, syncConfigInputs]);
+  }, [refreshEngines, refreshHistoryTimeline, refreshMeetingHistory, selectedDate, syncConfigInputs]);
 
-  const llmOnline = Boolean(llmHealth?.reachable || snapshot?.llm_ready);
+  const engineSource: EngineSource = snapshot?.config.engine_source ?? "local";
+  const isCloudEngine = engineSource === "cloud";
+  const cloudHasKey = Boolean(snapshot?.config.cloud_api?.api_key?.trim());
+  const llmOnline = isCloudEngine
+    ? cloudHasKey
+    : Boolean(llmHealth?.reachable || snapshot?.llm_ready);
+  const asrEngineMode: AsrEngineMode = snapshot?.config.asr_engine_mode ?? "sense_voice";
+  const whisperOnline = Boolean(whisperStatus?.server_reachable || snapshot?.whisper_ready);
 
   useEffect(() => {
-    if (!snapshot?.llm_server_running || llmOnline) return;
+    const timer = window.setTimeout(() => {
+      void invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
+        apiKey: draftCloudApi.api_key,
+        baseUrl: draftCloudApi.base_url,
+        apiFormat: draftCloudApi.api_format,
+        model: draftCloudApi.model,
+      })
+        .then((res) => setDetectedCloud(res))
+        .catch(() => {});
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [draftCloudApi.api_key, draftCloudApi.base_url, draftCloudApi.api_format, draftCloudApi.model]);
+
+  useEffect(() => {
+    if (isCloudEngine || !snapshot?.llm_server_running || llmOnline) return;
     const timer = window.setInterval(() => {
       void invoke<LlmHealthStatus>("check_llm_health")
         .then((status) => {
@@ -326,6 +675,62 @@ export function MainWorkbench({
       window.clearInterval(timer);
     };
   }, [snapshot?.llm_server_running, llmOnline]);
+
+  useEffect(() => {
+    if (tab !== "appearance" || typeof window === "undefined") return;
+    setPreviewTick(0);
+    const seq = APPEARANCE_PREVIEW_SEQUENCES[previewStage];
+    if (seq.length <= 1) return;
+
+    let rafId: number | null = null;
+    let idx = 0;
+    let elapsed = 0;
+    let lastTs = performance.now();
+
+    const step = (now: number) => {
+      if (document.hidden) {
+        rafId = null;
+        return;
+      }
+      const dt = Math.min(100, Math.max(0, now - lastTs));
+      lastTs = now;
+      elapsed += dt;
+
+      const curDur = seq[idx % seq.length]?.ms ?? 1000;
+      if (curDur > 0 && elapsed >= curDur) {
+        elapsed = elapsed % curDur;
+        idx = (idx + 1) % seq.length;
+        setPreviewTick(idx);
+      }
+
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    const start = () => {
+      if (rafId !== null || document.hidden) return;
+      lastTs = performance.now();
+      rafId = window.requestAnimationFrame(step);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      } else {
+        start();
+      }
+    };
+
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [tab, previewStage]);
 
   const persistConfigPatch = useCallback(
     async (patch: Partial<AppConfig>, toastMsg?: string) => {
@@ -340,6 +745,194 @@ export function MainWorkbench({
     },
     [snapshot, showToast, wt.toasts],
   );
+
+  const requestCloudActivation = useCallback(
+    (action: (privacyPatch: Partial<AppConfig>) => Promise<void>) => {
+      if (snapshot?.config.cloud_privacy_acknowledged) {
+        void action({});
+        return;
+      }
+      pendingCloudActionRef.current = action;
+      setCloudConsentHotwords(Boolean(snapshot?.config.cloud_hotwords_authorized));
+      setCloudConsentCountdown(10);
+      setCloudConsentOpen(true);
+    },
+    [snapshot?.config.cloud_hotwords_authorized, snapshot?.config.cloud_privacy_acknowledged],
+  );
+
+  useEffect(() => {
+    if (!cloudConsentOpen || cloudConsentCountdown <= 0) return;
+    const timer = window.setTimeout(() => {
+      setCloudConsentCountdown((sec) => Math.max(0, sec - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [cloudConsentOpen, cloudConsentCountdown]);
+
+  useEffect(() => {
+    if (!privacyPopoverOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (
+        privacyPopoverRef.current &&
+        !privacyPopoverRef.current.contains(e.target as Node)
+      ) {
+        setPrivacyPopoverOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [privacyPopoverOpen]);
+
+  useEffect(() => {
+    if (!voiceModeOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (voiceModeRef.current && !voiceModeRef.current.contains(e.target as Node)) {
+        setVoiceModeOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [voiceModeOpen]);
+
+  useEffect(() => {
+    if (tab !== "logs") return;
+    const el = timelineCardRef.current;
+    if (!el || timeline.length <= 1) return;
+
+    const orderedDates = [...timeline].reverse().map((n) => n.date);
+    const onWheel = (e: WheelEvent) => {
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta === 0) return;
+      e.preventDefault();
+      const now = performance.now();
+      if (now - wheelLockRef.current < 115) return;
+      wheelLockRef.current = now;
+
+      const curIdx = selectedDate ? orderedDates.indexOf(selectedDate) : orderedDates.length - 1;
+      const baseIdx = curIdx >= 0 ? curIdx : orderedDates.length - 1;
+      const nextIdx =
+        delta > 0
+          ? Math.min(orderedDates.length - 1, baseIdx + 1)
+          : Math.max(0, baseIdx - 1);
+      const nextDate = orderedDates[nextIdx];
+      if (!nextDate || nextDate === selectedDate) return;
+
+      setSelectedDate(nextDate);
+      void loadDayDetail(nextDate, historyScope);
+      window.requestAnimationFrame(() => {
+        timelineNodeRefs.current[nextDate]?.scrollIntoView({
+          behavior: "smooth",
+          inline: "center",
+          block: "nearest",
+        });
+      });
+    };
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [tab, timeline, selectedDate, historyScope, loadDayDetail]);
+
+  const orderedTimeline = timeline.length > 0 ? [...timeline].reverse() : [];
+  const hoveredTimelineIdx =
+    tab === "logs" && hoveredDate
+      ? orderedTimeline.findIndex((n) => n.date === hoveredDate)
+      : -1;
+  const hoveredTimelineNode =
+    hoveredTimelineIdx >= 0 ? orderedTimeline[hoveredTimelineIdx] : null;
+  const hoveredTimelinePreferTop = hoveredTimelineIdx % 2 === 0;
+
+  useEffect(() => {
+    if (tab !== "logs") {
+      setHoveredDate(null);
+    }
+  }, [tab]);
+
+  const updateTimelineBubblePos = useCallback(() => {
+    if (!hoveredTimelineNode) {
+      setHoveredBubblePos(null);
+      return;
+    }
+    const anchorEl = timelineBtnRefs.current[hoveredTimelineNode.date];
+    const bubbleEl = timelineBubbleRef.current;
+    if (!anchorEl || !bubbleEl) return;
+
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const trackRect = timelineTrackRef.current?.getBoundingClientRect();
+    if (
+      trackRect &&
+      (anchorRect.right < trackRect.left + 4 || anchorRect.left > trackRect.right - 4)
+    ) {
+      setHoveredDate(null);
+      return;
+    }
+
+    const bubbleWidth = bubbleEl.offsetWidth || bubbleEl.getBoundingClientRect().width;
+    const bubbleHeight = bubbleEl.offsetHeight || bubbleEl.getBoundingClientRect().height;
+    if (bubbleWidth <= 0 || bubbleHeight <= 0) return;
+
+    const viewportW = window.innerWidth;
+    const viewportH = window.innerHeight;
+    const cardRect = timelineCardRef.current?.getBoundingClientRect();
+
+    let minX = cardRect ? Math.max(12, cardRect.left + 4) : 12;
+    let maxX = cardRect ? Math.min(viewportW - 12, cardRect.right - 4) : viewportW - 12;
+    if (maxX - minX < bubbleWidth) {
+      minX = 12;
+      maxX = viewportW - 12;
+    }
+
+    const anchorCenterX = anchorRect.left + anchorRect.width / 2;
+    const rawLeft = anchorCenterX - bubbleWidth / 2;
+    const left = Math.max(minX, Math.min(rawLeft, maxX - bubbleWidth));
+    const arrowLeft = Math.max(16, Math.min(anchorCenterX - left, bubbleWidth - 16));
+
+    const gap = 10;
+    const topBound = 42;
+    const bottomBound = viewportH - 12;
+    const spaceAbove = anchorRect.top - topBound;
+    const spaceBelow = bottomBound - anchorRect.bottom;
+    const needed = bubbleHeight + gap;
+
+    const placement: "top" | "bottom" = hoveredTimelinePreferTop
+      ? spaceAbove >= needed || spaceAbove >= spaceBelow
+        ? "top"
+        : "bottom"
+      : spaceBelow >= needed || spaceBelow >= spaceAbove
+        ? "bottom"
+        : "top";
+
+    let top =
+      placement === "top"
+        ? anchorRect.top - bubbleHeight - gap
+        : anchorRect.bottom + gap;
+    top = Math.max(topBound, Math.min(top, bottomBound - bubbleHeight));
+
+    setHoveredBubblePos({
+      date: hoveredTimelineNode.date,
+      left: Math.round(left),
+      top: Math.round(top),
+      placement,
+      arrowLeft: Math.round(arrowLeft),
+    });
+  }, [hoveredTimelineNode, hoveredTimelinePreferTop]);
+
+  useLayoutEffect(() => {
+    if (!hoveredTimelineNode) {
+      setHoveredBubblePos(null);
+      return;
+    }
+    updateTimelineBubblePos();
+  }, [hoveredTimelineNode, updateTimelineBubblePos]);
+
+  useEffect(() => {
+    if (!hoveredTimelineNode) return;
+    const onReposition = () => updateTimelineBubblePos();
+    window.addEventListener("scroll", onReposition, true);
+    window.addEventListener("resize", onReposition);
+    return () => {
+      window.removeEventListener("scroll", onReposition, true);
+      window.removeEventListener("resize", onReposition);
+    };
+  }, [hoveredTimelineNode, updateTimelineBubblePos]);
 
   useEffect(() => {
     if (!recordingTarget || !snapshot) return;
@@ -358,7 +951,11 @@ export function MainWorkbench({
           ? { toggle_hotkey: binding }
           : target === "hold"
             ? { quick_hotkey: binding }
-            : { review_hotkey: binding };
+            : target === "meeting_offline"
+              ? { meeting_offline_hotkey: binding }
+              : target === "meeting_online"
+                ? { meeting_online_hotkey: binding }
+                : { review_hotkey: binding };
 
       void persistConfigPatch(
         patch,
@@ -411,57 +1008,7 @@ export function MainWorkbench({
     };
   }, [recordingTarget, snapshot, persistConfigPatch, showToast, resolvedLang, wt.toasts]);
 
-  const isListening = snapshot?.phase === "listening";
   const cfg = snapshot?.config;
-
-  const handleToggleLongformRecording = async () => {
-    try {
-      if (isListening) {
-        const res = await invoke<AudioStopResult>("stop_listening");
-        setLastCapture(res);
-        showToast(wt.toasts.captureEnded((res.duration_ms / 1000).toFixed(1)));
-      } else {
-        setLastCapture(null);
-        await invoke("set_mode", { mode: "review" });
-        await invoke("start_listening");
-        showToast(wt.toasts.longformStarted);
-      }
-    } catch (err) {
-      showToast(wt.toasts.captureFailed(String(err)));
-    }
-  };
-
-  const handlePolish = async () => {
-    if (!rawText.trim()) {
-      showToast(wt.toasts.needInputBeforePolish);
-      return;
-    }
-    setBusyPolish(true);
-    try {
-      const res = await invoke<PolishResult>("polish_raw_text", {
-        rawText,
-        template,
-      });
-      setPolishedText(res.cleaned_text);
-      void refreshTodayLog();
-      showToast(wt.toasts.polishDone(res.duration_ms));
-    } catch (err) {
-      showToast(wt.toasts.polishFailed(String(err)));
-    } finally {
-      setBusyPolish(false);
-    }
-  };
-
-  const handlePasteResult = async () => {
-    const text = polishedText.trim() || rawText.trim();
-    if (!text) return;
-    try {
-      await invoke("paste_to_active_window", { text });
-      showToast(wt.toasts.pastedToCursor);
-    } catch (err) {
-      showToast(wt.toasts.pasteFailed(String(err)));
-    }
-  };
 
   const handleAddHotword = async () => {
     const word = newHotword.trim();
@@ -569,12 +1116,29 @@ export function MainWorkbench({
 
   const navItems: Array<{ id: NavTab; label: string }> = [
     { id: "voice", label: wt.nav.voice },
-    { id: "longform", label: wt.nav.longform },
-    { id: "snippets", label: wt.nav.snippets },
-    { id: "appearance", label: wt.nav.appearance },
-    { id: "logs", label: wt.nav.logs },
+    { id: "meeting", label: wt.nav.meeting },
     { id: "engine", label: wt.nav.engine },
+    { id: "logs", label: wt.nav.logs },
+    { id: "snippets", label: wt.nav.snippets },
+    { id: "prompts", label: wt.nav.prompts },
+    { id: "appearance", label: wt.nav.appearance },
   ];
+
+  const isMeetingRecording = meetingState?.status === "recording";
+  const isMeetingProcessing =
+    meetingState?.status === "downloading_models" ||
+    meetingState?.status === "diarizing" ||
+    meetingState?.status === "transcribing" ||
+    meetingState?.status === "summarizing";
+  const activeMeetingRec = meetingState?.current_record ?? null;
+
+  const meetingSpeakers = activeMeetingRec
+    ? Array.from(
+        new Map(
+          activeMeetingRec.utterances.map((u) => [u.speaker_id, u.speaker_label]),
+        ).entries(),
+      )
+    : [];
 
   const renderKeyPill = (target: RecordTarget, binding: HotkeyBinding | null | undefined) => {
     const isRec = recordingTarget === target;
@@ -600,7 +1164,11 @@ export function MainWorkbench({
                   ? { toggle_hotkey: null }
                   : target === "hold"
                     ? { quick_hotkey: null }
-                    : { review_hotkey: null };
+                    : target === "meeting_offline"
+                      ? { meeting_offline_hotkey: null }
+                      : target === "meeting_online"
+                        ? { meeting_online_hotkey: null }
+                        : { review_hotkey: null };
               void persistConfigPatch(patch, wt.toasts.hotkeyCleared);
             }}
           >
@@ -615,13 +1183,12 @@ export function MainWorkbench({
     <div className="wx-shell">
       <aside className="wx-sidebar">
         <div className="wx-brand" data-tauri-drag-region>
-          <div className="wx-brand-icon" data-tauri-drag-region>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ffffff" strokeWidth="2.3">
-              <rect x="9" y="3" width="6" height="10" rx="3" fill="#ffffff" />
-              <path d="M5 10.5a7 7 0 0 0 14 0" strokeLinecap="round" />
-              <line x1="12" y1="17.5" x2="12" y2="21" strokeLinecap="round" />
-            </svg>
-          </div>
+          <img
+            src={SHION_AVATAR}
+            alt="Shion"
+            className="wx-brand-avatar"
+            data-tauri-drag-region
+          />
           <span className="wx-brand-name" data-tauri-drag-region>
             ShionType
           </span>
@@ -635,28 +1202,192 @@ export function MainWorkbench({
               className={`wx-nav-item ${tab === item.id ? "active" : ""}`}
               onClick={() => {
                 setTab(item.id);
-                if (item.id === "logs") void refreshTodayLog();
+                if (item.id === "logs") void openLogsWithVaultGuard();
+                if (item.id === "meeting") {
+                  void invoke<VaultStatus>("get_vault_status")
+                    .then((st) => {
+                      setVaultStatus(st);
+                      if (st.unlocked) {
+                        void refreshMeetingHistory(meetingScope);
+                      } else {
+                        setMeetingHistory([]);
+                      }
+                    })
+                    .catch(() => {});
+                }
                 if (item.id === "voice" || item.id === "engine") void refreshEngines();
               }}
             >
               <NavIcon tab={item.id} />
               <span className="wx-nav-label">{item.label}</span>
+              {item.id === "meeting" && (isMeetingRecording || isMeetingProcessing) && (
+                <span className={`wx-status-dot ${isMeetingRecording ? "err" : "warn"}`} />
+              )}
               {item.id === "engine" && tab !== "engine" && (
                 <span className={`wx-status-dot ${engineDotClass}`} />
               )}
             </button>
           ))}
         </nav>
+
+        <div className="wx-sidefoot">
+          {onOpenSetupWizard && (
+            <button
+              type="button"
+              className="wx-nav-item"
+              onClick={() => onOpenSetupWizard()}
+            >
+              <AppIcon name="settings" size={17} />
+              <span className="wx-nav-label">{wt.nav.wizardShortcut}</span>
+            </button>
+          )}
+          <div className="wx-sidefoot-divider" />
+          <div className="wx-sidefoot-status">
+            <span
+              className={`wx-led ${llmOnline ? "" : snapshot?.llm_server_running && !isCloudEngine ? "warn" : "off"}`}
+            />
+            <span>
+              {isCloudEngine
+                ? llmOnline
+                  ? wt.nav.statusCloudReady
+                  : wt.nav.statusStandby
+                : llmOnline
+                  ? wt.nav.statusLocalRunning
+                  : wt.nav.statusStandby}
+            </span>
+          </div>
+        </div>
       </aside>
 
       <div className="wx-main">
         <div className="wx-titlebar" data-tauri-drag-region>
+          <div className="wx-privacy-wrap" ref={privacyPopoverRef}>
+            <button
+              type="button"
+              className={`wx-privacy-icon-btn ${
+                !vaultStatus?.initialized
+                  ? ""
+                  : vaultStatus.unlocked
+                    ? "unlocked"
+                    : "locked"
+              }`}
+              title={`${wt.privacyPopover.title} · ${
+                !vaultStatus?.initialized
+                  ? wt.privacyPopover.unsetStatus
+                  : vaultStatus.unlocked
+                    ? wt.privacyPopover.unlockedStatus
+                    : wt.privacyPopover.lockedStatus
+              }`}
+              aria-label={wt.privacyPopover.title}
+              onClick={() => setPrivacyPopoverOpen((prev) => !prev)}
+            >
+              <AppIcon
+                name={
+                  !vaultStatus?.initialized
+                    ? "shield"
+                    : vaultStatus.unlocked
+                      ? "unlock"
+                      : "lock"
+                }
+                size={15}
+              />
+              <span className="wx-privacy-dot" />
+            </button>
+
+            {privacyPopoverOpen && (
+              <div className="wx-privacy-popover">
+                <div className="wx-privacy-popover-head">
+                  <span>{wt.privacyPopover.title}</span>
+                  <AppIcon
+                    name={
+                      !vaultStatus?.initialized
+                        ? "shield"
+                        : vaultStatus.unlocked
+                          ? "unlock"
+                          : "lock"
+                    }
+                    size={15}
+                  />
+                </div>
+                <div
+                  className={`wx-privacy-popover-status ${
+                    vaultStatus?.unlocked ? "unlocked" : ""
+                  }`}
+                >
+                  {!vaultStatus?.initialized
+                    ? wt.privacyPopover.unsetStatus
+                    : vaultStatus.unlocked
+                      ? wt.privacyPopover.unlockedStatus
+                      : wt.privacyPopover.lockedStatus}
+                </div>
+                <div className="wx-privacy-popover-note">{wt.privacyPopover.sharedNote}</div>
+                <div className="wx-privacy-popover-actions">
+                  {!vaultStatus?.initialized ? (
+                    <button
+                      type="button"
+                      className="wx-btn primary"
+                      onClick={() => {
+                        setPrivacyPopoverOpen(false);
+                        setPinModalMode("setup");
+                      }}
+                    >
+                      {wt.privacyPopover.setupPinBtn}
+                    </button>
+                  ) : !vaultStatus.unlocked ? (
+                    <button
+                      type="button"
+                      className="wx-btn primary"
+                      onClick={() => {
+                        setPrivacyPopoverOpen(false);
+                        setPinModalMode("unlock");
+                      }}
+                    >
+                      {wt.privacyPopover.unlockBtn}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="wx-btn primary"
+                        onClick={() => {
+                          setPrivacyPopoverOpen(false);
+                          void invoke<VaultStatus>("lock_vault")
+                            .then((st) => {
+                              setVaultStatus(st);
+                              setTimeline([]);
+                              setDayDetail(null);
+                              setMeetingHistory([]);
+                              setMeetingState((prev) =>
+                                prev ? { ...prev, current_record: null } : prev,
+                              );
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        {wt.privacyPopover.lockNowBtn}
+                      </button>
+                      <button
+                        type="button"
+                        className="wx-btn"
+                        onClick={() => {
+                          setPrivacyPopoverOpen(false);
+                          setPinModalMode("change");
+                        }}
+                      >
+                        {wt.privacyPopover.changePinBtn}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
           <span
             className="wx-version-badge"
             data-tauri-drag-region
-            title={`ShionType v${pkg.version}`}
+            title={`ShionType v${pkg.displayVersion || pkg.version}`}
           >
-            v{pkg.version}
+            v{pkg.displayVersion || pkg.version}
           </span>
           <button
             type="button"
@@ -664,9 +1395,7 @@ export function MainWorkbench({
             aria-label={wt.winMinimize}
             onClick={() => void invoke("minimize_main_window")}
           >
-            <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" strokeWidth="1.4">
-              <line x1="2" y1="6" x2="10" y2="6" strokeLinecap="round" />
-            </svg>
+            <AppIcon name="minimize" size={13} />
           </button>
           <button
             type="button"
@@ -675,18 +1404,100 @@ export function MainWorkbench({
             title={wt.winHideTooltip}
             onClick={() => void invoke("hide_main_window")}
           >
-            <svg width="12" height="12" viewBox="0 0 12 12" stroke="currentColor" strokeWidth="1.4">
-              <line x1="2.5" y1="2.5" x2="9.5" y2="9.5" strokeLinecap="round" />
-              <line x1="9.5" y1="2.5" x2="2.5" y2="9.5" strokeLinecap="round" />
-            </svg>
+            <AppIcon name="close" size={13} />
           </button>
         </div>
 
         <div className="wx-scroll">
           <div className="wx-container">
-            {tab === "voice" && cfg && (
+            {tab === "voice" && cfg && (() => {
+              const activeVoiceTemplate: PolishTemplate = cfg.polish_template ?? "auto";
+              const activeTemplateMeta =
+                wt.templates.find((item) => item.value === activeVoiceTemplate) ?? wt.templates[0];
+              return (
               <>
                 <h1 className="wx-page-title">{wt.voice.title}</h1>
+
+                <div className="shion-hero">
+                  <div className="shion-hero-bg" aria-hidden="true" />
+                  <div className="shion-hero-content">
+                    <div className="shion-hero-title-row">
+                      <h2 className="shion-hero-title">{wt.voice.heroTitle}</h2>
+                      <div className="voice-mode-wrap" ref={voiceModeRef}>
+                        <button
+                          type="button"
+                          className={`voice-mode-pill ${voiceModeOpen ? "open" : ""}`}
+                          onClick={() => setVoiceModeOpen((v) => !v)}
+                          title={activeTemplateMeta?.hint ?? ""}
+                        >
+                          <AppIcon name="spark" size={13} />
+                          <span>{activeTemplateMeta?.label ?? wt.templates[0]?.label}</span>
+                          <span className="voice-mode-caret" aria-hidden="true">▾</span>
+                        </button>
+                        {voiceModeOpen && (
+                          <div className="voice-mode-popover" role="menu">
+                            {wt.templates.map((item) => {
+                              const selected = activeVoiceTemplate === item.value;
+                              return (
+                                <button
+                                  key={item.value}
+                                  type="button"
+                                  role="menuitemradio"
+                                  aria-checked={selected}
+                                  className={`voice-mode-option ${selected ? "active" : ""}`}
+                                  onClick={() => {
+                                    setVoiceModeOpen(false);
+                                    void persistConfigPatch(
+                                      { polish_template: item.value },
+                                      wt.voiceModeUpdated(item.label),
+                                    );
+                                  }}
+                                >
+                                  <div className="voice-mode-option-top">
+                                    <span className="voice-mode-option-label">{item.label}</span>
+                                    {selected && <AppIcon name="check" size={13} />}
+                                  </div>
+                                  <div className="voice-mode-option-hint">{item.hint}</div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                    <div className="shion-hero-kbd-row">
+                      <button
+                        type="button"
+                        className="shion-kbd"
+                        onClick={() => setRecordingTarget("hold")}
+                        title={wt.keyPillTooltip}
+                      >
+                        <AppIcon name="keyboard" size={14} />
+                        <span>{formatHotkeyLocalized(cfg.quick_hotkey, resolvedLang, IS_MAC)}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="shion-kbd"
+                        onClick={() => setRecordingTarget("toggle")}
+                        title={wt.keyPillTooltip}
+                      >
+                        <AppIcon name="wave" size={14} />
+                        <span>{formatHotkeyLocalized(cfg.toggle_hotkey, resolvedLang, IS_MAC)}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <AppIcon name="spark" size={20} className="shion-hero-spark" />
+                  <ShionAnimatedHero
+                    scenario="voice"
+                    liveState={
+                      snapshot?.phase === "listening"
+                        ? "listening"
+                        : snapshot?.phase === "polishing"
+                          ? "polishing"
+                          : "idle"
+                    }
+                  />
+                </div>
 
                 {macPerm?.is_macos && !macPerm.accessibility_trusted && (
                   <div className="wx-card">
@@ -723,27 +1534,15 @@ export function MainWorkbench({
 
                 <div className="wx-card">
                   <div className="wx-row-compact">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#4e5969" strokeWidth="1.8">
-                      <line x1="5" y1="9" x2="5" y2="15" strokeLinecap="round" />
-                      <line x1="9.5" y1="5" x2="9.5" y2="19" strokeLinecap="round" />
-                      <line x1="14" y1="7.5" x2="14" y2="16.5" strokeLinecap="round" />
-                      <line x1="18.5" y1="10" x2="18.5" y2="14" strokeLinecap="round" />
-                    </svg>
+                    <div className="wx-iconbox"><AppIcon name="wave" size={18} /></div>
                     <span className="wx-intro-text">{wt.voice.intro1}</span>
                   </div>
                   <div className="wx-row-compact">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#4e5969" strokeWidth="1.8">
-                      <path d="M7 3h10M7 21h10M8 3v4l4 5-4 5v4M16 3v4l-4 5 4 5v4" strokeLinecap="round" strokeLinejoin="round" />
-                    </svg>
+                    <div className="wx-iconbox"><AppIcon name="hourglass" size={18} /></div>
                     <span className="wx-intro-text">{wt.voice.intro2}</span>
                   </div>
                   <div className="wx-row-compact">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#4e5969" strokeWidth="1.8">
-                      <circle cx="12" cy="12" r="9" />
-                      <line x1="3.6" y1="9" x2="20.4" y2="9" />
-                      <line x1="3.6" y1="15" x2="20.4" y2="15" />
-                      <ellipse cx="12" cy="12" rx="4" ry="9" />
-                    </svg>
+                    <div className="wx-iconbox"><AppIcon name="language" size={18} /></div>
                     <span className="wx-intro-text">
                       {wt.voice.intro3}
                       <span className="wx-select-wrap">
@@ -808,6 +1607,44 @@ export function MainWorkbench({
                     </div>
                     {renderKeyPill("hold", cfg.quick_hotkey)}
                   </div>
+
+                  <div className="wx-row">
+                    <div className="wx-row-left">
+                      <Checkbox
+                        checked={cfg.meeting_hotkeys_enabled}
+                        ariaLabel={wt.voice.meetingOfflineAria}
+                        onToggle={() =>
+                          void persistConfigPatch({
+                            meeting_hotkeys_enabled: !cfg.meeting_hotkeys_enabled,
+                          })
+                        }
+                      />
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.voice.meetingOfflineTitle}</div>
+                        <div className="wx-row-desc">{wt.voice.meetingOfflineDesc}</div>
+                      </div>
+                    </div>
+                    {renderKeyPill("meeting_offline", cfg.meeting_offline_hotkey)}
+                  </div>
+
+                  <div className="wx-row">
+                    <div className="wx-row-left">
+                      <Checkbox
+                        checked={cfg.meeting_hotkeys_enabled}
+                        ariaLabel={wt.voice.meetingOnlineAria}
+                        onToggle={() =>
+                          void persistConfigPatch({
+                            meeting_hotkeys_enabled: !cfg.meeting_hotkeys_enabled,
+                          })
+                        }
+                      />
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.voice.meetingOnlineTitle}</div>
+                        <div className="wx-row-desc">{wt.voice.meetingOnlineDesc}</div>
+                      </div>
+                    </div>
+                    {renderKeyPill("meeting_online", cfg.meeting_online_hotkey)}
+                  </div>
                 </div>
 
                 <div className="wx-card">
@@ -825,6 +1662,40 @@ export function MainWorkbench({
                           !cfg.hotkeys_enabled ? wt.toasts.globalHotkeysOn : wt.toasts.globalHotkeysOff,
                         )
                       }
+                    />
+                  </div>
+                  <div className="wx-row">
+                    <div className="wx-row-text">
+                      <div className="wx-row-title">{wt.voice.autoStartTitle}</div>
+                      <div className="wx-row-desc">{wt.voice.autoStartDesc}</div>
+                    </div>
+                    <Switch
+                      checked={cfg.auto_start_on_login ?? true}
+                      ariaLabel={wt.voice.autoStartTitle}
+                      onToggle={() => {
+                        const next = !(cfg.auto_start_on_login ?? true);
+                        void persistConfigPatch(
+                          { auto_start_on_login: next },
+                          next ? wt.toasts.autoStartOn : wt.toasts.autoStartOff,
+                        );
+                      }}
+                    />
+                  </div>
+                  <div className="wx-row">
+                    <div className="wx-row-text">
+                      <div className="wx-row-title">{wt.voice.wakeDaemonTitle}</div>
+                      <div className="wx-row-desc">{wt.voice.wakeDaemonDesc}</div>
+                    </div>
+                    <Switch
+                      checked={cfg.hotkey_wake_daemon_enabled ?? true}
+                      ariaLabel={wt.voice.wakeDaemonTitle}
+                      onToggle={() => {
+                        const next = !(cfg.hotkey_wake_daemon_enabled ?? true);
+                        void persistConfigPatch(
+                          { hotkey_wake_daemon_enabled: next },
+                          next ? wt.toasts.wakeDaemonOn : wt.toasts.wakeDaemonOff,
+                        );
+                      }}
                     />
                   </div>
                 </div>
@@ -888,130 +1759,524 @@ export function MainWorkbench({
                     </div>
                   </div>
                 </div>
+
+                <div className="wx-group-head">
+                  <span className="wx-group-title">{wt.voice.recentTitle}</span>
+                  <button
+                    type="button"
+                    className="wx-link-btn"
+                    onClick={() => {
+                      setTab("logs");
+                      void openLogsWithVaultGuard();
+                    }}
+                  >
+                    <span>{wt.voice.viewAllBtn}</span>
+                    <AppIcon name="next" size={14} />
+                  </button>
+                </div>
+
+                <div className="wx-card">
+                  {!vaultStatus?.initialized || !vaultStatus.unlocked ? (
+                    <div className="wx-row">
+                      <div className="wx-row-left">
+                        <div className="wx-iconbox">
+                          <AppIcon name="lock" size={18} />
+                        </div>
+                        <div className="wx-row-text">
+                          <div className="wx-row-title">
+                            {vaultStatus?.initialized ? wt.logs.lockedTitle : wt.logs.firstSetupTitle}
+                          </div>
+                          <div className="wx-row-desc">{wt.voice.recentLockedHint}</div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="wx-btn primary"
+                        onClick={() =>
+                          setPinModalMode(vaultStatus?.initialized ? "unlock" : "setup")
+                        }
+                      >
+                        {vaultStatus?.initialized ? wt.logs.unlockBtn : wt.logs.setupBtn}
+                      </button>
+                    </div>
+                  ) : recentEntries.length === 0 ? (
+                    <div className="wx-row">
+                      <div className="wx-row-desc">{wt.voice.recentEmpty}</div>
+                    </div>
+                  ) : (
+                    recentEntries.map((item) => (
+                      <div key={item.id} className="wx-recent-row">
+                        <span className="wx-recent-time">{item.time.slice(0, 5)}</span>
+                        <span className="wx-recent-text">
+                          {item.polished_text || item.raw_text}
+                        </span>
+                        <button
+                          type="button"
+                          className="wx-btn-icon"
+                          title={resolvedLang === "zh" ? "复制结果" : "Copy"}
+                          onClick={() => {
+                            void navigator.clipboard.writeText(item.polished_text || item.raw_text);
+                            showToast(wt.toasts.copiedClipboard);
+                          }}
+                        >
+                          <AppIcon name="copy" size={15} />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
               </>
-            )}
+            );
+            })()}
 
-            {tab === "longform" && (
+            {tab === "meeting" && (
               <>
-                <h1 className="wx-page-title">{wt.longform.title}</h1>
+                <h1 className="wx-page-title">{wt.meeting.title}</h1>
 
-                <div className="wx-card-pad">
-                  <div className="wx-row-actions">
-                    <button
-                      type="button"
-                      className={`wx-btn ${isListening ? "danger" : "primary"}`}
-                      onClick={handleToggleLongformRecording}
-                    >
-                      {isListening ? wt.longform.stopRec : wt.longform.startRec}
-                    </button>
+                <div className="shion-hero" style={{ minHeight: 134 }}>
+                  <div className="shion-hero-bg" aria-hidden="true" />
+                  <div className="shion-hero-content">
+                    <h2 className="shion-hero-title">{wt.meeting.noRecordTitle}</h2>
+                  </div>
+                  <AppIcon name="spark" size={18} className="shion-hero-spark" />
+                  <ShionAnimatedHero
+                    scenario="meeting"
+                    size={136}
+                    liveState={
+                      isMeetingRecording
+                        ? "recording"
+                        : isMeetingProcessing
+                          ? "processing"
+                          : "idle"
+                    }
+                  />
+                </div>
 
-                    <div className="wx-meter-track">
+                <div className="wx-card-pad" style={{ marginBottom: 14 }}>
+                  <div className="wx-row-actions" style={{ flexWrap: "wrap", gap: 10 }}>
+                    {isMeetingRecording ? (
+                      <>
+                        <button
+                          type="button"
+                          className="wx-btn danger"
+                          onClick={async () => {
+                            try {
+                              await invoke("stop_meeting");
+                              showToast(wt.toasts.meetingStopped);
+                            } catch (err) {
+                              showToast(wt.toasts.meetingOpFailed(String(err)));
+                            }
+                          }}
+                        >
+                          {wt.meeting.stopBtn} ({formatMs((meetingState?.elapsed_sec ?? 0) * 1000)})
+                        </button>
+                        <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                          {meetingState?.mode === "online_dual"
+                            ? wt.meeting.modeOnlineLabel
+                            : wt.meeting.modeOfflineLabel}{" "}
+                          · {wt.meeting.recordingBadge}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="wx-btn primary"
+                          disabled={isMeetingProcessing}
+                          onClick={async () => {
+                            try {
+                              await invoke("start_meeting", { mode: "offline_mic" satisfies MeetingMode });
+                              showToast(wt.toasts.meetingStarted);
+                            } catch (err) {
+                              showToast(wt.toasts.meetingOpFailed(String(err)));
+                            }
+                          }}
+                        >
+                          {wt.meeting.offlineBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          disabled={isMeetingProcessing}
+                          onClick={async () => {
+                            try {
+                              await invoke("start_meeting", { mode: "online_dual" satisfies MeetingMode });
+                              showToast(wt.toasts.meetingStarted);
+                            } catch (err) {
+                              showToast(wt.toasts.meetingOpFailed(String(err)));
+                            }
+                          }}
+                        >
+                          {wt.meeting.onlineBtn}
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {isMeetingRecording && (
+                    <div className="wx-meter-track" style={{ marginTop: 12 }}>
                       <div
                         className="wx-meter-fill"
                         style={{ width: `${Math.min(100, Math.round(audioLevel * 380))}%` }}
                       />
                     </div>
+                  )}
 
-                    <div className="wx-select-wrap">
-                      <select
-                        className="wx-select"
-                        value={template}
-                        onChange={(e) => setTemplate(e.target.value as PolishTemplate)}
-                      >
-                        {wt.templates.map((item) => (
-                          <option key={item.value} value={item.value}>
-                            {item.label}
-                          </option>
-                        ))}
-                      </select>
-                      <SelectChevron />
+                  {isMeetingProcessing && (
+                    <div style={{ marginTop: 12 }}>
+                      <div className="wx-row-desc" style={{ marginBottom: 6 }}>
+                        {wt.meeting.processingBadge} · {meetingState?.progress_detail}
+                      </div>
+                      <div className="wx-meter-track">
+                        <div
+                          className="wx-meter-fill"
+                          style={{ width: `${Math.min(100, Math.round(meetingState?.progress_percent ?? 0))}%` }}
+                        />
+                      </div>
                     </div>
+                  )}
 
+                  {meetingState?.status === "error" && meetingState.error_message && (
+                    <div className="wx-row-desc" style={{ marginTop: 10, color: "#dc2626" }}>
+                      {meetingState.error_message}
+                    </div>
+                  )}
+                </div>
+
+                {!vaultStatus?.initialized ? (
+                  <div className="wx-card-pad vault-locked-card">
+                    <img
+                      src={SHION_POSES.peekCover}
+                      alt="Shion"
+                      style={{ width: 84, height: 84, objectFit: "contain" }}
+                      draggable={false}
+                    />
+                    <h2 className="vault-locked-title">{wt.meeting.firstSetupTitle}</h2>
+                    {wt.meeting.firstSetupDesc && (
+                      <p className="vault-locked-desc">{wt.meeting.firstSetupDesc}</p>
+                    )}
                     <button
                       type="button"
                       className="wx-btn primary"
-                      disabled={busyPolish || !rawText.trim()}
-                      onClick={handlePolish}
+                      onClick={() => setPinModalMode("setup")}
                     >
-                      {busyPolish ? wt.longform.polishingBtn : wt.longform.polishBtn}
+                      {wt.logs.setupBtn}
                     </button>
                   </div>
-
-                  <div className="wx-split-grid">
-                    <div>
-                      <div className="wx-row-desc" style={{ marginBottom: 6 }}>
-                        {wt.longform.rawLabel}
-                        {lastCapture ? ` · ${(lastCapture.duration_ms / 1000).toFixed(1)}s` : ""}
-                      </div>
-                      <textarea
-                        className="wx-textarea"
-                        placeholder={wt.longform.rawPlaceholder}
-                        value={rawText}
-                        onChange={(e) => setRawText(e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <div className="wx-row-desc" style={{ marginBottom: 6 }}>
-                        {wt.longform.outputLabel}
-                        {snapshot?.last_duration_ms !== null &&
-                        snapshot?.last_duration_ms !== undefined
-                          ? ` · ${snapshot.last_duration_ms} ms`
-                          : ""}
-                      </div>
-                      <textarea
-                        className="wx-textarea"
-                        placeholder={wt.longform.outputPlaceholder}
-                        value={polishedText}
-                        onChange={(e) => setPolishedText(e.target.value)}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="wx-row-actions">
+                ) : !vaultStatus.unlocked ? (
+                  <div className="wx-card-pad vault-locked-card">
+                    <img
+                      src={SHION_POSES.peekCover}
+                      alt="Shion"
+                      style={{ width: 84, height: 84, objectFit: "contain" }}
+                      draggable={false}
+                    />
+                    <h2 className="vault-locked-title">{wt.meeting.lockedTitle}</h2>
+                    <p className="vault-locked-desc">{wt.meeting.lockedDesc}</p>
                     <button
                       type="button"
-                      className="wx-btn"
-                      onClick={() => {
-                        const txt = polishedText.trim() || rawText.trim();
-                        if (!txt) return;
-                        void navigator.clipboard.writeText(txt);
-                        showToast(wt.toasts.copiedClipboard);
-                      }}
+                      className="wx-btn primary"
+                      onClick={() => setPinModalMode("unlock")}
                     >
-                      {wt.longform.copyBtn}
-                    </button>
-                    <button type="button" className="wx-btn" onClick={handlePasteResult}>
-                      {wt.longform.pasteBtn}
-                    </button>
-                    <button
-                      type="button"
-                      className="wx-btn"
-                      onClick={() => {
-                        setRawText("");
-                        setPolishedText("");
-                      }}
-                    >
-                      {wt.longform.clearBtn}
+                      {wt.logs.unlockBtn}
                     </button>
                   </div>
-                </div>
-
-                {snapshot && snapshot.segments.length > 0 && (
-                  <div className="wx-card-pad">
-                    <div className="wx-row-title">
-                      {wt.longform.segmentsTitle(snapshot.segments.length)}
-                    </div>
-                    <div className="wx-segment-list">
-                      {snapshot.segments.map((seg) => (
-                        <div key={seg.seq} className="wx-segment-item">
-                          <span className="wx-segment-time">
-                            [{formatMs(seg.start_ms)}-{formatMs(seg.end_ms)}]
-                          </span>
-                          <span>{seg.raw_text}</span>
+                ) : (
+                  <>
+                    <div className="wx-card-pad" style={{ marginBottom: 14 }}>
+                      <div className="scope-tabs-bar">
+                        <div className="scope-tabs-group" role="tablist">
+                          <button
+                            type="button"
+                            className={`scope-tab-btn ${meetingScope === "local" ? "active" : ""}`}
+                            onClick={() => {
+                              if (meetingScope !== "local") {
+                                setMeetingScope("local");
+                                setMeetingState((prev) =>
+                                  prev ? { ...prev, current_record: null } : prev,
+                                );
+                                void refreshMeetingHistory("local");
+                              }
+                            }}
+                          >
+                            <AppIcon name="lock" size={14} />
+                            <span>{wt.scopeTabs.localMeetings}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`scope-tab-btn ${meetingScope === "cloud" ? "active" : ""}`}
+                            onClick={() => {
+                              if (meetingScope !== "cloud") {
+                                setMeetingScope("cloud");
+                                setMeetingState((prev) =>
+                                  prev ? { ...prev, current_record: null } : prev,
+                                );
+                                void refreshMeetingHistory("cloud");
+                              }
+                            }}
+                          >
+                            <AppIcon name="spark" size={14} />
+                            <span>{wt.scopeTabs.cloudMeetings}</span>
+                          </button>
                         </div>
-                      ))}
+                        <span
+                          className={`scope-isolation-badge ${
+                            meetingScope === "cloud" ? "cloud" : ""
+                          }`}
+                        >
+                          <AppIcon name="shield" size={13} />
+                          <span>
+                            {meetingScope === "cloud"
+                              ? wt.scopeTabs.cloudIsolationBadge
+                              : wt.scopeTabs.localIsolationBadge}
+                          </span>
+                        </span>
+                      </div>
+                    </div>
+
+                    {activeMeetingRec ? (
+                  <div className="wx-card-pad" style={{ marginBottom: 14 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 12,
+                        flexWrap: "wrap",
+                        marginBottom: 10,
+                      }}
+                    >
+                      <div>
+                        <div className="wx-row-title">{activeMeetingRec.title}</div>
+                        <div className="wx-row-desc">
+                          {activeMeetingRec.mode === "online_dual"
+                            ? wt.meeting.modeOnlineLabel
+                            : wt.meeting.modeOfflineLabel}{" "}
+                          · {wt.meeting.durationLabel(formatMs(activeMeetingRec.duration_sec * 1000))} ·{" "}
+                          {wt.meeting.speakerCountLabel(activeMeetingRec.speaker_count)}
+                        </div>
+                      </div>
+                      <div className="wx-row-actions">
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          disabled={busyResummarize}
+                          onClick={async () => {
+                            setBusyResummarize(true);
+                            try {
+                              await invoke<MeetingRecord>("resummarize_meeting", {
+                                id: activeMeetingRec.id,
+                                scope: meetingScope,
+                              });
+                              await refreshMeetingHistory(meetingScope);
+                              showToast(wt.toasts.resummarized);
+                            } catch (err) {
+                              showToast(wt.toasts.meetingOpFailed(String(err)));
+                            } finally {
+                              setBusyResummarize(false);
+                            }
+                          }}
+                        >
+                          {busyResummarize ? wt.meeting.resummarizingBtn : wt.meeting.resummarizeBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={() => {
+                            void invoke("delete_meeting_record", {
+                              id: activeMeetingRec.id,
+                              scope: meetingScope,
+                            })
+                              .then(() => {
+                                void refreshMeetingHistory(meetingScope);
+                                showToast(wt.toasts.meetingDeleted);
+                              })
+                              .catch((err) => showToast(wt.toasts.meetingOpFailed(String(err))));
+                          }}
+                        >
+                          {wt.meeting.deleteBtn}
+                        </button>
+                      </div>
+                    </div>
+
+                    {meetingSpeakers.length > 0 && (
+                      <div style={{ marginBottom: 12 }}>
+                        <div className="wx-row-desc" style={{ marginBottom: 6 }}>
+                          {wt.meeting.speakersTitle}
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                          {meetingSpeakers.map(([spkId, spkLabel]) => (
+                            <button
+                              key={spkId}
+                              type="button"
+                              className="wx-speaker-chip"
+                              onClick={async () => {
+                                const nextName = window.prompt(
+                                  wt.meeting.speakerRenamePrompt(spkLabel),
+                                  spkLabel,
+                                );
+                                if (!nextName || !nextName.trim() || nextName.trim() === spkLabel) {
+                                  return;
+                                }
+                                try {
+                                  await invoke("rename_meeting_speaker", {
+                                    id: activeMeetingRec.id,
+                                    speakerId: spkId,
+                                    newLabel: nextName.trim(),
+                                    scope: meetingScope,
+                                  });
+                                  showToast(wt.toasts.speakerRenamed(nextName.trim()));
+                                } catch (err) {
+                                  showToast(wt.toasts.meetingOpFailed(String(err)));
+                                }
+                              }}
+                            >
+                              <span>{spkLabel}</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        marginBottom: 10,
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div className="wx-tabs">
+                        <button
+                          type="button"
+                          className={`wx-tab-btn ${meetingTab === "summary" ? "active" : ""}`}
+                          onClick={() => setMeetingTab("summary")}
+                        >
+                          {wt.meeting.tabSummary}
+                        </button>
+                        <button
+                          type="button"
+                          className={`wx-tab-btn ${meetingTab === "transcript" ? "active" : ""}`}
+                          onClick={() => setMeetingTab("transcript")}
+                        >
+                          {wt.meeting.tabTranscript} ({activeMeetingRec.utterances.length})
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        className="wx-btn"
+                        onClick={async () => {
+                          const txt =
+                            meetingTab === "summary"
+                              ? activeMeetingRec.summary_markdown
+                              : activeMeetingRec.utterances
+                                  .map(
+                                    (u) =>
+                                      `[${formatMs(u.start_sec * 1000)}] [${u.speaker_label}] ${u.text}`,
+                                  )
+                                  .join("\n");
+                          await navigator.clipboard.writeText(txt);
+                          showToast(wt.toasts.copiedClipboard);
+                        }}
+                      >
+                        {meetingTab === "summary"
+                          ? wt.meeting.copySummaryBtn
+                          : wt.meeting.copyTranscriptBtn}
+                      </button>
+                    </div>
+
+                    {meetingTab === "summary" ? (
+                      <div className="wx-meeting-summary">{activeMeetingRec.summary_markdown}</div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 360, overflowY: "auto" }}>
+                        {activeMeetingRec.utterances.map((u) => (
+                          <div key={u.id} className="wx-utterance-item">
+                            <div className="wx-utterance-meta">
+                              <span className="wx-utterance-time">
+                                {formatMs(u.start_sec * 1000)} - {formatMs(u.end_sec * 1000)}
+                              </span>
+                              <span className="wx-utterance-speaker">{u.speaker_label}</span>
+                            </div>
+                            <div className="wx-utterance-text">{u.text}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {activeMeetingRec.markdown_path && (
+                      <div className="wx-row-desc" style={{ marginTop: 10 }}>
+                        {wt.meeting.savedPathLabel}
+                        {activeMeetingRec.markdown_path}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="wx-card-pad" style={{ marginBottom: 14 }}>
+                    <div className="wx-row-title">{wt.meeting.noRecordTitle}</div>
+                    <div className="wx-row-desc" style={{ marginTop: 4 }}>
+                      {wt.meeting.noRecordDesc}
                     </div>
                   </div>
+                )}
+
+                <div className="wx-card">
+                  <div className="wx-card-group-title">{wt.meeting.historyTitle}</div>
+                  {meetingHistory.length === 0 ? (
+                    <div className="wx-row">
+                      <div className="wx-row-desc">
+                        {meetingScope === "cloud"
+                          ? wt.scopeTabs.emptyCloudMeetings
+                          : wt.meeting.historyEmpty}
+                      </div>
+                    </div>
+                  ) : (
+                    meetingHistory.map((item) => (
+                      <div key={item.id} className="wx-row">
+                        <div className="wx-row-text">
+                          <div className="wx-row-title">{item.title}</div>
+                          <div className="wx-row-desc">
+                            {item.mode === "online_dual"
+                              ? wt.meeting.modeOnlineLabel
+                              : wt.meeting.modeOfflineLabel}{" "}
+                            · {wt.meeting.durationLabel(formatMs(item.duration_sec * 1000))} ·{" "}
+                            {wt.meeting.speakerCountLabel(item.speaker_count)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={async () => {
+                            try {
+                              const loaded = await invoke<MeetingRecord>("load_meeting_record", {
+                                id: item.id,
+                                scope: meetingScope,
+                              });
+                              setMeetingState((prev) => ({
+                                status: prev?.status ?? "completed",
+                                mode: loaded.mode,
+                                session_id: loaded.id,
+                                elapsed_sec: loaded.duration_sec,
+                                progress_percent: 100,
+                                progress_detail: "",
+                                live_preview: "",
+                                current_record: loaded,
+                                error_message: null,
+                              }));
+                            } catch (err) {
+                              showToast(wt.toasts.meetingOpFailed(String(err)));
+                            }
+                          }}
+                        >
+                          {wt.meeting.tabSummary}
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+                  </>
                 )}
               </>
             )}
@@ -1070,9 +2335,11 @@ export function MainWorkbench({
                       {wt.snippets.importSnippetsBtn}
                     </button>
                   </div>
-                  <div className="wx-row-desc" style={{ marginTop: -6 }}>
-                    {wt.snippets.snippetsDesc}
-                  </div>
+                  {wt.snippets.snippetsDesc && (
+                    <div className="wx-row-desc" style={{ marginTop: -6 }}>
+                      {wt.snippets.snippetsDesc}
+                    </div>
+                  )}
                   <div className="wx-row-actions">
                     <input
                       className="wx-input"
@@ -1142,9 +2409,11 @@ export function MainWorkbench({
                       {wt.snippets.importHotwordsBtn}
                     </button>
                   </div>
-                  <div className="wx-row-desc" style={{ marginTop: -6 }}>
-                    {wt.snippets.hotwordsDesc}
-                  </div>
+                  {wt.snippets.hotwordsDesc && (
+                    <div className="wx-row-desc" style={{ marginTop: -6 }}>
+                      {wt.snippets.hotwordsDesc}
+                    </div>
+                  )}
                   <div className="wx-row-actions">
                     <input
                       className="wx-input"
@@ -1189,6 +2458,24 @@ export function MainWorkbench({
                           !cfg.smart_calc_enabled ? wt.toasts.smartCalcOn : wt.toasts.smartCalcOff,
                         )
                       }
+                    />
+                  </div>
+
+                  <div className="wx-row">
+                    <div className="wx-row-text">
+                      <div className="wx-row-title">{wt.snippets.voiceCmdsTitle}</div>
+                      <div className="wx-row-desc">{wt.snippets.voiceCmdsDesc}</div>
+                    </div>
+                    <Switch
+                      checked={cfg.smart_voice_commands_enabled ?? true}
+                      ariaLabel={wt.snippets.voiceCmdsTitle}
+                      onToggle={() => {
+                        const next = !(cfg.smart_voice_commands_enabled ?? true);
+                        void persistConfigPatch(
+                          { smart_voice_commands_enabled: next },
+                          next ? wt.toasts.voiceCmdsOn : wt.toasts.voiceCmdsOff,
+                        );
+                      }}
                     />
                   </div>
 
@@ -1298,53 +2585,129 @@ export function MainWorkbench({
               </>
             )}
 
-            {tab === "appearance" && cfg && (
+            {tab === "appearance" && cfg && (() => {
+              const seq = APPEARANCE_PREVIEW_SEQUENCES[previewStage];
+              const previewPose = seq[previewTick % seq.length]?.pose ?? "listen";
+              return (
               <>
                 <h1 className="wx-page-title">{wt.appearance.title}</h1>
 
-                <div className="wx-card-pad">
-                  <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
-                    <div className="wx-orb-preview-box">
-                      <div className="orb-sphere" style={{ cursor: "default", width: 56, height: 56 }}>
-                        <svg viewBox="0 0 48 30" width="38" height="24" aria-hidden="true">
-                          <rect x="7.5" y="4" width="7.2" height="11.8" rx="3.6" fill="#ffffff" />
-                          <path
-                            d="M4.8 11.8a6.3 6.3 0 0 0 12.6 0"
-                            fill="none"
-                            stroke="#ffffff"
-                            strokeWidth="2"
-                            strokeLinecap="round"
-                          />
-                          <line x1="11.1" y1="18.2" x2="11.1" y2="23.2" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" />
-                          <line x1="7.8" y1="23.2" x2="14.4" y2="23.2" stroke="#ffffff" strokeWidth="2" strokeLinecap="round" />
-                          <rect x="24" y="10.5" width="2.6" height="8" rx="1.3" fill="#ffffff" />
-                          <rect x="29" y="6" width="2.6" height="17" rx="1.3" fill="#ffffff" />
-                          <rect x="34" y="8.5" width="2.6" height="12" rx="1.3" fill="#ffffff" />
-                          <rect x="39" y="11.5" width="2.6" height="6" rx="1.3" fill="#ffffff" />
-                        </svg>
-                      </div>
+                <div className="wx-card-pad" style={{ gap: 14, marginBottom: 14 }}>
+                  <div className="day-summary-header">
+                    <div className="wx-row-title">{wt.appearance.previewHeader}</div>
+                    <div className="wx-seg" role="tablist">
+                      {(["listen", "record", "polish", "done", "privacy"] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          className={`wx-seg-btn ${previewStage === st ? "active" : ""}`}
+                          onClick={() => {
+                            setPreviewStage(st);
+                            setPreviewTick(0);
+                          }}
+                        >
+                          {wt.appearance.previewStates[st]}
+                        </button>
+                      ))}
                     </div>
-                    <div style={{ flex: 1 }}>
-                      <div className="wx-row-title">{wt.appearance.orbTitle}</div>
-                      <div className="wx-row-desc" style={{ marginBottom: 10 }}>
-                        {wt.appearance.orbDesc}
-                      </div>
-                      <button
-                        type="button"
-                        className="wx-btn"
-                        onClick={() => void invoke("toggle_overlay")}
-                      >
-                        {wt.appearance.orbToggleBtn}
-                      </button>
-                    </div>
+                  </div>
+
+                  <div className="appearance-stage">
+                    <OverlayBubbleView
+                      overlayStyle={cfg.overlay_style ?? "shion"}
+                      pose={previewPose}
+                      kind={
+                        previewStage === "listen"
+                          ? "listening"
+                          : previewStage === "record"
+                            ? "recording"
+                            : previewStage === "polish"
+                              ? "polishing"
+                              : "done"
+                      }
+                      text={
+                        previewStage === "listen"
+                          ? msg.overlay.listeningHint
+                          : previewStage === "record"
+                            ? resolvedLang === "zh"
+                              ? "帮我把刚才的接口重构成流式输出"
+                              : "Refactor that endpoint to streaming output"
+                            : previewStage === "polish"
+                              ? msg.overlay.polishingShort
+                              : previewStage === "privacy"
+                                ? resolvedLang === "zh"
+                                  ? "6 位隐私锁保护中，闭眼不偷看"
+                                  : "Privacy vault protected"
+                                : resolvedLang === "zh"
+                                  ? "帮我把刚才的接口重构为流式输出。"
+                                  : "Refactor that endpoint to streaming output."
+                      }
+                      badgeText={
+                        previewStage === "record" ? msg.overlay.tagDraft : undefined
+                      }
+                      speakingActive={previewStage === "record"}
+                      audioLevel={previewStage === "record" ? 0.28 : 0}
+                    />
                   </div>
                 </div>
 
                 <div className="wx-card">
                   <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.appearance.uiLangTitle}</div>
-                      <div className="wx-row-desc">{wt.appearance.uiLangDesc}</div>
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="appearance" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.overlayStyleTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.overlayStyleDesc}</div>
+                      </div>
+                    </div>
+                    <div className="wx-select-wrap">
+                      <select
+                        className="wx-select"
+                        value={cfg.overlay_style ?? "shion"}
+                        onChange={(e) =>
+                          void persistConfigPatch(
+                            { overlay_style: e.target.value as OverlayStyle },
+                            wt.toasts.overlayStyleUpdated,
+                          )
+                        }
+                      >
+                        <option value="shion">{wt.appearance.overlayStyleShion}</option>
+                        <option value="minimal">{wt.appearance.overlayStyleMinimal}</option>
+                      </select>
+                      <SelectChevron />
+                    </div>
+                  </div>
+
+                  <div className="wx-row">
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="tray" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.orbTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.orbDesc}</div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="wx-btn"
+                      onClick={() => void invoke("toggle_overlay")}
+                    >
+                      {wt.appearance.orbToggleBtn}
+                    </button>
+                  </div>
+
+                  <div className="wx-row">
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="language" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.uiLangTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.uiLangDesc}</div>
+                      </div>
                     </div>
                     <div className="wx-select-wrap">
                       <select
@@ -1368,9 +2731,14 @@ export function MainWorkbench({
                   </div>
 
                   <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.appearance.deliveryTitle}</div>
-                      <div className="wx-row-desc">{wt.appearance.deliveryDesc}</div>
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="edit" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.deliveryTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.deliveryDesc}</div>
+                      </div>
                     </div>
                     <div className="wx-select-wrap">
                       <select
@@ -1383,17 +2751,22 @@ export function MainWorkbench({
                           )
                         }
                       >
-                        <option value="pill">{wt.appearance.deliveryPill}</option>
                         <option value="inline">{wt.appearance.deliveryInline}</option>
+                        <option value="pill">{wt.appearance.deliveryPill}</option>
                       </select>
                       <SelectChevron />
                     </div>
                   </div>
 
                   <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.appearance.typingTitle}</div>
-                      <div className="wx-row-desc">{wt.appearance.typingDesc}</div>
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="keyboard" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.typingTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.typingDesc}</div>
+                      </div>
                     </div>
                     <Switch
                       checked={cfg.use_unicode_typing}
@@ -1407,9 +2780,14 @@ export function MainWorkbench({
                   </div>
 
                   <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.appearance.delayTitle}</div>
-                      <div className="wx-row-desc">{wt.appearance.delayDesc}</div>
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="hourglass" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.appearance.delayTitle}</div>
+                        <div className="wx-row-desc">{wt.appearance.delayDesc}</div>
+                      </div>
                     </div>
                     <input
                       className="wx-input"
@@ -1424,41 +2802,428 @@ export function MainWorkbench({
                   </div>
                 </div>
               </>
-            )}
+              );
+            })()}
 
             {tab === "logs" && (
               <>
                 <h1 className="wx-page-title">{wt.logs.title}</h1>
 
-                <div className="wx-card-pad">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                    <span className="wx-row-desc" style={{ marginTop: 0 }}>
-                      {snapshot?.today_log_path || wt.logs.defaultPathHint}
-                    </span>
-                    <div className="wx-row-actions">
-                      <button type="button" className="wx-btn" onClick={refreshTodayLog}>
-                        {wt.logs.refreshBtn}
-                      </button>
-                      <button
-                        type="button"
-                        className="wx-btn"
-                        onClick={() => {
-                          if (!todayLog) return;
-                          void navigator.clipboard.writeText(todayLog);
-                          showToast(wt.toasts.copiedLog);
-                        }}
-                      >
-                        {wt.logs.copyAllBtn}
-                      </button>
-                    </div>
+                {!vaultStatus?.initialized ? (
+                  <div className="wx-card-pad vault-locked-card">
+                    <img
+                      src={SHION_POSES.peekCover}
+                      alt="Shion"
+                      style={{ width: 84, height: 84, objectFit: "contain" }}
+                      draggable={false}
+                    />
+                    <h2 className="vault-locked-title">{wt.logs.firstSetupTitle}</h2>
+                    <p className="vault-locked-desc">{wt.logs.firstSetupDesc}</p>
+                    <button
+                      type="button"
+                      className="wx-btn primary"
+                      onClick={() => setPinModalMode("setup")}
+                    >
+                      {wt.logs.setupBtn}
+                    </button>
                   </div>
-                  <textarea
-                    className="wx-textarea"
-                    style={{ minHeight: 390, fontFamily: "Consolas, monospace", fontSize: 12.5 }}
-                    readOnly
-                    value={todayLog || wt.logs.emptyValue}
-                  />
-                </div>
+                ) : !vaultStatus.unlocked ? (
+                  <div className="wx-card-pad vault-locked-card">
+                    <img
+                      src={SHION_POSES.peekCover}
+                      alt="Shion"
+                      style={{ width: 84, height: 84, objectFit: "contain" }}
+                      draggable={false}
+                    />
+                    <h2 className="vault-locked-title">{wt.logs.lockedTitle}</h2>
+                    <p className="vault-locked-desc">{wt.logs.lockedDesc}</p>
+                    <button
+                      type="button"
+                      className="wx-btn primary"
+                      onClick={() => setPinModalMode("unlock")}
+                    >
+                      {wt.logs.unlockBtn}
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <div className="wx-card-pad">
+                      <div className="scope-tabs-bar" style={{ marginBottom: 10 }}>
+                        <div className="scope-tabs-group" role="tablist">
+                          <button
+                            type="button"
+                            className={`scope-tab-btn ${historyScope === "local" ? "active" : ""}`}
+                            onClick={() => {
+                              if (historyScope !== "local") {
+                                setHistoryScope("local");
+                                setHoveredDate(null);
+                                void refreshHistoryTimeline(null, "local");
+                              }
+                            }}
+                          >
+                            <AppIcon name="lock" size={14} />
+                            <span>{wt.scopeTabs.localLogs}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className={`scope-tab-btn ${historyScope === "cloud" ? "active" : ""}`}
+                            onClick={() => {
+                              if (historyScope !== "cloud") {
+                                setHistoryScope("cloud");
+                                setHoveredDate(null);
+                                void refreshHistoryTimeline(null, "cloud");
+                              }
+                            }}
+                          >
+                            <AppIcon name="spark" size={14} />
+                            <span>{wt.scopeTabs.cloudLogs}</span>
+                          </button>
+                        </div>
+                        <span
+                          className={`scope-isolation-badge ${
+                            historyScope === "cloud" ? "cloud" : ""
+                          }`}
+                        >
+                          <AppIcon name="shield" size={13} />
+                          <span>
+                            {historyScope === "cloud"
+                              ? wt.scopeTabs.cloudIsolationBadge
+                              : wt.scopeTabs.localIsolationBadge}
+                          </span>
+                        </span>
+                      </div>
+
+                      <div className="history-toolbar">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span
+                            className={`worker-pill ${
+                              workerStatus?.state === "running"
+                                ? "running"
+                                : workerStatus?.state === "paused_busy"
+                                  ? "paused"
+                                  : ""
+                            }`}
+                          >
+                            {workerStatus?.message || wt.logs.defaultPathHint}
+                          </span>
+                        </div>
+                        <div className="wx-row-actions">
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={() => void refreshHistoryTimeline(selectedDate, historyScope)}
+                          >
+                            {wt.logs.refreshBtn}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="wx-card-pad timeline-card" ref={timelineCardRef}>
+                      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div className="wx-row-title">{wt.logs.timelineTitle}</div>
+                        <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                          {wt.logs.hoverKeywordsHint}
+                        </span>
+                      </div>
+
+                      {timeline.length === 0 ? (
+                        <div className="wx-row-desc" style={{ padding: "8px 0" }}>
+                          {historyScope === "cloud"
+                            ? wt.scopeTabs.emptyCloudLogs
+                            : wt.logs.emptyValue}
+                        </div>
+                      ) : (
+                        <div className="timeline-track-outer" ref={timelineTrackRef}>
+                          <div className="timeline-track-wrap">
+                            <div className="timeline-axis-line" aria-hidden="true" />
+                            {orderedTimeline.map((node, idx) => {
+                              const active = node.date === selectedDate;
+                              const isTop = idx % 2 === 0;
+                              return (
+                                <div
+                                  key={node.date}
+                                  ref={(el) => {
+                                    timelineNodeRefs.current[node.date] = el;
+                                  }}
+                                  className={`timeline-node-slot ${isTop ? "is-top" : "is-bottom"} ${active ? "is-active" : ""}`}
+                                >
+                                  <div className="timeline-tick-stem" aria-hidden="true" />
+                                  <button
+                                    ref={(el) => {
+                                      timelineBtnRefs.current[node.date] = el;
+                                    }}
+                                    type="button"
+                                    className={`timeline-node-btn ${active ? "active" : ""}`}
+                                    onMouseEnter={() => setHoveredDate(node.date)}
+                                    onMouseLeave={() =>
+                                      setHoveredDate((cur) => (cur === node.date ? null : cur))
+                                    }
+                                    onFocus={() => setHoveredDate(node.date)}
+                                    onBlur={() =>
+                                      setHoveredDate((cur) => (cur === node.date ? null : cur))
+                                    }
+                                    onClick={() => {
+                                      setSelectedDate(node.date);
+                                      void loadDayDetail(node.date, historyScope);
+                                    }}
+                                  >
+                                    <div className="timeline-node-top">
+                                      <span className="timeline-node-date">{node.date.slice(5)}</span>
+                                      <span
+                                        className={`wx-status-dot ${node.summarized ? "ok" : "warn"}`}
+                                        title={node.summarized ? wt.logs.summarizedBadge : wt.logs.pendingBadge}
+                                      />
+                                    </div>
+                                    <span className="timeline-node-meta">
+                                      {wt.logs.entriesUnit(node.entry_count)}
+                                      {node.project_count > 0
+                                        ? ` · ${wt.logs.projectsUnit(node.project_count)}`
+                                        : ""}
+                                    </span>
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {selectedDate && dayDetail && (
+                      <div className="wx-card-pad" style={{ gap: 14 }}>
+                        <div className="day-summary-header">
+                          <div>
+                            <div className="wx-row-title">{selectedDate}</div>
+                            <div className="wx-row-desc" style={{ marginTop: 2 }}>
+                              {wt.logs.entriesUnit(dayDetail.entries.length)}
+                            </div>
+                          </div>
+                          <div className="wx-row-actions">
+                            <button
+                              type="button"
+                              className="wx-btn primary"
+                              disabled={summarizingDate === selectedDate || dayDetail.entries.length === 0}
+                              onClick={() => {
+                                const target = selectedDate;
+                                setSummarizingDate(target);
+                                void invoke<DailyProjectSummary>("summarize_history_day_now", {
+                                  date: target,
+                                  scope: historyScope,
+                                })
+                                  .then(async () => {
+                                    await refreshHistoryTimeline(target, historyScope);
+                                    showToast(wt.logs.summaryDoneToast(target));
+                                  })
+                                  .catch((e) => showToast(String(e)))
+                                  .finally(() => setSummarizingDate(null));
+                              }}
+                            >
+                              {summarizingDate === selectedDate
+                                ? wt.logs.summarizingBtn
+                                : wt.logs.summarizeDayBtn}
+                            </button>
+                            <button
+                              type="button"
+                              className="wx-btn"
+                              disabled={dayDetail.entries.length === 0}
+                              onClick={() => {
+                                const target = selectedDate;
+                                void invoke<string>("export_day_log_markdown", {
+                                  date: target,
+                                  scope: historyScope,
+                                })
+                                  .then((md) => navigator.clipboard.writeText(md))
+                                  .then(() => showToast(wt.toasts.copiedLog))
+                                  .catch((e) => showToast(String(e)));
+                              }}
+                            >
+                              {wt.logs.copyAllBtn}
+                            </button>
+                          </div>
+                        </div>
+
+                        {dayDetail.summary ? (
+                          <>
+                            {dayDetail.summary.keywords.length > 0 && (
+                              <div className="kw-chip-row">
+                                {dayDetail.summary.keywords.map((kw, i) => (
+                                  <span key={i} className="kw-chip">
+                                    {kw}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="day-overview-box">
+                              <div className="wx-row-desc" style={{ marginTop: 0, marginBottom: 4, fontWeight: 600 }}>
+                                {wt.logs.overviewTitle}
+                              </div>
+                              <div>{dayDetail.summary.overview}</div>
+                            </div>
+
+                            <div>
+                              <div className="wx-row-title" style={{ marginBottom: 8 }}>
+                                {wt.logs.projectsTitle}
+                              </div>
+                              {dayDetail.summary.projects.length === 0 ? (
+                                <div className="wx-row-desc">{wt.logs.noProjectsToday}</div>
+                              ) : (
+                                <div className="project-items-grid">
+                                  {dayDetail.summary.projects.map((proj, pIdx) => (
+                                    <div key={pIdx} className="project-item-card">
+                                      <div className="project-item-head">
+                                        <span className="project-item-name">{proj.name}</span>
+                                        {proj.summary && (
+                                          <span className="project-item-summary">{proj.summary}</span>
+                                        )}
+                                      </div>
+                                      <ul className="project-action-list">
+                                        {proj.actions.map((act, aIdx) => (
+                                          <li key={aIdx} className="project-action-li">
+                                            <span>• {act.detail}</span>
+                                            <span className="ts-chip-group">
+                                              {act.timestamps.map((ts) => (
+                                                <button
+                                                  key={ts}
+                                                  type="button"
+                                                  className="ts-chip"
+                                                  onClick={() => {
+                                                    const match = dayDetail.entries.find(
+                                                      (e) => e.time === ts,
+                                                    );
+                                                    if (!match) return;
+                                                    setHighlightedEntryId(match.id);
+                                                    detailRefs.current[match.id]?.scrollIntoView({
+                                                      behavior: "smooth",
+                                                      block: "center",
+                                                    });
+                                                    if (highlightTimerRef.current !== null) {
+                                                      window.clearTimeout(highlightTimerRef.current);
+                                                    }
+                                                    highlightTimerRef.current = window.setTimeout(() => {
+                                                      setHighlightedEntryId(null);
+                                                    }, 2400);
+                                                  }}
+                                                >
+                                                  {ts}
+                                                </button>
+                                              ))}
+                                            </span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+
+                            {dayDetail.summary.misc_items.length > 0 && (
+                              <details className="wx-advanced">
+                                <summary>{wt.logs.miscTitle} ({dayDetail.summary.misc_items.length})</summary>
+                                <div className="wx-advanced-body">
+                                  <ul className="project-action-list">
+                                    {dayDetail.summary.misc_items.map((m, mIdx) => (
+                                      <li key={mIdx} className="project-action-li">
+                                        <span>• {m.detail}</span>
+                                        <span className="ts-chip-group">
+                                          {m.timestamps.map((ts) => (
+                                            <button
+                                              key={ts}
+                                              type="button"
+                                              className="ts-chip"
+                                              onClick={() => {
+                                                const match = dayDetail.entries.find(
+                                                  (e) => e.time === ts,
+                                                );
+                                                if (!match) return;
+                                                setHighlightedEntryId(match.id);
+                                                detailRefs.current[match.id]?.scrollIntoView({
+                                                  behavior: "smooth",
+                                                  block: "center",
+                                                });
+                                                if (highlightTimerRef.current !== null) {
+                                                  window.clearTimeout(highlightTimerRef.current);
+                                                }
+                                                highlightTimerRef.current = window.setTimeout(() => {
+                                                  setHighlightedEntryId(null);
+                                                }, 2400);
+                                              }}
+                                            >
+                                              {ts}
+                                            </button>
+                                          ))}
+                                        </span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              </details>
+                            )}
+                          </>
+                        ) : (
+                          <div className="wx-row-desc">{wt.logs.noSummaryYet}</div>
+                        )}
+
+                        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+                            <div className="wx-row-title">{wt.logs.detailsTitle}</div>
+                            <label className="wx-logs-search-row">
+                              <AppIcon name="search" size={14} />
+                              <input
+                                type="search"
+                                placeholder={wt.logs.searchPlaceholder}
+                                value={logSearch}
+                                onChange={(e) => setLogSearch(e.target.value)}
+                              />
+                            </label>
+                          </div>
+                          <div className="detail-entries-list">
+                            {dayDetail.entries
+                              .filter((entry) => {
+                                const q = logSearch.trim().toLowerCase();
+                                if (!q) return true;
+                                return (
+                                  entry.polished_text.toLowerCase().includes(q) ||
+                                  entry.raw_text.toLowerCase().includes(q) ||
+                                  entry.time.includes(q)
+                                );
+                              })
+                              .map((entry) => (
+                              <div
+                                key={entry.id}
+                                ref={(el) => {
+                                  detailRefs.current[entry.id] = el;
+                                }}
+                                className={`detail-entry-card ${
+                                  highlightedEntryId === entry.id ? "highlighted" : ""
+                                }`}
+                              >
+                                <div className="detail-entry-meta">
+                                  <span>
+                                    <span className="detail-entry-time">{entry.time}</span> ·{" "}
+                                    {entry.mode_label} ({entry.template_label} · {entry.model}
+                                    {entry.duration_ms !== null ? ` · ${entry.duration_ms} ms` : ""})
+                                  </span>
+                                  <span>{entry.delivery_status}</span>
+                                </div>
+                                <div className="detail-entry-polished">
+                                  {entry.polished_text || entry.raw_text}
+                                </div>
+                                {entry.raw_text && entry.polished_text && entry.raw_text !== entry.polished_text && (
+                                  <div className="detail-entry-raw">
+                                    {wt.logs.rawLabel}: {entry.raw_text}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
               </>
             )}
 
@@ -1466,53 +3231,70 @@ export function MainWorkbench({
               <>
                 <h1 className="wx-page-title">{wt.engine.title}</h1>
 
-                <div className="wx-card">
-                  <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.engine.llmTitle(cfg.llm_model)}</div>
-                      <div className="wx-row-desc">
-                        {llmOnline
-                          ? wt.engine.llmOnline
-                          : snapshot?.llm_server_running
-                            ? wt.engine.llmLoading
-                            : wt.engine.llmOffline}
-                      </div>
-                    </div>
-                    <div className="wx-row-actions">
-                      <button
-                        type="button"
-                        className="wx-btn primary"
-                        onClick={async () => {
-                          try {
-                            await invoke("start_llm_server");
-                            showToast(wt.toasts.llmStarting);
-                          } catch (err) {
-                            showToast(wt.toasts.llmStartFailed(String(err)));
-                          }
+                <div className="shion-hero" style={{ minHeight: 138 }}>
+                  <div className="shion-hero-bg" aria-hidden="true" />
+                  <div className="shion-hero-content">
+                    <h2 className="shion-hero-title">{wt.engine.title}</h2>
+                    <div className="shion-hero-kbd-row">
+                      <span
+                        className="worker-pill"
+                        style={{
+                          background: asrStatus?.ready ? "#e7f8f4" : "#f1f5f9",
+                          color: asrStatus?.ready ? "#106e5d" : "var(--muted)",
+                          borderColor: "transparent",
                         }}
                       >
-                        {wt.engine.startBtn}
-                      </button>
-                      <button
-                        type="button"
-                        className="wx-btn"
-                        onClick={() => void invoke("stop_llm_server")}
+                        {asrStatus?.ready ? wt.engine.asrReadyBadge : wt.engine.asrPendingBadge}
+                      </span>
+                      <span
+                        className="worker-pill"
+                        style={{
+                          background: llmOnline ? "#e7f8f4" : "#eff6ff",
+                          color: llmOnline ? "#106e5d" : "var(--accent)",
+                          borderColor: "transparent",
+                        }}
                       >
-                        {wt.engine.stopBtn}
-                      </button>
-                      <button type="button" className="wx-btn" onClick={refreshEngines}>
-                        {wt.engine.checkBtn}
-                      </button>
+                        {isCloudEngine
+                          ? cloudHasKey
+                            ? wt.engine.cloudStatusReady(
+                                cfg.cloud_api?.provider_name || "DeepSeek",
+                                cfg.cloud_api?.model || "deepseek-chat",
+                              )
+                            : wt.engine.cloudStatusNoKey
+                          : llmOnline
+                            ? wt.engine.llmReadyBadge
+                            : snapshot?.llm_server_running
+                              ? wt.engine.llmLoadingBadge
+                              : wt.engine.llmOfflineBadge}
+                      </span>
                     </div>
                   </div>
+                  <AppIcon name="spark" size={18} className="shion-hero-spark" />
+                  <ShionAnimatedHero scenario="engine" size={136} />
+                </div>
 
+                {/* Step 1: Local Prerequisite ASR Engine */}
+                <div className="engine-step-header">
+                  <span className="engine-step-badge">{wt.engine.step1Badge}</span>
+                  <span className="engine-step-title">{wt.engine.step1Title}</span>
+                </div>
+
+                <div className="wx-card">
                   <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.engine.asrTitle}</div>
-                      <div className="wx-row-desc">
-                        {asrStatus?.ready
-                          ? asrStatus.active_engine_label
-                          : asrStatus?.message ?? wt.engine.asrUnchecked}
+                    <div className="wx-row-left">
+                      <div className="wx-iconbox">
+                        <AppIcon name="voice" size={18} />
+                      </div>
+                      <div className="wx-row-text">
+                        <div className="wx-row-head-inline" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span className="wx-row-title">{wt.engine.asrTitle}</span>
+                          <span className="wx-tier-badge">{wt.engine.asrMandatoryBadge}</span>
+                        </div>
+                        <div className="wx-row-desc">
+                          {asrStatus?.ready
+                            ? asrStatus.active_engine_label
+                            : asrStatus?.message ?? wt.engine.asrUnchecked}
+                        </div>
                       </div>
                     </div>
                     <button
@@ -1528,32 +3310,399 @@ export function MainWorkbench({
                     </button>
                   </div>
 
-                  <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">
-                        {wt.engine.wizardRowTitle(cfg.llm_model, cfg.llm_backend.toUpperCase())}
-                      </div>
-                      <div className="wx-row-desc">{wt.engine.wizardRowDesc}</div>
+                  {/* Pass-2 Precision Selector */}
+                  <div className="wx-card-pad" style={{ borderTop: "1px solid var(--border)" }}>
+                    <div className="wx-row-desc" style={{ marginBottom: 8 }}>
+                      {wt.engine.asrPrecisionLabel}
                     </div>
-                    {onOpenSetupWizard && (
-                      <button type="button" className="wx-btn" onClick={onOpenSetupWizard}>
-                        {wt.engine.wizardBtn}
+                    <div className="wx-asr-mode-grid">
+                      <button
+                        type="button"
+                        className={`wx-asr-mode-card ${asrEngineMode === "sense_voice" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (asrEngineMode !== "sense_voice") {
+                            void persistConfigPatch(
+                              { asr_engine_mode: "sense_voice" },
+                              wt.toasts.asrModeSenseVoice,
+                            ).then(() => refreshEngines());
+                          }
+                        }}
+                      >
+                        <div className="wx-engine-mode-head">
+                          <span className="wx-asr-mode-title">{wt.engine.asrSenseVoiceTitle}</span>
+                          {asrEngineMode === "sense_voice" && (
+                            <span className="wx-tier-badge">{wt.engine.activeBadge}</span>
+                          )}
+                        </div>
+                        <div className="wx-row-desc">{wt.engine.asrSenseVoiceDesc}</div>
                       </button>
-                    )}
-                  </div>
 
-                  <div className="wx-row">
-                    <div className="wx-row-text">
-                      <div className="wx-row-title">{wt.engine.autoStartTitle}</div>
-                      <div className="wx-row-desc">{wt.engine.autoStartDesc}</div>
+                      <button
+                        type="button"
+                        className={`wx-asr-mode-card ${asrEngineMode === "whisper_turbo" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (asrEngineMode !== "whisper_turbo") {
+                            void persistConfigPatch(
+                              { asr_engine_mode: "whisper_turbo" },
+                              wt.toasts.asrModeWhisper,
+                            ).then(() => refreshEngines());
+                          }
+                        }}
+                      >
+                        <div className="wx-engine-mode-head">
+                          <span className="wx-asr-mode-title">{wt.engine.asrWhisperTitle}</span>
+                          <span className="wx-tier-badge">
+                            {asrEngineMode === "whisper_turbo"
+                              ? wt.engine.activeBadge
+                              : whisperStatus?.installed
+                                ? wt.engine.whisperBadgeInstalled
+                                : wt.engine.whisperBadgeNotInstalled}
+                          </span>
+                        </div>
+                        <div className="wx-row-desc">{wt.engine.asrWhisperDesc}</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`wx-asr-mode-card ${asrEngineMode === "qwen3_asr_06b" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (asrEngineMode !== "qwen3_asr_06b") {
+                            void persistConfigPatch(
+                              { asr_engine_mode: "qwen3_asr_06b" },
+                              wt.toasts.asrModeQwen306B,
+                            ).then(() => refreshEngines());
+                          }
+                        }}
+                      >
+                        <div className="wx-engine-mode-head">
+                          <span className="wx-asr-mode-title">{wt.engine.asrQwen306Title}</span>
+                          <span className="wx-tier-badge">
+                            {asrEngineMode === "qwen3_asr_06b"
+                              ? wt.engine.activeBadge
+                              : asrStatus?.qwen3_06b_present
+                                ? wt.engine.whisperBadgeInstalled
+                                : wt.engine.whisperBadgeNotInstalled}
+                          </span>
+                        </div>
+                        <div className="wx-row-desc">{wt.engine.asrQwen306Desc}</div>
+                      </button>
+
+                      <button
+                        type="button"
+                        className={`wx-asr-mode-card ${asrEngineMode === "qwen3_asr_17b" ? "selected" : ""}`}
+                        onClick={() => {
+                          if (asrEngineMode !== "qwen3_asr_17b") {
+                            void persistConfigPatch(
+                              { asr_engine_mode: "qwen3_asr_17b" },
+                              wt.toasts.asrModeQwen317B,
+                            ).then(() => refreshEngines());
+                          }
+                        }}
+                      >
+                        <div className="wx-engine-mode-head">
+                          <span className="wx-asr-mode-title">{wt.engine.asrQwen317Title}</span>
+                          <span className="wx-tier-badge">
+                            {asrEngineMode === "qwen3_asr_17b"
+                              ? wt.engine.activeBadge
+                              : asrStatus?.qwen3_17b_present
+                                ? wt.engine.whisperBadgeInstalled
+                                : wt.engine.whisperBadgeNotInstalled}
+                          </span>
+                        </div>
+                        <div className="wx-row-desc">{wt.engine.asrQwen317Desc}</div>
+                      </button>
                     </div>
-                    <Switch
-                      checked={cfg.auto_start_llm}
-                      ariaLabel={wt.engine.autoStartTitle}
-                      onToggle={() =>
-                        void persistConfigPatch({ auto_start_llm: !cfg.auto_start_llm })
-                      }
-                    />
+
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                        marginTop: 10,
+                        paddingTop: 10,
+                        borderTop: "1px dashed var(--border)",
+                      }}
+                    >
+                      <span className="wx-row-desc" style={{ margin: 0 }}>
+                        {wt.engine.asrMirrorLabel}：
+                      </span>
+                      <div className="wx-select-wrap" style={{ minWidth: 250 }}>
+                        <select
+                          className="wx-select"
+                          aria-label={wt.engine.asrMirrorLabel}
+                          value={
+                            cfg?.download_mirror === "github_official" ||
+                            cfg?.download_mirror === "custom"
+                              ? cfg.download_mirror
+                              : "cn_mirror"
+                          }
+                          onChange={(e) => {
+                            const val = e.target.value as DownloadMirror;
+                            void persistConfigPatch(
+                              { download_mirror: val },
+                              wt.toasts.mirrorSwitched,
+                            );
+                          }}
+                        >
+                          <option value="cn_mirror">{wt.engine.mirrorCn}</option>
+                          <option value="github_official">{wt.engine.mirrorOfficial}</option>
+                          <option value="custom">{wt.engine.mirrorCustom}</option>
+                        </select>
+                        <SelectChevron />
+                      </div>
+                      {cfg?.download_mirror === "custom" && (
+                        <>
+                          <input
+                            type="text"
+                            className="wx-input"
+                            style={{ flex: 1, minWidth: 220 }}
+                            placeholder={wt.engine.mirrorCustomPlaceholder}
+                            value={draftCustomMirror}
+                            onChange={(e) => setDraftCustomMirror(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={() =>
+                              void persistConfigPatch(
+                                { custom_mirror_base: draftCustomMirror.trim() },
+                                wt.toasts.mirrorSwitched,
+                              )
+                            }
+                          >
+                            {wt.engine.mirrorCustomSaveBtn}
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    {(asrEngineMode === "whisper_turbo" || whisperInstalling) && (
+                      <div className="wx-whisper-panel">
+                        {!whisperStatus?.installed || whisperInstalling ? (
+                          <>
+                            <div className="wx-row-desc" style={{ marginTop: 0 }}>
+                              {wt.engine.whisperInstallHint}
+                            </div>
+                            {whisperProgress && (whisperInstalling || whisperProgress.failed) && (
+                              <div className="wx-whisper-progress-box">
+                                <div className="wx-progress-track">
+                                  <div
+                                    className="wx-progress-fill"
+                                    style={{ width: `${Math.max(2, whisperProgress.percent)}%` }}
+                                  />
+                                </div>
+                                <div className="wx-whisper-progress-meta">
+                                  <span>{whisperProgress.detail}</span>
+                                  <span>
+                                    {whisperProgress.total_mb > 0
+                                      ? `${whisperProgress.downloaded_mb.toFixed(1)} / ${whisperProgress.total_mb.toFixed(1)} MB`
+                                      : `${whisperProgress.percent.toFixed(0)}%`}
+                                    {whisperProgress.speed_mb_s > 0
+                                      ? ` · ${whisperProgress.speed_mb_s.toFixed(1)} MB/s`
+                                      : ""}
+                                  </span>
+                                </div>
+                              </div>
+                            )}
+                            <div className="wx-row-actions">
+                              <button
+                                type="button"
+                                className="wx-btn primary"
+                                disabled={whisperInstalling}
+                                onClick={async () => {
+                                  setWhisperInstalling(true);
+                                  setWhisperProgress(null);
+                                  try {
+                                    await invoke("install_whisper_turbo");
+                                  } catch (err) {
+                                    setWhisperInstalling(false);
+                                    showToast(wt.toasts.whisperInstallFailed(String(err)));
+                                  }
+                                }}
+                              >
+                                <AppIcon name="download" size={14} />
+                                {whisperInstalling
+                                  ? wt.engine.whisperDownloadingBtn
+                                  : wt.engine.whisperInstallBtn}
+                              </button>
+                              {whisperInstalling && (
+                                <button
+                                  type="button"
+                                  className="wx-btn"
+                                  onClick={() => void invoke("cancel_whisper_install")}
+                                >
+                                  {wt.engine.whisperCancelBtn}
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="wx-whisper-ready-row">
+                            <div className="wx-row-text">
+                              <div className="wx-row-title" style={{ fontSize: 13 }}>
+                                {whisperOnline
+                                  ? whisperStatus.cuda_ready
+                                    ? wt.engine.whisperReadyGpu
+                                    : wt.engine.whisperReadyCpu
+                                  : whisperStatus.server_running || snapshot?.whisper_server_running
+                                    ? wt.engine.whisperLoading
+                                    : wt.engine.whisperStopped}
+                              </div>
+                              <div className="wx-row-desc" style={{ wordBreak: "break-all" }}>
+                                {whisperStatus.model_path}
+                              </div>
+                            </div>
+                            <div className="wx-row-actions">
+                              <button
+                                type="button"
+                                className="wx-btn primary"
+                                onClick={async () => {
+                                  try {
+                                    await invoke("start_whisper_server");
+                                    showToast(wt.toasts.whisperStarting);
+                                  } catch (err) {
+                                    showToast(wt.toasts.whisperStartFailed(String(err)));
+                                  }
+                                }}
+                              >
+                                {wt.engine.startBtn}
+                              </button>
+                              <button
+                                type="button"
+                                className="wx-btn"
+                                onClick={() =>
+                                  void invoke("stop_whisper_server").then(() => refreshEngines())
+                                }
+                              >
+                                {wt.engine.stopBtn}
+                              </button>
+                              <button type="button" className="wx-btn" onClick={refreshEngines}>
+                                {wt.engine.checkBtn}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(asrEngineMode === "qwen3_asr_06b" ||
+                      asrEngineMode === "qwen3_asr_17b" ||
+                      qwen3InstallingVariant !== null) &&
+                      (() => {
+                        const activeVariant: "0.6b" | "1.7b" =
+                          qwen3InstallingVariant ??
+                          (asrEngineMode === "qwen3_asr_17b" ? "1.7b" : "0.6b");
+                        const isInstalled =
+                          activeVariant === "1.7b"
+                            ? Boolean(asrStatus?.qwen3_17b_present)
+                            : Boolean(asrStatus?.qwen3_06b_present);
+                        const isDownloadingThis = qwen3InstallingVariant !== null;
+                        const modelDirDisplay =
+                          activeVariant === "1.7b"
+                            ? asrStatus?.qwen3_17b_dir || ""
+                            : asrStatus?.qwen3_06b_dir || "";
+
+                        return (
+                          <div className="wx-whisper-panel">
+                            {!isInstalled || isDownloadingThis ? (
+                              <>
+                                <div className="wx-row-desc" style={{ marginTop: 0 }}>
+                                  {activeVariant === "1.7b"
+                                    ? wt.engine.qwen3InstallHint17
+                                    : wt.engine.qwen3InstallHint06}
+                                </div>
+                                {qwen3Progress &&
+                                  (isDownloadingThis || qwen3Progress.failed) && (
+                                    <div className="wx-whisper-progress-box">
+                                      <div className="wx-progress-track">
+                                        <div
+                                          className="wx-progress-fill"
+                                          style={{ width: `${Math.max(2, qwen3Progress.percent)}%` }}
+                                        />
+                                      </div>
+                                      <div className="wx-whisper-progress-meta">
+                                        <span>{qwen3Progress.detail}</span>
+                                        <span>
+                                          {qwen3Progress.total_mb > 0
+                                            ? `${qwen3Progress.downloaded_mb.toFixed(1)} / ${qwen3Progress.total_mb.toFixed(1)} MB`
+                                            : `${qwen3Progress.percent.toFixed(0)}%`}
+                                          {qwen3Progress.speed_mb_s > 0
+                                            ? ` · ${qwen3Progress.speed_mb_s.toFixed(1)} MB/s`
+                                            : ""}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  )}
+                                <div className="wx-row-actions">
+                                  <button
+                                    type="button"
+                                    className="wx-btn primary"
+                                    disabled={isDownloadingThis}
+                                    onClick={async () => {
+                                      setQwen3InstallingVariant(activeVariant);
+                                      setQwen3Progress(null);
+                                      try {
+                                        await invoke("install_qwen3_asr", {
+                                          variant: activeVariant,
+                                        });
+                                      } catch (err) {
+                                        setQwen3InstallingVariant(null);
+                                        showToast(wt.toasts.qwen3InstallFailed(String(err)));
+                                      }
+                                    }}
+                                  >
+                                    <AppIcon name="download" size={14} />
+                                    {isDownloadingThis
+                                      ? wt.engine.whisperDownloadingBtn
+                                      : activeVariant === "1.7b"
+                                        ? wt.engine.qwen3InstallBtn17
+                                        : wt.engine.qwen3InstallBtn06}
+                                  </button>
+                                  {isDownloadingThis && (
+                                    <button
+                                      type="button"
+                                      className="wx-btn"
+                                      onClick={() => void invoke("cancel_qwen3_asr_install")}
+                                    >
+                                      {wt.engine.whisperCancelBtn}
+                                    </button>
+                                  )}
+                                </div>
+                              </>
+                            ) : (
+                              <div className="wx-whisper-ready-row">
+                                <div className="wx-row-text">
+                                  <div className="wx-row-title" style={{ fontSize: 13 }}>
+                                    {activeVariant === "1.7b"
+                                      ? wt.engine.asrQwen317Title
+                                      : wt.engine.asrQwen306Title}
+                                  </div>
+                                  <div className="wx-row-desc">{wt.engine.qwen3ReadyDesc}</div>
+                                  {modelDirDisplay && (
+                                    <div className="wx-row-desc" style={{ wordBreak: "break-all" }}>
+                                      {modelDirDisplay}
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="wx-row-actions">
+                                  <button
+                                    type="button"
+                                    className="wx-btn"
+                                    onClick={async () => {
+                                      await invoke("reload_asr_engine");
+                                      void refreshEngines();
+                                      showToast(wt.toasts.asrReloaded);
+                                    }}
+                                  >
+                                    {wt.engine.reloadBtn}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                   </div>
 
                   <div className="wx-row">
@@ -1577,6 +3726,432 @@ export function MainWorkbench({
                     </button>
                   </div>
                 </div>
+
+                {/* Step 2: Text Refinement LLM (Local Offline vs Cloud API) */}
+                <div className="engine-step-header">
+                  <span className="engine-step-badge">{wt.engine.step2Badge}</span>
+                  <span className="engine-step-title">{wt.engine.step2Title}</span>
+                </div>
+
+                <div className="wx-engine-pair-grid">
+                  <button
+                    type="button"
+                    className={`wx-engine-mode-card ${!isCloudEngine ? "selected" : ""}`}
+                    onClick={() => {
+                      if (isCloudEngine) {
+                        void persistConfigPatch(
+                          { engine_source: "local" },
+                          wt.toasts.localSwitched,
+                        );
+                      }
+                    }}
+                  >
+                    <div className="wx-engine-mode-body">
+                      <div className="wx-engine-mode-head">
+                        <AppIcon name="engine" size={18} />
+                        <span className="wx-engine-mode-title">{wt.engine.localCardTitle}</span>
+                        {!isCloudEngine && (
+                          <span className="wx-tier-badge">{wt.engine.activeBadge}</span>
+                        )}
+                      </div>
+                      <div className="wx-engine-mode-desc">{wt.engine.localCardDesc}</div>
+                      <div className="wx-engine-mode-meta">
+                        {cfg.llm_model} · {cfg.llm_backend.toUpperCase()}
+                      </div>
+                    </div>
+                    <img
+                      src={SHION_POSES.pickUp}
+                      alt="Shion Local"
+                      className="wx-engine-mode-art"
+                    />
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`wx-engine-mode-card ${isCloudEngine ? "selected" : ""}`}
+                    onClick={() => {
+                      if (!isCloudEngine) {
+                        requestCloudActivation((privacyPatch) =>
+                          persistConfigPatch(
+                            { ...privacyPatch, engine_source: "cloud" },
+                            wt.toasts.cloudSwitched,
+                          ),
+                        );
+                      }
+                    }}
+                  >
+                    <div className="wx-engine-mode-body">
+                      <div className="wx-engine-mode-head">
+                        <AppIcon name="spark" size={18} />
+                        <span className="wx-engine-mode-title">{wt.engine.cloudCardTitle}</span>
+                        <span className="wx-tier-badge">
+                          {isCloudEngine ? wt.engine.activeBadge : wt.engine.recommendedBadge}
+                        </span>
+                      </div>
+                      <div className="wx-engine-mode-desc">{wt.engine.cloudCardDesc}</div>
+                      <div className="wx-engine-mode-meta">
+                        {cloudHasKey
+                          ? `${cfg.cloud_api?.provider_name || detectedCloud?.provider_name || "DeepSeek"} · ${cfg.cloud_api?.model || detectedCloud?.model || "deepseek-chat"}`
+                          : wt.engine.cloudStatusNoKey}
+                      </div>
+                    </div>
+                    <img
+                      src={SHION_POSES.vibeCode}
+                      alt="Shion Cloud"
+                      className="wx-engine-mode-art"
+                    />
+                  </button>
+                </div>
+
+                {isCloudEngine ? (
+                  <div className="wx-card">
+                    <div className="wx-row">
+                      <div className="wx-row-left">
+                        <div className="wx-iconbox">
+                          <AppIcon name="help" size={18} />
+                        </div>
+                        <div className="wx-row-text">
+                          <div className="wx-row-title">{wt.engine.cloudGuideTitle}</div>
+                          {wt.engine.cloudGuideDesc && (
+                            <div className="wx-row-desc">{wt.engine.cloudGuideDesc}</div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="wx-btn"
+                        onClick={() =>
+                          void invoke("open_external_url", {
+                            url: "https://platform.deepseek.com/api_keys",
+                          })
+                        }
+                      >
+                        {wt.engine.openDeepSeekBtn}
+                      </button>
+                    </div>
+
+                    <div className="wx-card-pad" style={{ borderTop: "1px solid var(--border)" }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                        <div>
+                          <div className="wx-row-desc" style={{ marginBottom: 6 }}>
+                            {wt.engine.presetLabel}
+                          </div>
+                          <div className="wx-preset-chips">
+                            {CLOUD_PROVIDER_PRESETS.map((preset) => {
+                              const active =
+                                draftCloudApi.base_url
+                                  .toLowerCase()
+                                  .includes(
+                                    preset.baseUrl.replace(/^https?:\/\//, "").split("/")[0],
+                                  ) && draftCloudApi.model === preset.model;
+                              return (
+                                <button
+                                  key={preset.id}
+                                  type="button"
+                                  className={`wx-preset-chip ${active ? "selected" : ""}`}
+                                  onClick={() =>
+                                    setDraftCloudApi((prev) => ({
+                                      ...prev,
+                                      provider_name: preset.providerName,
+                                      api_format: preset.format,
+                                      base_url: preset.baseUrl,
+                                      model: preset.model,
+                                    }))
+                                  }
+                                >
+                                  {preset.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                            {wt.engine.apiKeyLabel}
+                          </div>
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <input
+                              type={showCloudKey ? "text" : "password"}
+                              className="wx-input"
+                              placeholder={wt.engine.apiKeyPlaceholder}
+                              value={draftCloudApi.api_key}
+                              onChange={(e) =>
+                                setDraftCloudApi((prev) => ({ ...prev, api_key: e.target.value }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              className="wx-btn"
+                              onClick={() => setShowCloudKey((v) => !v)}
+                            >
+                              {showCloudKey ? wt.engine.hideKeyBtn : wt.engine.showKeyBtn}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="wx-split-grid">
+                          <div>
+                            <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                              {wt.engine.baseUrlLabel}
+                            </div>
+                            <input
+                              className="wx-input"
+                              placeholder={wt.engine.baseUrlPlaceholder}
+                              value={draftCloudApi.base_url}
+                              onChange={(e) =>
+                                setDraftCloudApi((prev) => ({ ...prev, base_url: e.target.value }))
+                              }
+                            />
+                          </div>
+                          <div>
+                            <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                              {wt.engine.modelLabel}
+                            </div>
+                            <input
+                              className="wx-input"
+                              placeholder={wt.engine.modelPlaceholder}
+                              value={draftCloudApi.model}
+                              onChange={(e) =>
+                                setDraftCloudApi((prev) => ({ ...prev, model: e.target.value }))
+                              }
+                            />
+                          </div>
+                        </div>
+
+                        <div className="wx-row-compact" style={{ justifyContent: "space-between", padding: 0 }}>
+                          <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                            {wt.engine.apiFormatLabel}
+                          </span>
+                          <div className="wx-select-wrap">
+                            <select
+                              className="wx-select"
+                              value={draftCloudApi.api_format}
+                              onChange={(e) =>
+                                setDraftCloudApi((prev) => ({
+                                  ...prev,
+                                  api_format: e.target.value as CloudApiFormat,
+                                }))
+                              }
+                            >
+                              <option value="auto">{wt.engine.apiFormatAuto}</option>
+                              <option value="openai">{wt.engine.apiFormatOpenai}</option>
+                              <option value="anthropic">{wt.engine.apiFormatAnthropic}</option>
+                            </select>
+                            <SelectChevron />
+                          </div>
+                        </div>
+
+                        {detectedCloud && (
+                          <div className="wx-detect-banner">
+                            <span>
+                              {wt.engine.detectedBanner(
+                                detectedCloud.provider_name,
+                                detectedCloud.resolved_format === "anthropic"
+                                  ? "Anthropic"
+                                  : "OpenAI",
+                                detectedCloud.endpoint_preview,
+                              )}
+                            </span>
+                          </div>
+                        )}
+
+                        {cloudTestResult && (
+                          <div
+                            className="wx-detect-banner"
+                            style={{
+                              background: cloudTestResult.reachable ? "#ecfdf5" : "#fef2f2",
+                              borderColor: cloudTestResult.reachable ? "#a7f3d0" : "#fecaca",
+                              color: cloudTestResult.reachable ? "#065f46" : "#b91c1c",
+                            }}
+                          >
+                            <span>{cloudTestResult.message}</span>
+                          </div>
+                        )}
+
+                        <div className="wx-row-actions">
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            disabled={cloudTesting}
+                            onClick={async () => {
+                              setCloudTesting(true);
+                              setCloudTestResult(null);
+                              try {
+                                const res = await invoke<LlmHealthStatus>(
+                                  "test_cloud_api_connection",
+                                  { cloudApi: draftCloudApi },
+                                );
+                                setCloudTestResult(res);
+                              } catch (err) {
+                                setCloudTestResult({
+                                  reachable: false,
+                                  status_code: null,
+                                  message: String(err),
+                                  base_url: draftCloudApi.base_url,
+                                  model: draftCloudApi.model,
+                                });
+                              } finally {
+                                setCloudTesting(false);
+                              }
+                            }}
+                          >
+                            {cloudTesting ? "..." : wt.engine.testCloudBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="wx-btn primary"
+                            onClick={async () => {
+                              if (!draftCloudApi.api_key.trim()) {
+                                showToast(wt.toasts.cloudNeedKeyToast);
+                                return;
+                              }
+                              const det =
+                                detectedCloud ??
+                                (await invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
+                                  apiKey: draftCloudApi.api_key,
+                                  baseUrl: draftCloudApi.base_url,
+                                  apiFormat: draftCloudApi.api_format,
+                                  model: draftCloudApi.model,
+                                }).catch(() => null));
+                              const normalized: CloudApiConfig = det
+                                ? {
+                                    ...draftCloudApi,
+                                    provider_name: det.provider_name,
+                                    base_url: det.base_url,
+                                    model: det.model,
+                                  }
+                                : draftCloudApi;
+                              setDraftCloudApi(normalized);
+                              requestCloudActivation(async (privacyPatch) => {
+                                await persistConfigPatch(
+                                  { ...privacyPatch, engine_source: "cloud", cloud_api: normalized },
+                                  wt.toasts.cloudSaved,
+                                );
+                                void refreshEngines();
+                              });
+                            }}
+                          >
+                            {wt.engine.saveCloudBtn}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="wx-row">
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.engine.fallbackLocalTitle}</div>
+                        <div className="wx-row-desc">{wt.engine.fallbackLocalDesc}</div>
+                      </div>
+                      <Switch
+                        checked={draftCloudApi.fallback_to_local}
+                        ariaLabel={wt.engine.fallbackLocalTitle}
+                        onToggle={() => {
+                          const next = {
+                            ...draftCloudApi,
+                            fallback_to_local: !draftCloudApi.fallback_to_local,
+                          };
+                          setDraftCloudApi(next);
+                          void persistConfigPatch({ cloud_api: next });
+                        }}
+                      />
+                    </div>
+
+                    <div className="wx-row">
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.engine.cloudHotwordsTitle}</div>
+                        <div className="wx-row-desc">{wt.engine.cloudHotwordsDesc}</div>
+                      </div>
+                      <Switch
+                        checked={Boolean(cfg.cloud_hotwords_authorized)}
+                        ariaLabel={wt.engine.cloudHotwordsTitle}
+                        onToggle={() =>
+                          void persistConfigPatch({
+                            cloud_hotwords_authorized: !cfg.cloud_hotwords_authorized,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="wx-card">
+                    <div className="wx-row">
+                      <div className="wx-row-left">
+                        <div className="wx-iconbox">
+                          <AppIcon name="engine" size={18} />
+                        </div>
+                        <div className="wx-row-text">
+                          <div className="wx-row-title">{wt.engine.llmTitle(cfg.llm_model)}</div>
+                          <div className="wx-row-desc">
+                            {llmOnline
+                              ? wt.engine.llmOnline
+                              : snapshot?.llm_server_running
+                                ? wt.engine.llmLoading
+                                : wt.engine.llmOffline}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="wx-row-actions">
+                        <button
+                          type="button"
+                          className="wx-btn primary"
+                          onClick={async () => {
+                            try {
+                              await invoke("start_llm_server");
+                              showToast(wt.toasts.llmStarting);
+                            } catch (err) {
+                              showToast(wt.toasts.llmStartFailed(String(err)));
+                            }
+                          }}
+                        >
+                          {wt.engine.startBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={() => void invoke("stop_llm_server")}
+                        >
+                          {wt.engine.stopBtn}
+                        </button>
+                        <button type="button" className="wx-btn" onClick={refreshEngines}>
+                          {wt.engine.checkBtn}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="wx-row">
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">
+                          {wt.engine.wizardRowTitle(cfg.llm_model, cfg.llm_backend.toUpperCase())}
+                        </div>
+                        <div className="wx-row-desc">{wt.engine.wizardRowDesc}</div>
+                      </div>
+                      {onOpenSetupWizard && (
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={() => onOpenSetupWizard("local")}
+                        >
+                          {wt.engine.wizardBtn}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="wx-row">
+                      <div className="wx-row-text">
+                        <div className="wx-row-title">{wt.engine.autoStartTitle}</div>
+                        <div className="wx-row-desc">{wt.engine.autoStartDesc}</div>
+                      </div>
+                      <Switch
+                        checked={cfg.auto_start_llm}
+                        ariaLabel={wt.engine.autoStartTitle}
+                        onToggle={() =>
+                          void persistConfigPatch({ auto_start_llm: !cfg.auto_start_llm })
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
 
                 <details className="wx-details">
                   <summary>{wt.engine.advancedSummary}</summary>
@@ -1653,9 +4228,320 @@ export function MainWorkbench({
                 </details>
               </>
             )}
+
+            {tab === "prompts" && cfg && (() => {
+              const scenarioKeys: Array<{ key: PromptScenarioKey; icon: AppIconName }> = [
+                { key: "quick_clean", icon: "voice" },
+                { key: "longform", icon: "longform" },
+                { key: "meeting_minutes", icon: "wave" },
+                { key: "history_projects", icon: "logs" },
+              ];
+              const scenarioMeta = wt.prompts.scenarios[activePromptKey];
+              const currentCustom = draftPrompts[activePromptKey] ?? "";
+              const currentDefault = defaultPrompts[activePromptKey] ?? "";
+              const isCustomized = currentCustom.trim().length > 0;
+              const displayedValue = isCustomized ? currentCustom : currentDefault;
+              const availableVars =
+                activePromptKey === "quick_clean"
+                  ? ["{{hotwords}}", "{{punctuation_rule}}"]
+                  : activePromptKey === "history_projects"
+                    ? []
+                    : ["{{hotwords}}"];
+
+              return (
+                <>
+                  <h1 className="wx-page-title">{wt.prompts.title}</h1>
+
+                  <div className="shion-hero" style={{ minHeight: 132 }}>
+                    <div className="shion-hero-bg" aria-hidden="true" />
+                    <div className="shion-hero-content">
+                      <h2 className="shion-hero-title">{wt.prompts.heroTitle}</h2>
+                    </div>
+                    <AppIcon name="spark" size={18} className="shion-hero-spark" />
+                    <ShionAnimatedHero scenario="prompts" size={132} />
+                  </div>
+
+                  <div className="wx-prompt-tabs">
+                    {scenarioKeys.map(({ key, icon }) => {
+                      const info = wt.prompts.scenarios[key];
+                      const active = activePromptKey === key;
+                      const custom = Boolean((draftPrompts[key] ?? "").trim());
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`wx-prompt-tab ${active ? "active" : ""}`}
+                          onClick={() => setActivePromptKey(key)}
+                        >
+                          <AppIcon name={icon} size={16} />
+                          <span style={{ flex: 1 }}>{info.tab}</span>
+                          {custom && <span className="wx-status-dot ok" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="wx-card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                      <div>
+                        <div className="wx-row-title">{scenarioMeta.title}</div>
+                        <div className="wx-row-desc">{scenarioMeta.desc}</div>
+                      </div>
+                      <span
+                        className="wx-tier-badge"
+                        style={{
+                          background: isCustomized ? "var(--accent-soft)" : "#f1f5f9",
+                          color: isCustomized ? "var(--accent)" : "var(--muted)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {isCustomized ? wt.prompts.statusCustom : wt.prompts.statusDefault}
+                      </span>
+                    </div>
+
+                    <textarea
+                      className="wx-prompt-editor"
+                      value={displayedValue}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDraftPrompts((prev) => ({
+                          ...prev,
+                          [activePromptKey]: val.trim() === currentDefault.trim() ? "" : val,
+                        }));
+                      }}
+                    />
+
+                    {availableVars.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                          {wt.prompts.varsLabel}
+                        </span>
+                        {availableVars.map((v) => (
+                          <button
+                            key={v}
+                            type="button"
+                            className="wx-preset-chip"
+                            onClick={() => {
+                              const nextVal = displayedValue.includes(v)
+                                ? displayedValue
+                                : `${displayedValue.trimEnd()}\n${v}`;
+                              setDraftPrompts((prev) => ({
+                                ...prev,
+                                [activePromptKey]: nextVal,
+                              }));
+                            }}
+                          >
+                            {v}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="wx-detect-banner" style={{ background: "#f8fafc", borderColor: "#e2e8f0", color: "var(--muted)" }}>
+                      <span>{scenarioMeta.guardrail}</span>
+                    </div>
+
+                    <div className="wx-row-actions" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={() => {
+                            const updated: SystemPromptConfig = {
+                              ...draftPrompts,
+                              [activePromptKey]: "",
+                            };
+                            setDraftPrompts(updated);
+                            void persistConfigPatch(
+                              { system_prompts: updated },
+                              wt.toasts.promptReset,
+                            );
+                          }}
+                        >
+                          {wt.prompts.resetOneBtn}
+                        </button>
+                        <button
+                          type="button"
+                          className="wx-btn"
+                          onClick={() => {
+                            const cleared = { ...DEFAULT_SYSTEM_PROMPTS_FALLBACK };
+                            setDraftPrompts(cleared);
+                            void persistConfigPatch(
+                              { system_prompts: cleared },
+                              wt.toasts.promptsAllReset,
+                            );
+                          }}
+                        >
+                          {wt.prompts.resetAllBtn}
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        className="wx-btn primary"
+                        onClick={() =>
+                          void persistConfigPatch(
+                            { system_prompts: draftPrompts },
+                            wt.toasts.promptSaved,
+                          )
+                        }
+                      >
+                        {wt.prompts.saveBtn}
+                      </button>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       </div>
+
+      <PinVaultModal
+        open={pinModalMode !== null}
+        mode={pinModalMode ?? "unlock"}
+        vaultStatus={vaultStatus}
+        copy={wt.vault}
+        onClose={() => setPinModalMode(null)}
+        onSuccess={(st) => {
+          const prevMode = pinModalMode;
+          setVaultStatus(st);
+          setPinModalMode(null);
+          if (prevMode === "change") {
+            showToast(wt.logs.pinChangedToast);
+          }
+          void refreshHistoryTimeline(selectedDate, historyScope);
+          void refreshMeetingHistory(meetingScope);
+        }}
+        onWiped={(st) => {
+          setVaultStatus(st);
+          setTimeline([]);
+          setSelectedDate(null);
+          setDayDetail(null);
+          setRecentEntries([]);
+          setMeetingHistory([]);
+          setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
+          setPinModalMode("setup");
+          showToast(wt.logs.vaultWipedToast);
+        }}
+      />
+
+      {cloudConsentOpen && (
+        <div className="vault-modal-backdrop" role="dialog" aria-modal="true">
+          <div className="cloud-consent-modal">
+            <div className="cloud-consent-head">
+              <div className="vault-locked-icon" style={{ width: 44, height: 44 }}>
+                <AppIcon name="shield" size={22} />
+              </div>
+              <div>
+                <h2 className="vault-modal-title" style={{ margin: 0 }}>
+                  {wt.cloudConsent.title}
+                </h2>
+                <p className="vault-modal-desc" style={{ marginTop: 4 }}>
+                  {wt.cloudConsent.subtitle}
+                </p>
+              </div>
+            </div>
+
+            <ul className="cloud-consent-points">
+              <li>{wt.cloudConsent.point1}</li>
+              <li>{wt.cloudConsent.point2}</li>
+              <li>{wt.cloudConsent.point3}</li>
+            </ul>
+
+            <label className="cloud-consent-check">
+              <input
+                type="checkbox"
+                checked={cloudConsentHotwords}
+                onChange={(e) => setCloudConsentHotwords(e.target.checked)}
+              />
+              <div>
+                <div className="wx-row-title" style={{ fontSize: 13 }}>
+                  {wt.cloudConsent.hotwordsCheckboxLabel}
+                </div>
+                <div className="wx-row-desc" style={{ marginTop: 2 }}>
+                  {wt.cloudConsent.hotwordsCheckboxHint}
+                </div>
+              </div>
+            </label>
+
+            <div className="wx-row-actions" style={{ justifyContent: "flex-end", marginTop: 4 }}>
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={() => {
+                  pendingCloudActionRef.current = null;
+                  setCloudConsentOpen(false);
+                }}
+              >
+                {wt.cloudConsent.cancelBtn}
+              </button>
+              <button
+                type="button"
+                className="wx-btn primary"
+                disabled={cloudConsentCountdown > 0}
+                onClick={async () => {
+                  const action = pendingCloudActionRef.current;
+                  pendingCloudActionRef.current = null;
+                  setCloudConsentOpen(false);
+                  const privacyPatch: Partial<AppConfig> = {
+                    cloud_privacy_acknowledged: true,
+                    cloud_hotwords_authorized: cloudConsentHotwords,
+                  };
+                  if (action) {
+                    await action(privacyPatch);
+                  } else {
+                    await persistConfigPatch(privacyPatch);
+                  }
+                  showToast(wt.cloudConsent.acknowledgedToast);
+                }}
+              >
+                {cloudConsentCountdown > 0
+                  ? wt.cloudConsent.waitBtn(cloudConsentCountdown)
+                  : wt.cloudConsent.confirmBtn}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {hoveredTimelineNode && (() => {
+        const activePos =
+          hoveredBubblePos && hoveredBubblePos.date === hoveredTimelineNode.date
+            ? hoveredBubblePos
+            : null;
+        const placement = activePos?.placement ?? (hoveredTimelinePreferTop ? "top" : "bottom");
+        return (
+          <div
+            key={hoveredTimelineNode.date}
+            ref={timelineBubbleRef}
+            className={`timeline-hover-bubble ${
+              placement === "top" ? "bubble-top" : "bubble-bottom"
+            } ${activePos ? "is-ready" : ""}`}
+            style={
+              {
+                left: activePos ? `${activePos.left}px` : "-9999px",
+                top: activePos ? `${activePos.top}px` : "-9999px",
+                "--bubble-arrow-left": activePos ? `${activePos.arrowLeft}px` : "50%",
+              } as CSSProperties
+            }
+            role="tooltip"
+          >
+            {hoveredTimelineNode.keywords.length > 0 ? (
+              <div className="timeline-bubble-kw-list">
+                {hoveredTimelineNode.keywords.map((kw, i) => (
+                  <span key={i} className="timeline-bubble-kw">
+                    {kw}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              <span className="timeline-bubble-empty">
+                {wt.logs.noKeywordsYet}
+              </span>
+            )}
+          </div>
+        );
+      })()}
 
       {notice && <div className="wx-toast">{notice}</div>}
     </div>

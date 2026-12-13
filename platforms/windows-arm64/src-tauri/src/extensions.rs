@@ -619,6 +619,419 @@ pub fn try_builtin_dynamic_command(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceTransformKind {
+    Translate { target_lang: &'static str },
+    FormalEmail,
+    FormalNotice,
+    StrictRigorous { stern: bool },
+    BulletList,
+    Colloquial,
+    NaturalPolish,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceTransformCommand {
+    pub kind: VoiceTransformKind,
+    pub payload: String,
+    pub label: String,
+}
+
+fn trim_payload_edges(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_end_matches(|c: char| {
+            matches!(
+                c,
+                '。' | '！' | '？' | '；' | '，' | '、' | '：' | '.' | '!' | '?' | ';' | ',' | ':' | ' ' | '\t' | '\n' | '\r'
+            )
+        })
+        .trim()
+        .to_string();
+
+    for conn in ["此外", "另外", "顺便", "同时", "然后"] {
+        if let Some(prefix) = s.strip_suffix(conn) {
+            let trimmed_prefix = prefix.trim_end();
+            if !trimmed_prefix.is_empty()
+                && trimmed_prefix
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '。' | '！' | '？' | '；' | '，' | '.' | '!' | '?' | ';' | ','))
+            {
+                s = trimmed_prefix
+                    .trim_end_matches(|c: char| {
+                        matches!(c, '。' | '！' | '？' | '；' | '，' | '.' | '!' | '?' | ';' | ',' | ' ')
+                    })
+                    .to_string();
+                break;
+            }
+        }
+    }
+    s
+}
+
+fn has_meaningful_payload(s: &str) -> bool {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .count()
+        >= 2
+}
+
+fn detect_target_language(tail: &str) -> Option<&'static str> {
+    let mut cleaned = tail
+        .trim()
+        .trim_end_matches(|c: char| {
+            matches!(c, '。' | '！' | '？' | '.' | '!' | '?' | '，' | ',' | ' ')
+        })
+        .to_string();
+
+    loop {
+        let mut changed = false;
+        for polite in ["谢谢", "吧", "啊", "呀", "呢", "一下", "表达", "版本", "格式", "文本", "口气", "语气", "风格"] {
+            if let Some(rest) = cleaned.strip_suffix(polite) {
+                let r = rest.trim_end();
+                if r.chars().count() >= 2 {
+                    cleaned = r.to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let lower = cleaned.to_ascii_lowercase();
+    let lang_pairs: &[(&[&str], &str)] = &[
+        (&["英文", "英语", "english"], "英文"),
+        (&["简体中文", "中文", "汉语", "普通话", "chinese"], "简体中文"),
+        (&["繁体中文", "繁体"], "繁体中文"),
+        (&["日文", "日语", "japanese"], "日语"),
+        (&["韩文", "韩语", "korean"], "韩语"),
+        (&["法文", "法语", "french"], "法语"),
+        (&["德文", "德语", "german"], "德语"),
+        (&["西班牙语", "西语", "spanish"], "西班牙语"),
+    ];
+    for (keys, canonical) in lang_pairs {
+        if keys.iter().any(|k| cleaned.ends_with(k) || lower.ends_with(k)) {
+            return Some(*canonical);
+        }
+    }
+    None
+}
+
+fn is_continuation_tail(tail: &str) -> bool {
+    let t = tail.trim();
+    ["使其", "让其", "让它", "使之", "做到", "并且", "而且"]
+        .iter()
+        .any(|p| t.starts_with(p))
+}
+
+fn classify_transform_tail(tail: &str) -> Option<(VoiceTransformKind, String)> {
+    let clean = tail
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '。' | '！' | '？' | '；' | '，' | '：' | '.' | '!' | '?' | ';' | ',' | ':' | ' ' | '\t'
+            )
+        });
+    if clean.is_empty() || clean.chars().count() > 42 {
+        return None;
+    }
+
+    // Anti-misfire: ignore meta-questions / discussions / statements of intent rather than commands.
+    if ["怎么", "如何", "为什么", "为何", "啥叫", "什么是", "是不是", "难不难"]
+        .iter()
+        .any(|q| clean.contains(q))
+        || ["我想", "我打算", "我准备", "他说", "他们说", "讨论"]
+            .iter()
+            .any(|p| clean.starts_with(p))
+    {
+        return None;
+    }
+
+    let lower = clean.to_ascii_lowercase();
+
+    // 1. Language translation command (highest specificity).
+    let has_translate_verb = [
+        "翻译成", "翻译为", "翻成", "译成", "译为", "转换成", "转换为", "转成", "转为", "改成", "改为",
+    ]
+    .iter()
+    .any(|v| clean.contains(v))
+        || lower.contains("translate to");
+    if has_translate_verb {
+        if let Some(target_lang) = detect_target_language(clean) {
+            return Some((
+                VoiceTransformKind::Translate { target_lang },
+                format!("翻译为{target_lang}"),
+            ));
+        }
+    }
+
+    let has_rewrite_cue = [
+        "改", "转", "写", "整理", "优化", "润色", "语气", "口气", "风格", "格式", "表达", "使其", "做成",
+    ]
+    .iter()
+    .any(|c| clean.contains(c));
+
+    // 2. Formal email tone.
+    if (clean.contains("邮件") || clean.contains("电邮") || lower.contains("email"))
+        && has_rewrite_cue
+    {
+        return Some((VoiceTransformKind::FormalEmail, "正式邮件语气".to_string()));
+    }
+
+    // 3. Formal notice / announcement tone.
+    if (clean.contains("公告") || clean.contains("通告") || clean.contains("正式通知"))
+        && has_rewrite_cue
+    {
+        return Some((VoiceTransformKind::FormalNotice, "正式公告语气".to_string()));
+    }
+
+    // 4. Rigorous / stern tone polish.
+    let stern = clean.contains("严厉") || clean.contains("强硬");
+    let rigorous = clean.contains("严谨") || clean.contains("严肃");
+    if (stern || rigorous) && has_rewrite_cue {
+        let label = if stern {
+            "严谨严厉语气".to_string()
+        } else {
+            "严谨正式语气".to_string()
+        };
+        return Some((VoiceTransformKind::StrictRigorous { stern }, label));
+    }
+
+    // 5. Structured bullet list.
+    if (clean.contains("要点清单")
+        || clean.contains("要点")
+        || clean.contains("清单")
+        || clean.contains("分点")
+        || clean.contains("分条")
+        || clean.contains("条理分明")
+        || clean.contains("待办列表")
+        || lower.contains("bullet"))
+        && ["整理", "列", "转", "改", "总结", "拆", "做成"]
+            .iter()
+            .any(|c| clean.contains(c))
+    {
+        return Some((VoiceTransformKind::BulletList, "要点清单整理".to_string()));
+    }
+
+    // 6. Colloquial / casual tone.
+    if (clean.contains("口语化")
+        || clean.contains("口语")
+        || clean.contains("大白话")
+        || clean.contains("接地气")
+        || clean.contains("通俗")
+        || clean.contains("聊天语气"))
+        && has_rewrite_cue
+    {
+        return Some((VoiceTransformKind::Colloquial, "口语化表达".to_string()));
+    }
+
+    // 7. General natural tone polish command.
+    if ["润色", "优化语气", "优化表达", "更自然", "更流畅", "更得体"]
+        .iter()
+        .any(|c| clean.contains(c))
+        && has_rewrite_cue
+    {
+        return Some((VoiceTransformKind::NaturalPolish, "自然润色优化".to_string()));
+    }
+
+    None
+}
+
+fn find_unpunctuated_command_split(segment: &str) -> Option<(usize, VoiceTransformKind, String)> {
+    const OPENERS: &[&str] = &[
+        "请将此句",
+        "将此句",
+        "请将这句话",
+        "将这句话",
+        "请把这句话",
+        "把这句话",
+        "请把这段话",
+        "把这段话",
+        "把这句",
+        "把上面",
+        "把刚才",
+        "请帮我改成",
+        "帮我改成",
+        "帮我改为",
+        "帮我润色",
+        "帮我整理成",
+        "帮我翻译成",
+        "帮我转换成",
+        "请帮我",
+        "帮我",
+        "整理成条理分明的",
+        "整理成要点清单",
+        "整理成要点",
+        "整理成清单",
+        "转换成更加",
+        "改成更加",
+        "改成更正式的",
+        "润色、优化",
+        "润色优化",
+        "翻译成",
+        "翻译为",
+        "翻成",
+        "译成",
+        "转换成",
+        "转换为",
+        "转成",
+        "转为",
+    ];
+
+    let mut best: Option<(usize, VoiceTransformKind, String)> = None;
+    for opener in OPENERS {
+        for (idx, _) in segment.match_indices(opener) {
+            let tail = &segment[idx..];
+            if tail.chars().count() > 42 {
+                continue;
+            }
+            if let Some((kind, label)) = classify_transform_tail(tail) {
+                if best.as_ref().is_none_or(|(b_idx, _, _)| idx < *b_idx) {
+                    best = Some((idx, kind, label));
+                }
+            }
+        }
+    }
+    best
+}
+
+pub fn try_parse_voice_transform_command(text: &str) -> Option<VoiceTransformCommand> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let stripped = trimmed
+        .trim_end_matches(|c: char| {
+            matches!(c, '。' | '！' | '？' | '；' | '，' | '.' | '!' | '?' | ';' | ',' | ' ')
+        })
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let delimiters: Vec<usize> = stripped
+        .char_indices()
+        .filter_map(|(i, c)| {
+            if matches!(
+                c,
+                '。' | '！' | '？' | '；' | '，' | '\n' | '.' | '!' | '?' | ';' | ',' | '：' | ':'
+            ) {
+                Some(i + c.len_utf8())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // 1. Check trailing delimited clause (and extend 1 delimiter back if trailing clause is a continuation like "使其更加自然、严谨且严厉").
+    if let Some(&last_pos) = delimiters.last() {
+        let last_tail = stripped[last_pos..].trim();
+        if is_continuation_tail(last_tail) && delimiters.len() >= 2 {
+            let prev_pos = delimiters[delimiters.len() - 2];
+            let compound_tail = stripped[prev_pos..].trim();
+            if let Some((kind, label)) = classify_transform_tail(compound_tail) {
+                let payload = trim_payload_edges(&stripped[..prev_pos]);
+                if has_meaningful_payload(&payload) {
+                    return Some(VoiceTransformCommand {
+                        kind,
+                        payload,
+                        label,
+                    });
+                }
+            }
+        }
+
+        if let Some((kind, label)) = classify_transform_tail(last_tail) {
+            let mut split_at = last_pos;
+            if let Some((rel_idx, _, _)) = find_unpunctuated_command_split(last_tail) {
+                if rel_idx > 0 {
+                    let prefix_inside_clause = trim_payload_edges(&last_tail[..rel_idx]);
+                    if has_meaningful_payload(&prefix_inside_clause) {
+                        let tail_offset = stripped[last_pos..].as_ptr() as usize
+                            - stripped.as_ptr() as usize;
+                        split_at = tail_offset + rel_idx;
+                    }
+                }
+            }
+            let payload = trim_payload_edges(&stripped[..split_at]);
+            if has_meaningful_payload(&payload) {
+                return Some(VoiceTransformCommand {
+                    kind,
+                    payload,
+                    label,
+                });
+            }
+        } else if let Some((rel_idx, kind, label)) = find_unpunctuated_command_split(last_tail) {
+            let tail_offset =
+                stripped[last_pos..].as_ptr() as usize - stripped.as_ptr() as usize;
+            let split_at = tail_offset + rel_idx;
+            let payload = trim_payload_edges(&stripped[..split_at]);
+            if has_meaningful_payload(&payload) {
+                return Some(VoiceTransformCommand {
+                    kind,
+                    payload,
+                    label,
+                });
+            }
+        }
+    }
+
+    // 2. Fallback: unpunctuated trailing command inside the full string (or single-clause ASR output).
+    if let Some((split_idx, kind, label)) = find_unpunctuated_command_split(stripped) {
+        let payload = trim_payload_edges(&stripped[..split_idx]);
+        if has_meaningful_payload(&payload) {
+            return Some(VoiceTransformCommand {
+                kind,
+                payload,
+                label,
+            });
+        }
+    }
+
+    // 3. Leading command separated by colon or short comma prefix (e.g. "翻译成英文：明天三点开会").
+    for sep in ['：', ':'] {
+        if let Some((head, body)) = stripped.split_once(sep) {
+            if let Some((kind, label)) = classify_transform_tail(head) {
+                let payload = trim_payload_edges(body);
+                if has_meaningful_payload(&payload) {
+                    return Some(VoiceTransformCommand {
+                        kind,
+                        payload,
+                        label,
+                    });
+                }
+            }
+        }
+    }
+    for sep in ['，', ','] {
+        if let Some((head, body)) = stripped.split_once(sep) {
+            let refers_backward = ["这句话", "此句", "这段话", "这句", "上面", "刚才"]
+                .iter()
+                .any(|w| head.contains(w));
+            if !refers_backward && head.chars().count() <= 22 {
+                if let Some((kind, label)) = classify_transform_tail(head) {
+                    let payload = trim_payload_edges(body);
+                    if has_meaningful_payload(&payload) {
+                        return Some(VoiceTransformCommand {
+                            kind,
+                            payload,
+                            label,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 #[derive(Deserialize)]
 struct IpWhoResp {
     success: Option<bool>,
@@ -874,5 +1287,77 @@ mod tests {
             Some(("北京 多云 8°C".to_string(), "天气缓存"))
         );
         assert_eq!(try_builtin_dynamic_command("插入天气", false, Some(&snap)), None);
+    }
+
+    #[test]
+    fn voice_transform_command_parses_all_scenarios_and_guards_against_misfires() {
+        let c1 = try_parse_voice_transform_command("明天下午三点开会同步进度，把这句话转换成英文。")
+            .expect("translate trailing");
+        assert_eq!(
+            c1.kind,
+            VoiceTransformKind::Translate { target_lang: "英文" }
+        );
+        assert_eq!(c1.payload, "明天下午三点开会同步进度");
+
+        let c2 = try_parse_voice_transform_command("我明天对接一下客户，帮我改成更正式的邮件语气")
+            .expect("formal email");
+        assert_eq!(c2.kind, VoiceTransformKind::FormalEmail);
+        assert_eq!(c2.payload, "我明天对接一下客户");
+
+        let c3 = try_parse_voice_transform_command("下周一严格执行考勤制度，改成更正式的公告口气。")
+            .expect("formal notice");
+        assert_eq!(c3.kind, VoiceTransformKind::FormalNotice);
+        assert_eq!(c3.payload, "下周一严格执行考勤制度");
+
+        let c4 = try_parse_voice_transform_command(
+            "这个问题上周就说要修掉到现在还没上线，润色、优化语气，使其更加自然、严谨且严厉。",
+        )
+        .expect("strict stern polish");
+        assert_eq!(c4.kind, VoiceTransformKind::StrictRigorous { stern: true });
+        assert_eq!(c4.payload, "这个问题上周就说要修掉到现在还没上线");
+
+        let c5 = try_parse_voice_transform_command(
+            "第一核对库存，第二安排打包，第三联系物流，此外，整理成条理分明的要点清单。",
+        )
+        .expect("bullet list");
+        assert_eq!(c5.kind, VoiceTransformKind::BulletList);
+        assert_eq!(c5.payload, "第一核对库存，第二安排打包，第三联系物流");
+
+        let c6 = try_parse_voice_transform_command(
+            "请各位同事务必于今日下班前提交审批请将此句转换为英文",
+        )
+        .expect("unpunctuated translate");
+        assert_eq!(
+            c6.kind,
+            VoiceTransformKind::Translate { target_lang: "英文" }
+        );
+        assert_eq!(c6.payload, "请各位同事务必于今日下班前提交审批");
+
+        let c7 = try_parse_voice_transform_command("关于上述情况我司予以拒绝，把这句话转换成更加口语化的表达。")
+            .expect("colloquial");
+        assert_eq!(c7.kind, VoiceTransformKind::Colloquial);
+        assert_eq!(c7.payload, "关于上述情况我司予以拒绝");
+
+        let c8 = try_parse_voice_transform_command("翻译成日语：明天见").expect("leading colon");
+        assert_eq!(
+            c8.kind,
+            VoiceTransformKind::Translate { target_lang: "日语" }
+        );
+        assert_eq!(c8.payload, "明天见");
+
+        // Anti-misfire checks
+        assert_eq!(try_parse_voice_transform_command("把这句话转换成英文"), None);
+        assert_eq!(
+            try_parse_voice_transform_command("把这句话转换成英文是不是很难？"),
+            None
+        );
+        assert_eq!(
+            try_parse_voice_transform_command("我想把这句话转换成英文，但是还没想好怎么说"),
+            None
+        );
+        assert_eq!(
+            try_parse_voice_transform_command("怎么才能写出更正式的邮件语气"),
+            None
+        );
     }
 }

@@ -1,6 +1,8 @@
 use crate::asr;
 use crate::llm_server::resolve_workspace_or_exe_path;
-use crate::state::{AppConfig, DownloadMirror, LlmBackend, LlmTier};
+use crate::state::{
+    AppConfig, CloudApiConfig, DownloadMirror, EngineSource, LlmBackend, LlmTier,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -45,6 +47,10 @@ pub struct SetupRequest {
     pub backend: LlmBackend,
     pub mirror: DownloadMirror,
     pub custom_mirror_base: String,
+    #[serde(default)]
+    pub engine_source: EngineSource,
+    #[serde(default)]
+    pub cloud_api: Option<CloudApiConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +114,116 @@ pub fn llama_binary_name() -> &'static str {
     #[cfg(not(target_os = "windows"))]
     {
         "llama-server"
+    }
+}
+
+pub const WHISPER_TURBO_HF_REPO: &str = "ggerganov/whisper.cpp";
+pub const WHISPER_TURBO_MODEL_FILENAME: &str = "ggml-large-v3-turbo-q5_0.bin";
+pub const WHISPER_TURBO_MODEL_MB: f64 = 547.4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Qwen3AsrFileSpec {
+    pub rel_path: &'static str,
+    pub modelscope_path: &'static str,
+    pub size_mb: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Qwen3AsrModelSpec {
+    pub variant: &'static str,
+    pub dir_name: &'static str,
+    pub display_name: &'static str,
+    pub modelscope_repo: &'static str,
+    pub hf_repo: &'static str,
+    pub total_mb: f64,
+    pub max_total_len: i32,
+    pub max_new_tokens: i32,
+    pub files: &'static [Qwen3AsrFileSpec],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen3AsrDownloadProgress {
+    pub variant: String,
+    pub percent: f64,
+    pub downloaded_mb: f64,
+    pub total_mb: f64,
+    pub speed_mb_s: f64,
+    pub detail: String,
+    pub finished: bool,
+    pub failed: bool,
+    pub error_message: Option<String>,
+}
+
+const QWEN3_ASR_06B_FILES: &[Qwen3AsrFileSpec] = &[
+    Qwen3AsrFileSpec { rel_path: "conv_frontend.onnx", modelscope_path: "model_0.6B/conv_frontend.onnx", size_mb: 42.1 },
+    Qwen3AsrFileSpec { rel_path: "encoder.int8.onnx", modelscope_path: "model_0.6B/encoder.int8.onnx", size_mb: 174.0 },
+    Qwen3AsrFileSpec { rel_path: "decoder.int8.onnx", modelscope_path: "model_0.6B/decoder.int8.onnx", size_mb: 720.9 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/vocab.json", modelscope_path: "tokenizer/vocab.json", size_mb: 2.6 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/merges.txt", modelscope_path: "tokenizer/merges.txt", size_mb: 1.6 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/tokenizer_config.json", modelscope_path: "tokenizer/tokenizer_config.json", size_mb: 0.02 },
+];
+
+const QWEN3_ASR_17B_FILES: &[Qwen3AsrFileSpec] = &[
+    Qwen3AsrFileSpec { rel_path: "conv_frontend.onnx", modelscope_path: "model_1.7B/conv_frontend.onnx", size_mb: 45.9 },
+    Qwen3AsrFileSpec { rel_path: "encoder.int8.onnx", modelscope_path: "model_1.7B/encoder.int8.onnx", size_mb: 299.7 },
+    Qwen3AsrFileSpec { rel_path: "decoder.int8.onnx", modelscope_path: "model_1.7B/decoder.int8.onnx", size_mb: 1943.1 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/vocab.json", modelscope_path: "tokenizer/vocab.json", size_mb: 2.6 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/merges.txt", modelscope_path: "tokenizer/merges.txt", size_mb: 1.6 },
+    Qwen3AsrFileSpec { rel_path: "tokenizer/tokenizer_config.json", modelscope_path: "tokenizer/tokenizer_config.json", size_mb: 0.02 },
+];
+
+pub fn qwen3_asr_spec(variant: &str) -> Option<Qwen3AsrModelSpec> {
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "0.6b" | "06b" | "qwen3_asr_06b" => Some(Qwen3AsrModelSpec {
+            variant: "0.6b",
+            dir_name: "qwen3-asr-0.6b",
+            display_name: "Qwen3-ASR 0.6B (INT8)",
+            modelscope_repo: "zengshuishui/Qwen3-ASR-onnx",
+            hf_repo: "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+            total_mb: 941.2,
+            max_total_len: 512,
+            max_new_tokens: 128,
+            files: QWEN3_ASR_06B_FILES,
+        }),
+        "1.7b" | "17b" | "qwen3_asr_17b" => Some(Qwen3AsrModelSpec {
+            variant: "1.7b",
+            dir_name: "qwen3-asr-1.7b",
+            display_name: "Qwen3-ASR 1.7B (INT8)",
+            modelscope_repo: "zengshuishui/Qwen3-ASR-onnx",
+            hf_repo: "thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8",
+            total_mb: 2292.9,
+            max_total_len: 512,
+            max_new_tokens: 128,
+            files: QWEN3_ASR_17B_FILES,
+        }),
+        _ => None,
+    }
+}
+
+pub fn whisper_binary_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "whisper-server.exe"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "whisper-server"
+    }
+}
+
+pub fn whisper_windows_archive(use_cuda: bool) -> (&'static str, &'static str, f64) {
+    if use_cuda {
+        (
+            "whisper-bin-win-cuda-12.4.0-x64.zip",
+            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-win-cuda-12.4.0-x64.zip",
+            701.5,
+        )
+    } else {
+        (
+            "whisper-bin-x64.zip",
+            "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
+            8.7,
+        )
     }
 }
 
@@ -271,6 +387,9 @@ pub fn detect_snapdragon_chipset(
 
 pub fn are_configured_assets_ready(cfg: &AppConfig) -> bool {
     let asr_ok = asr::check_asr_models(&cfg.asr_model_dir).ready;
+    if cfg.engine_source == EngineSource::Cloud {
+        return asr_ok && !cfg.cloud_api.api_key.trim().is_empty();
+    }
     if cfg.llm_backend == LlmBackend::QnnNpu {
         let bin_ok = resolve_workspace_or_exe_path(&cfg.llm_binary_path).is_file()
             || find_geniex_binary().is_some();
@@ -645,6 +764,47 @@ pub fn build_hf_urls(
     }
 }
 
+/// Build ordered candidate download URLs for Qwen3-ASR model weights.
+/// China mainland (`CnMirror`) prefers ModelScope (`www.modelscope.cn`) directly
+/// to avoid `hf-mirror.com` HTTP 308 redirects back to `huggingface.co`.
+pub fn build_qwen3_file_urls(
+    mirror: DownloadMirror,
+    custom_base: &str,
+    spec: &Qwen3AsrModelSpec,
+    fspec: &Qwen3AsrFileSpec,
+) -> Vec<String> {
+    let ms_url = format!(
+        "https://www.modelscope.cn/models/{}/resolve/master/{}",
+        spec.modelscope_repo, fspec.modelscope_path
+    );
+    let hf_mirror_url = format!(
+        "https://hf-mirror.com/{}/resolve/main/{}",
+        spec.hf_repo, fspec.rel_path
+    );
+    let hf_official_url = format!(
+        "https://huggingface.co/{}/resolve/main/{}",
+        spec.hf_repo, fspec.rel_path
+    );
+    match mirror {
+        DownloadMirror::CnMirror => vec![ms_url, hf_mirror_url, hf_official_url],
+        DownloadMirror::GithubOfficial => vec![hf_official_url, ms_url, hf_mirror_url],
+        DownloadMirror::Custom => {
+            let trimmed = custom_base.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                vec![ms_url, hf_mirror_url, hf_official_url]
+            } else {
+                vec![
+                    format!("{trimmed}/{}", fspec.rel_path),
+                    format!("{trimmed}/{}", fspec.modelscope_path),
+                    ms_url,
+                    hf_official_url,
+                ]
+            }
+        }
+        DownloadMirror::LocalOffline => Vec::new(),
+    }
+}
+
 pub fn build_github_urls(
     mirror: DownloadMirror,
     custom_base: &str,
@@ -1004,6 +1164,53 @@ pub fn flatten_llama_dir(src_dir: &Path, dest_dir: &Path) -> Result<(), String> 
     Ok(())
 }
 
+pub fn flatten_whisper_dir(src_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir).map_err(|e| format!("创建 Whisper 目标目录失败: {e}"))?;
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let is_symlink = meta.file_type().is_symlink();
+            if is_dir {
+                stack.push(path);
+            } else if meta.is_file() || is_symlink {
+                let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let keep = fname == "whisper-server"
+                    || fname == "whisper-server.exe"
+                    || fname == "whisper-cli"
+                    || fname == "whisper-cli.exe"
+                    || fname.ends_with(".dylib")
+                    || fname.ends_with(".metal")
+                    || fname.ends_with(".dll")
+                    || fname.ends_with(".so");
+                if keep {
+                    let target = dest_dir.join(fname);
+                    if fs::symlink_metadata(&target).is_ok() {
+                        let _ = fs::remove_file(&target);
+                    }
+                    if fs::rename(&path, &target).is_err() {
+                        fs::copy(&path, &target)
+                            .map_err(|e| format!("复制文件 {fname} 失败: {e}"))?;
+                        let _ = fs::remove_file(&path);
+                    }
+                    ensure_executable_bit(&target);
+                }
+            }
+        }
+    }
+
+    ensure_macos_dylib_symlinks(dest_dir);
+
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn move_matching_files_recursive(src_dir: &Path, dest_dir: &Path, names: &[&str]) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
@@ -1245,5 +1452,53 @@ mod tests {
             serde_json::to_string(&LlmBackend::QnnNpu).unwrap(),
             "\"qnn_npu\""
         );
+    }
+
+    #[test]
+    fn whisper_archive_and_flatten_dir_work() {
+        let cuda_arch = whisper_windows_archive(true);
+        assert_eq!(cuda_arch.0, "whisper-bin-win-cuda-12.4.0-x64.zip");
+        assert!(cuda_arch.1.contains("b5907"));
+        let cpu_arch = whisper_windows_archive(false);
+        assert_eq!(cpu_arch.0, "whisper-bin-x64.zip");
+
+        let base = std::env::temp_dir().join(format!("shion_type_whisper_flat_{}", std::process::id()));
+        let nested = base.join("src").join("Release");
+        let dest = base.join("dest");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("whisper-server.exe"), b"bin").unwrap();
+        fs::write(nested.join("ggml-cuda.dll"), b"dll").unwrap();
+        fs::write(nested.join("README.txt"), b"ignore").unwrap();
+
+        flatten_whisper_dir(&base.join("src"), &dest).unwrap();
+        assert!(dest.join("whisper-server.exe").is_file());
+        assert!(dest.join("ggml-cuda.dll").is_file());
+        assert!(!dest.join("README.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qwen3_asr_specs_and_hf_urls_are_valid() {
+        let s06 = qwen3_asr_spec("0.6b").unwrap();
+        assert_eq!(s06.dir_name, "qwen3-asr-0.6b");
+        assert_eq!(s06.files.len(), 6);
+        assert_eq!(s06.max_total_len, 512);
+        let u06_cn = build_qwen3_file_urls(DownloadMirror::CnMirror, "", &s06, &s06.files[0]);
+        assert!(u06_cn[0].starts_with("https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_0.6B/"));
+        let u06_gh = build_qwen3_file_urls(DownloadMirror::GithubOfficial, "", &s06, &s06.files[0]);
+        assert!(u06_gh[0].starts_with("https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main/"));
+
+        let s17 = qwen3_asr_spec("qwen3_asr_17b").unwrap();
+        assert_eq!(s17.variant, "1.7b");
+        assert_eq!(s17.dir_name, "qwen3-asr-1.7b");
+        assert_eq!(s17.files.len(), 6);
+        assert_eq!(s17.max_total_len, 512);
+        let u17_cn = build_qwen3_file_urls(DownloadMirror::CnMirror, "", &s17, &s17.files[2]);
+        assert_eq!(
+            u17_cn[0],
+            "https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_1.7B/decoder.int8.onnx"
+        );
+        assert!(qwen3_asr_spec("unknown").is_none());
     }
 }

@@ -3,6 +3,7 @@ export type InputMode = "quick" | "review";
 export type AppPhase = "idle" | "listening" | "polishing" | "reviewing";
 
 export type PolishTemplate =
+  | "auto"
   | "quick_clean"
   | "detailed_proofread"
   | "meeting_minutes"
@@ -21,6 +22,93 @@ export type LlmBackend = "cuda" | "metal" | "qnn_npu" | "opencl" | "vulkan" | "c
 export type DownloadMirror = "cn_mirror" | "github_official" | "custom" | "local_offline";
 export type UiLanguage = "auto" | "zh" | "en";
 export type ResolvedLanguage = "zh" | "en";
+export type OverlayStyle = "shion" | "minimal";
+export type EngineSource = "local" | "cloud";
+export type RecordScope = "local" | "cloud";
+export type AsrEngineMode =
+  | "sense_voice"
+  | "whisper_turbo"
+  | "qwen3_asr_06b"
+  | "qwen3_asr_17b";
+export type CloudApiFormat = "auto" | "openai" | "anthropic";
+
+export interface CloudApiConfig {
+  provider_name: string;
+  api_format: CloudApiFormat;
+  base_url: string;
+  model: string;
+  api_key: string;
+  fallback_to_local: boolean;
+}
+
+export interface SystemPromptConfig {
+  quick_clean: string;
+  longform: string;
+  meeting_minutes: string;
+  history_projects: string;
+}
+
+export interface DetectedCloudEndpoint {
+  provider_name: string;
+  resolved_format: Exclude<CloudApiFormat, "auto"> | "auto";
+  base_url: string;
+  model: string;
+  endpoint_preview: string;
+}
+
+export type MeetingMode = "offline_mic" | "online_dual";
+export type MeetingStatus =
+  | "idle"
+  | "recording"
+  | "downloading_models"
+  | "diarizing"
+  | "transcribing"
+  | "summarizing"
+  | "completed"
+  | "error";
+
+export interface MeetingUtterance {
+  id: number;
+  start_sec: number;
+  end_sec: number;
+  speaker_id: string;
+  speaker_label: string;
+  text: string;
+}
+
+export interface MeetingRecord {
+  id: string;
+  title: string;
+  mode: MeetingMode;
+  created_at: string;
+  duration_sec: number;
+  speaker_count: number;
+  utterances: MeetingUtterance[];
+  summary_markdown: string;
+  markdown_path: string;
+}
+
+export interface MeetingRecordSummary {
+  id: string;
+  title: string;
+  mode: MeetingMode;
+  created_at: string;
+  duration_sec: number;
+  speaker_count: number;
+  markdown_path: string;
+}
+
+export interface MeetingLiveState {
+  status: MeetingStatus;
+  mode: MeetingMode | null;
+  session_id: string | null;
+  elapsed_sec: number;
+  progress_percent: number;
+  progress_detail: string;
+  live_preview: string;
+  current_record: MeetingRecord | null;
+  error_message: string | null;
+}
 
 export interface HotkeyBinding {
   modifiers: string[];
@@ -35,6 +123,7 @@ export interface VoiceSnippet {
 
 export interface AppConfig {
   mode: InputMode;
+  polish_template?: PolishTemplate;
   llm_base_url: string;
   llm_model: string;
   llm_binary_path: string;
@@ -49,12 +138,16 @@ export interface AppConfig {
   hold_hotkey_enabled: boolean;
   quick_hotkey: HotkeyBinding | null;
   review_hotkey: HotkeyBinding | null;
+  meeting_hotkeys_enabled: boolean;
+  meeting_offline_hotkey: HotkeyBinding | null;
+  meeting_online_hotkey: HotkeyBinding | null;
   punctuation_style: PunctuationStyle;
   use_unicode_typing: boolean;
   inline_override_experimental: boolean;
   hotwords: string[];
   snippets: VoiceSnippet[];
   smart_calc_enabled: boolean;
+  smart_voice_commands_enabled?: boolean;
   weather_enabled: boolean;
   weather_city: string;
   setup_completed: boolean;
@@ -64,6 +157,18 @@ export interface AppConfig {
   download_mirror: DownloadMirror;
   custom_mirror_base: string;
   ui_language: UiLanguage;
+  overlay_style: OverlayStyle;
+  engine_source?: EngineSource;
+  cloud_api?: CloudApiConfig;
+  cloud_privacy_acknowledged?: boolean;
+  cloud_hotwords_authorized?: boolean;
+  system_prompts?: SystemPromptConfig;
+  asr_engine_mode?: AsrEngineMode;
+  whisper_binary_path?: string;
+  whisper_model_path?: string;
+  whisper_server_url?: string;
+  auto_start_on_login?: boolean;
+  hotkey_wake_daemon_enabled?: boolean;
   selected_mic: string | null;
 }
 
@@ -87,10 +192,13 @@ export interface AppSnapshot {
   llm_server_running: boolean;
   llm_ready: boolean;
   asr_loaded: boolean;
+  whisper_server_running?: boolean;
+  whisper_ready?: boolean;
   today_log_path: string;
   context_preview: string;
   weather_preview: string | null;
   setup_required: boolean;
+  meeting: MeetingLiveState;
 }
 
 export interface AudioDeviceInfo {
@@ -119,9 +227,49 @@ export interface AsrModelStatus {
   encoder_present: boolean;
   decoder_present: boolean;
   sense_voice_present: boolean;
+  qwen3_06b_present?: boolean;
+  qwen3_17b_present?: boolean;
+  qwen3_06b_dir?: string;
+  qwen3_17b_dir?: string;
   active_engine_label: string;
   found_files: string[];
   message: string;
+}
+
+export interface Qwen3AsrDownloadProgress {
+  variant: string;
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+  speed_mb_s: number;
+  detail: string;
+  finished: boolean;
+  failed: boolean;
+  error_message: string | null;
+}
+
+export interface WhisperStatus {
+  installed: boolean;
+  binary_present: boolean;
+  model_present: boolean;
+  binary_path: string;
+  model_path: string;
+  cuda_ready: boolean;
+  server_running: boolean;
+  server_reachable: boolean;
+  message: string;
+}
+
+export interface WhisperDownloadProgress {
+  stage: string;
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+  speed_mb_s: number;
+  detail: string;
+  finished: boolean;
+  failed: boolean;
+  error_message: string | null;
 }
 
 export interface PolishResult {
@@ -170,6 +318,8 @@ export interface SetupRequest {
   backend: LlmBackend;
   mirror: DownloadMirror;
   custom_mirror_base: string;
+  engine_source?: EngineSource;
+  cloud_api?: CloudApiConfig;
 }
 
 export type SetupStepStatus = "pending" | "active" | "done" | "error";
@@ -197,4 +347,72 @@ export interface SetupProgressEvent {
 export interface MacosPermissionStatus {
   is_macos: boolean;
   accessibility_trusted: boolean;
+}
+
+export interface VaultStatus {
+  initialized: boolean;
+  unlocked: boolean;
+  locked_out_sec: number;
+  failed_attempts: number;
+}
+
+export interface StoredLogEntry {
+  id: string;
+  date: string;
+  time: string;
+  mode_label: string;
+  template_label: string;
+  model: string;
+  duration_ms: number | null;
+  raw_text: string;
+  polished_text: string;
+  delivery_status: string;
+}
+
+export interface ProjectActionItem {
+  detail: string;
+  timestamps: string[];
+}
+
+export interface ProjectHighlight {
+  name: string;
+  summary: string;
+  actions: ProjectActionItem[];
+}
+
+export interface MiscHighlight {
+  detail: string;
+  timestamps: string[];
+}
+
+export interface DailyProjectSummary {
+  date: string;
+  source_entry_count: number;
+  source_fingerprint: string;
+  generated_at: string;
+  keywords: string[];
+  overview: string;
+  projects: ProjectHighlight[];
+  misc_items: MiscHighlight[];
+}
+
+export interface TimelineDayNode {
+  date: string;
+  entry_count: number;
+  summarized: boolean;
+  keywords: string[];
+  overview: string;
+  project_count: number;
+}
+
+export interface DayReviewDetail {
+  date: string;
+  summary: DailyProjectSummary | null;
+  entries: StoredLogEntry[];
+}
+
+export interface HistoryWorkerStatus {
+  state: string;
+  active_date: string | null;
+  message: string;
 }

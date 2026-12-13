@@ -1,8 +1,95 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AsrEngineMode {
+    #[default]
+    SenseVoice,
+    WhisperTurbo,
+    #[serde(rename = "qwen3_asr_06b")]
+    Qwen3Asr06B,
+    #[serde(rename = "qwen3_asr_17b")]
+    Qwen3Asr17B,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineSource {
+    #[default]
+    Local,
+    Cloud,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordScope {
+    #[default]
+    Local,
+    Cloud,
+}
+
+impl RecordScope {
+    pub fn from_engine_source(src: EngineSource) -> Self {
+        match src {
+            EngineSource::Local => Self::Local,
+            EngineSource::Cloud => Self::Cloud,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudApiFormat {
+    #[default]
+    Auto,
+    Openai,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CloudApiConfig {
+    pub provider_name: String,
+    pub api_format: CloudApiFormat,
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub fallback_to_local: bool,
+}
+
+impl Default for CloudApiConfig {
+    fn default() -> Self {
+        Self {
+            provider_name: "DeepSeek".to_string(),
+            api_format: CloudApiFormat::Auto,
+            base_url: "https://api.deepseek.com".to_string(),
+            model: "deepseek-chat".to_string(),
+            api_key: String::new(),
+            fallback_to_local: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SystemPromptConfig {
+    pub quick_clean: String,
+    pub longform: String,
+    pub meeting_minutes: String,
+    pub history_projects: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayStyle {
+    #[default]
+    Shion,
+    Minimal,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,6 +122,7 @@ impl Default for AppPhase {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PolishTemplate {
+    Auto,
     QuickClean,
     DetailedProofread,
     MeetingMinutes,
@@ -43,7 +131,7 @@ pub enum PolishTemplate {
 
 impl Default for PolishTemplate {
     fn default() -> Self {
-        Self::QuickClean
+        Self::Auto
     }
 }
 
@@ -167,6 +255,71 @@ pub struct HotkeyRuntimeConfig {
     pub toggle_enabled: bool,
     pub toggle_binding: Option<HotkeyBinding>,
     pub review_binding: Option<HotkeyBinding>,
+    pub meeting_enabled: bool,
+    pub meeting_offline_binding: Option<HotkeyBinding>,
+    pub meeting_online_binding: Option<HotkeyBinding>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingMode {
+    OfflineMic,
+    OnlineDual,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MeetingStatus {
+    Idle,
+    Recording,
+    DownloadingModels,
+    Diarizing,
+    Transcribing,
+    Summarizing,
+    Completed,
+    Error,
+}
+
+impl Default for MeetingStatus {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeetingUtterance {
+    pub id: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub speaker_id: String,
+    pub speaker_label: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MeetingRecord {
+    pub id: String,
+    pub title: String,
+    pub mode: MeetingMode,
+    pub created_at: String,
+    pub duration_sec: u64,
+    pub speaker_count: usize,
+    pub utterances: Vec<MeetingUtterance>,
+    pub summary_markdown: String,
+    pub markdown_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MeetingLiveState {
+    pub status: MeetingStatus,
+    pub mode: Option<MeetingMode>,
+    pub session_id: Option<String>,
+    pub elapsed_sec: u64,
+    pub progress_percent: f64,
+    pub progress_detail: String,
+    pub live_preview: String,
+    pub current_record: Option<MeetingRecord>,
+    pub error_message: Option<String>,
 }
 
 fn default_quick_hotkey() -> Option<HotkeyBinding> {
@@ -187,6 +340,20 @@ fn default_review_hotkey() -> Option<HotkeyBinding> {
     Some(HotkeyBinding {
         modifiers: vec!["Alt".to_string(), "Shift".to_string()],
         key: "Space".to_string(),
+    })
+}
+
+fn default_meeting_offline_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding {
+        modifiers: vec!["Alt".to_string()],
+        key: "Digit1".to_string(),
+    })
+}
+
+fn default_meeting_online_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding {
+        modifiers: vec!["Alt".to_string()],
+        key: "Digit2".to_string(),
     })
 }
 
@@ -221,9 +388,15 @@ fn default_ui_language() -> String {
     "auto".to_string()
 }
 
+fn default_whisper_server_url() -> String {
+    "http://127.0.0.1:18082".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub mode: InputMode,
+    #[serde(default)]
+    pub polish_template: PolishTemplate,
     pub llm_base_url: String,
     pub llm_model: String,
     #[serde(default = "default_llm_binary_path")]
@@ -248,17 +421,25 @@ pub struct AppConfig {
     pub quick_hotkey: Option<HotkeyBinding>,
     #[serde(default = "default_review_hotkey")]
     pub review_hotkey: Option<HotkeyBinding>,
+    #[serde(default = "default_true")]
+    pub meeting_hotkeys_enabled: bool,
+    #[serde(default = "default_meeting_offline_hotkey")]
+    pub meeting_offline_hotkey: Option<HotkeyBinding>,
+    #[serde(default = "default_meeting_online_hotkey")]
+    pub meeting_online_hotkey: Option<HotkeyBinding>,
     #[serde(default)]
     pub punctuation_style: PunctuationStyle,
     #[serde(default = "default_use_unicode_typing")]
     pub use_unicode_typing: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub inline_override_experimental: bool,
     pub hotwords: Vec<String>,
     #[serde(default)]
     pub snippets: Vec<VoiceSnippet>,
     #[serde(default = "default_true")]
     pub smart_calc_enabled: bool,
+    #[serde(default = "default_true")]
+    pub smart_voice_commands_enabled: bool,
     #[serde(default)]
     pub weather_enabled: bool,
     #[serde(default)]
@@ -277,6 +458,30 @@ pub struct AppConfig {
     pub custom_mirror_base: String,
     #[serde(default = "default_ui_language")]
     pub ui_language: String,
+    #[serde(default)]
+    pub overlay_style: OverlayStyle,
+    #[serde(default)]
+    pub engine_source: EngineSource,
+    #[serde(default)]
+    pub cloud_api: CloudApiConfig,
+    #[serde(default)]
+    pub cloud_privacy_acknowledged: bool,
+    #[serde(default)]
+    pub cloud_hotwords_authorized: bool,
+    #[serde(default)]
+    pub system_prompts: SystemPromptConfig,
+    #[serde(default)]
+    pub asr_engine_mode: AsrEngineMode,
+    #[serde(default)]
+    pub whisper_binary_path: String,
+    #[serde(default)]
+    pub whisper_model_path: String,
+    #[serde(default = "default_whisper_server_url")]
+    pub whisper_server_url: String,
+    #[serde(default = "default_true")]
+    pub auto_start_on_login: bool,
+    #[serde(default = "default_true")]
+    pub hotkey_wake_daemon_enabled: bool,
     pub selected_mic: Option<String>,
 }
 
@@ -289,6 +494,9 @@ impl AppConfig {
             toggle_enabled: self.toggle_hotkey_enabled,
             toggle_binding: self.toggle_hotkey.clone(),
             review_binding: self.review_hotkey.clone(),
+            meeting_enabled: self.meeting_hotkeys_enabled,
+            meeting_offline_binding: self.meeting_offline_hotkey.clone(),
+            meeting_online_binding: self.meeting_online_hotkey.clone(),
         }
     }
 }
@@ -297,6 +505,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             mode: InputMode::Quick,
+            polish_template: PolishTemplate::Auto,
             llm_base_url: "http://127.0.0.1:18080".to_string(),
             llm_model: "Qwen3.5-4B".to_string(),
             llm_binary_path: default_llm_binary_path(),
@@ -311,12 +520,16 @@ impl Default for AppConfig {
             hold_hotkey_enabled: true,
             quick_hotkey: default_quick_hotkey(),
             review_hotkey: default_review_hotkey(),
+            meeting_hotkeys_enabled: true,
+            meeting_offline_hotkey: default_meeting_offline_hotkey(),
+            meeting_online_hotkey: default_meeting_online_hotkey(),
             punctuation_style: PunctuationStyle::Smart,
             use_unicode_typing: default_use_unicode_typing(),
-            inline_override_experimental: false,
+            inline_override_experimental: true,
             hotwords: Vec::new(),
             snippets: Vec::new(),
             smart_calc_enabled: true,
+            smart_voice_commands_enabled: true,
             weather_enabled: false,
             weather_city: String::new(),
             setup_completed: false,
@@ -326,6 +539,18 @@ impl Default for AppConfig {
             download_mirror: DownloadMirror::CnMirror,
             custom_mirror_base: String::new(),
             ui_language: default_ui_language(),
+            overlay_style: OverlayStyle::Shion,
+            engine_source: EngineSource::Local,
+            cloud_api: CloudApiConfig::default(),
+            cloud_privacy_acknowledged: false,
+            cloud_hotwords_authorized: false,
+            system_prompts: SystemPromptConfig::default(),
+            asr_engine_mode: AsrEngineMode::SenseVoice,
+            whisper_binary_path: String::new(),
+            whisper_model_path: String::new(),
+            whisper_server_url: default_whisper_server_url(),
+            auto_start_on_login: true,
+            hotkey_wake_daemon_enabled: true,
             selected_mic: None,
         }
     }
@@ -353,10 +578,13 @@ pub struct AppSnapshot {
     pub llm_server_running: bool,
     pub llm_ready: bool,
     pub asr_loaded: bool,
+    pub whisper_server_running: bool,
+    pub whisper_ready: bool,
     pub today_log_path: String,
     pub context_preview: String,
     pub weather_preview: Option<String>,
     pub setup_required: bool,
+    pub meeting: MeetingLiveState,
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +592,7 @@ pub struct WorkerFinish {
     pub final_raw_text: String,
     pub typed_in_dialog: String,
     pub initial_hwnd: isize,
+    pub initial_app_context: Option<String>,
 }
 
 pub struct RuntimeState {
@@ -379,10 +608,13 @@ pub struct RuntimeState {
     pub llm_server_running: bool,
     pub llm_ready: bool,
     pub asr_loaded: bool,
+    pub whisper_server_running: bool,
+    pub whisper_ready: bool,
     pub today_log_path: String,
     pub context_preview: String,
     pub weather_preview: Option<String>,
     pub setup_required: bool,
+    pub meeting: MeetingLiveState,
 }
 
 impl RuntimeState {
@@ -400,10 +632,13 @@ impl RuntimeState {
             llm_server_running: false,
             llm_ready: false,
             asr_loaded: false,
+            whisper_server_running: false,
+            whisper_ready: false,
             today_log_path,
             context_preview: String::new(),
             weather_preview: None,
             setup_required,
+            meeting: MeetingLiveState::default(),
         }
     }
 
@@ -421,23 +656,44 @@ impl RuntimeState {
             llm_server_running: self.llm_server_running,
             llm_ready: self.llm_ready,
             asr_loaded: self.asr_loaded,
+            whisper_server_running: self.whisper_server_running,
+            whisper_ready: self.whisper_ready,
             today_log_path: self.today_log_path.clone(),
             context_preview: self.context_preview.clone(),
             weather_preview: self.weather_preview.clone(),
             setup_required: self.setup_required,
+            meeting: self.meeting.clone(),
         }
     }
+}
+
+pub fn epoch_ms_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TodayPlainBuffers {
+    pub local: (String, Vec<crate::vault::StoredLogEntry>),
+    pub cloud: (String, Vec<crate::vault::StoredLogEntry>),
 }
 
 pub struct AppState {
     pub runtime: Mutex<RuntimeState>,
     pub data_dir: PathBuf,
     pub logs_dir: PathBuf,
+    pub meetings_dir: PathBuf,
     pub recorder: Mutex<Option<crate::audio::AudioRecorder>>,
+    pub meeting_recorder: Mutex<Option<crate::meeting::MeetingRecorderHandle>>,
+    pub meeting_processing: Arc<AtomicBool>,
     pub llm_server: Mutex<Option<crate::llm_server::LlamaServerHandle>>,
+    pub whisper_server: Mutex<Option<crate::whisper_server::WhisperServerHandle>>,
     pub asr_engine: Mutex<Option<Arc<crate::asr::StreamingAsrEngine>>>,
+    pub asr_load_lock: Mutex<()>,
     pub asr_worker: Mutex<Option<std::thread::JoinHandle<WorkerFinish>>>,
-    pub recent_context: Mutex<(String, Option<Instant>)>,
+    pub recent_context: Mutex<(String, Option<Instant>, isize)>,
     pub hotkey_capture_mode: Arc<AtomicBool>,
     pub hotkey_config: Arc<RwLock<HotkeyRuntimeConfig>>,
     pub toggle_session_active: Arc<AtomicBool>,
@@ -445,6 +701,17 @@ pub struct AppState {
     pub weather_cache: Arc<RwLock<Option<WeatherSnapshot>>>,
     pub setup_cancel: Arc<AtomicBool>,
     pub setup_running: Arc<AtomicBool>,
+    pub whisper_download_cancel: Arc<AtomicBool>,
+    pub whisper_download_running: Arc<AtomicBool>,
+    pub qwen3_asr_download_cancel: Arc<AtomicBool>,
+    pub qwen3_asr_download_running: Arc<AtomicBool>,
+    pub vault: Mutex<crate::vault::VaultManager>,
+    pub today_plain_buffer: Mutex<TodayPlainBuffers>,
+    pub last_user_activity_epoch_ms: Arc<AtomicU64>,
+    pub idle_cancel_notify: Arc<tokio::sync::Notify>,
+    pub history_worker_status: Mutex<crate::history_projects::HistoryWorkerStatus>,
+    pub ui_ready: Arc<AtomicBool>,
+    pub overlay_seq: Arc<AtomicU64>,
 }
 
 impl AppState {
@@ -452,19 +719,26 @@ impl AppState {
         config: AppConfig,
         data_dir: PathBuf,
         logs_dir: PathBuf,
+        meetings_dir: PathBuf,
         today_log_path: String,
         setup_required: bool,
     ) -> Self {
         let hk_cfg = config.to_hotkey_runtime_config();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         Self {
             runtime: Mutex::new(RuntimeState::new(config, today_log_path, setup_required)),
             data_dir,
             logs_dir,
+            meetings_dir,
             recorder: Mutex::new(None),
+            meeting_recorder: Mutex::new(None),
+            meeting_processing: Arc::new(AtomicBool::new(false)),
             llm_server: Mutex::new(None),
+            whisper_server: Mutex::new(None),
             asr_engine: Mutex::new(None),
+            asr_load_lock: Mutex::new(()),
             asr_worker: Mutex::new(None),
-            recent_context: Mutex::new((String::new(), None)),
+            recent_context: Mutex::new((String::new(), None, 0)),
             hotkey_capture_mode: Arc::new(AtomicBool::new(false)),
             hotkey_config: Arc::new(RwLock::new(hk_cfg)),
             toggle_session_active: Arc::new(AtomicBool::new(false)),
@@ -472,6 +746,71 @@ impl AppState {
             weather_cache: Arc::new(RwLock::new(None)),
             setup_cancel: Arc::new(AtomicBool::new(false)),
             setup_running: Arc::new(AtomicBool::new(false)),
+            whisper_download_cancel: Arc::new(AtomicBool::new(false)),
+            whisper_download_running: Arc::new(AtomicBool::new(false)),
+            qwen3_asr_download_cancel: Arc::new(AtomicBool::new(false)),
+            qwen3_asr_download_running: Arc::new(AtomicBool::new(false)),
+            vault: Mutex::new(crate::vault::VaultManager::new()),
+            today_plain_buffer: Mutex::new(TodayPlainBuffers {
+                local: (today.clone(), Vec::new()),
+                cloud: (today, Vec::new()),
+            }),
+            last_user_activity_epoch_ms: Arc::new(AtomicU64::new(epoch_ms_now())),
+            idle_cancel_notify: Arc::new(tokio::sync::Notify::new()),
+            history_worker_status: Mutex::new(crate::history_projects::HistoryWorkerStatus::idle(
+                "等待空闲时段整理",
+            )),
+            ui_ready: Arc::new(AtomicBool::new(false)),
+            overlay_seq: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn mark_user_activity(&self) {
+        self.last_user_activity_epoch_ms
+            .store(epoch_ms_now(), std::sync::atomic::Ordering::SeqCst);
+        self.idle_cancel_notify.notify_waiters();
+    }
+
+    pub fn record_today_entry(&self, scope: RecordScope, entry: crate::vault::StoredLogEntry) {
+        if let Ok(mut bufs) = self.today_plain_buffer.lock() {
+            let slot = match scope {
+                RecordScope::Local => &mut bufs.local,
+                RecordScope::Cloud => &mut bufs.cloud,
+            };
+            if slot.0 != entry.date {
+                slot.0 = entry.date.clone();
+                slot.1.clear();
+            }
+            slot.1.push(entry);
+        }
+    }
+
+    pub fn clear_today_buffers(&self, today: &str) {
+        if let Ok(mut bufs) = self.today_plain_buffer.lock() {
+            bufs.local = (today.to_string(), Vec::new());
+            bufs.cloud = (today.to_string(), Vec::new());
+        }
+    }
+
+    pub fn snapshot_today_buffer(
+        &self,
+        scope: RecordScope,
+        date: &str,
+    ) -> Vec<crate::vault::StoredLogEntry> {
+        self.today_plain_buffer
+            .lock()
+            .ok()
+            .map(|bufs| {
+                let slot = match scope {
+                    RecordScope::Local => &bufs.local,
+                    RecordScope::Cloud => &bufs.cloud,
+                };
+                if slot.0 == date {
+                    slot.1.clone()
+                } else {
+                    Vec::new()
+                }
+            })
+            .unwrap_or_default()
     }
 }

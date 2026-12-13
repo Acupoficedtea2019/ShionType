@@ -1,32 +1,94 @@
 mod asr;
 mod audio;
 mod extensions;
+mod history_projects;
+mod hotwords;
 mod installer;
 mod llm;
 mod llm_server;
+mod meeting;
 mod platform;
 mod state;
 mod storage;
+mod vault;
+mod whisper_server;
 
 use asr::{AsrModelStatus, StreamingAsrEngine};
 use audio::{AudioDeviceInfo, AudioRecorder, AudioStopResult};
+use installer::Qwen3AsrDownloadProgress;
+use history_projects::{
+    DailyProjectSummary, DayReviewDetail, HistoryWorkerStatus, TimelineDayNode,
+};
 use llm::{LlmHealthStatus, PolishResult};
 use llm_server::LlamaServerHandle;
+use meeting::{MeetingRecordSummary, MeetingRecorderHandle};
 use platform::HotkeyAction;
 use state::{
-    AppConfig, AppPhase, AppSnapshot, AppState, DownloadMirror, DraftSegment, InputMode,
-    LlmBackend, PolishTemplate, PunctuationStyle, TriggerMode, WorkerFinish,
+    AppConfig, AppPhase, AppSnapshot, AppState, AsrEngineMode, CloudApiConfig, CloudApiFormat,
+    DownloadMirror, DraftSegment, EngineSource, InputMode, LlmBackend, MeetingLiveState,
+    MeetingMode, MeetingRecord, MeetingStatus, PolishTemplate, PunctuationStyle, RecordScope,
+    SystemPromptConfig, TriggerMode, WorkerFinish,
 };
+use whisper_server::{WhisperDownloadProgress, WhisperServerHandle, WhisperStatus};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use storage::{ConversionLogEntry, GlossaryImportResult, GlossaryImportTarget};
+use vault::VaultStatus;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupTrigger {
+    Hold,
+    Toggle,
+    Review,
+    MeetingOffline,
+    MeetingOnline,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StartupArgs {
+    hotkey_daemon: bool,
+    background: bool,
+    software_webview: bool,
+    initial_trigger: Option<StartupTrigger>,
+}
+
+impl StartupArgs {
+    fn parse<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut parsed = Self::default();
+        for arg in args {
+            let s = arg.as_ref().trim();
+            match s {
+                "--hotkey-daemon" => parsed.hotkey_daemon = true,
+                "--background" | "--autostart" => parsed.background = true,
+                "--software-webview" => parsed.software_webview = true,
+                _ if s.starts_with("--trigger=") => {
+                    let val = s.trim_start_matches("--trigger=").trim().to_ascii_lowercase();
+                    parsed.initial_trigger = match val.as_str() {
+                        "hold" => Some(StartupTrigger::Hold),
+                        "toggle" => Some(StartupTrigger::Toggle),
+                        "review" => Some(StartupTrigger::Review),
+                        "meeting_offline" => Some(StartupTrigger::MeetingOffline),
+                        "meeting_online" => Some(StartupTrigger::MeetingOnline),
+                        _ => parsed.initial_trigger,
+                    };
+                }
+                _ => {}
+            }
+        }
+        parsed
+    }
+}
 
 fn emit_snapshot(app: &AppHandle, state: &AppState) {
     if let Ok(guard) = state.runtime.lock() {
@@ -34,17 +96,66 @@ fn emit_snapshot(app: &AppHandle, state: &AppState) {
     }
 }
 
-fn show_overlay(app: &AppHandle) {
+fn show_overlay(app: &AppHandle) -> u64 {
+    let seq = app
+        .try_state::<AppState>()
+        .map(|st| st.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1)
+        .unwrap_or(0);
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = platform::configure_overlay_window(&win);
         let _ = win.show();
     }
+    seq
 }
 
 fn hide_overlay_win(app: &AppHandle) {
+    if let Some(st) = app.try_state::<AppState>() {
+        st.overlay_seq.fetch_add(1, Ordering::SeqCst);
+        let keep_for_meeting = st
+            .runtime
+            .lock()
+            .map(|rt| {
+                matches!(
+                    rt.meeting.status,
+                    MeetingStatus::Recording
+                        | MeetingStatus::DownloadingModels
+                        | MeetingStatus::Diarizing
+                        | MeetingStatus::Transcribing
+                        | MeetingStatus::Summarizing
+                )
+            })
+            .unwrap_or(false);
+        if keep_for_meeting {
+            return;
+        }
+    }
     if let Some(win) = app.get_webview_window("overlay") {
         let _ = win.hide();
     }
+}
+
+fn schedule_overlay_toast_hide(app: &AppHandle, payload: serde_json::Value, delay_ms: u64) {
+    let seq = show_overlay(app);
+    let _ = app.emit("overlay-toast", payload);
+    let app_hide = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let should_hide = app_hide
+            .try_state::<AppState>()
+            .map(|s| {
+                let same_seq = s.overlay_seq.load(Ordering::SeqCst) == seq;
+                let still_idle = s
+                    .runtime
+                    .lock()
+                    .map(|rt| rt.phase == AppPhase::Idle)
+                    .unwrap_or(false);
+                same_seq && still_idle
+            })
+            .unwrap_or(false);
+        if should_hide {
+            hide_overlay_win(&app_hide);
+        }
+    });
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -59,22 +170,34 @@ fn ensure_asr_loaded(
     app: &AppHandle,
     asr_dir: &str,
     asr_language: &str,
+    engine_mode: AsrEngineMode,
+    hotwords: &[String],
 ) -> Option<Arc<StreamingAsrEngine>> {
     let norm_lang = asr::normalize_asr_language(asr_language);
     let state = app.state::<AppState>();
     if let Ok(guard) = state.asr_engine.lock() {
         if let Some(ref existing) = *guard {
-            if existing.language == norm_lang {
+            if existing.language == norm_lang && existing.engine_mode == engine_mode {
                 return Some(Arc::clone(existing));
             }
         }
     }
 
-    if !asr::check_asr_models(asr_dir).ready {
+    let _load_guard = state.asr_load_lock.lock().ok()?;
+    if let Ok(guard) = state.asr_engine.lock() {
+        if let Some(ref existing) = *guard {
+            if existing.language == norm_lang && existing.engine_mode == engine_mode {
+                return Some(Arc::clone(existing));
+            }
+        }
+    }
+
+    if !asr::check_asr_models_for_mode(asr_dir, engine_mode).ready {
         return None;
     }
 
-    match StreamingAsrEngine::load(asr_dir, norm_lang) {
+    let hw_csv = asr::build_qwen3_hotwords_csv(hotwords);
+    match StreamingAsrEngine::load_for_mode(asr_dir, norm_lang, engine_mode, &hw_csv) {
         Ok(engine) => {
             let arc = Arc::new(engine);
             if let Ok(mut guard) = state.asr_engine.lock() {
@@ -118,33 +241,43 @@ fn trailing_chars(text: &str, max_chars: usize) -> String {
     text.chars().skip(count - max_chars).collect()
 }
 
-const CONTEXT_TTL_SECS: u64 = 180;
-const CONTEXT_MAX_CHARS: usize = 100;
+const CONTEXT_TTL_SECS: u64 = 45;
+const CONTEXT_MAX_CHARS: usize = 60;
+const CONTEXT_SKIP_RAW_CHARS: usize = 45;
 
-fn read_valid_context(state: &AppState) -> String {
+fn read_valid_context(state: &AppState, current_hwnd: isize, raw_char_count: usize) -> String {
+    if raw_char_count >= CONTEXT_SKIP_RAW_CHARS {
+        return String::new();
+    }
     if let Ok(mut guard) = state.recent_context.lock() {
-        let (ref mut text, ref mut updated_at) = *guard;
+        let (ref mut text, ref mut updated_at, ref mut stored_hwnd) = *guard;
         if let Some(ts) = *updated_at {
             if ts.elapsed().as_secs() > CONTEXT_TTL_SECS {
                 text.clear();
                 *updated_at = None;
+                *stored_hwnd = 0;
             }
+        }
+        if current_hwnd != 0 && *stored_hwnd != 0 && current_hwnd != *stored_hwnd {
+            return String::new();
         }
         return text.clone();
     }
     String::new()
 }
 
-fn push_valid_context(state: &AppState, cleaned: &str) -> String {
+fn push_valid_context(state: &AppState, cleaned: &str, hwnd: isize) -> String {
     if cleaned.trim().is_empty() {
-        return read_valid_context(state);
+        return read_valid_context(state, hwnd, 0);
     }
     if let Ok(mut guard) = state.recent_context.lock() {
-        let (ref mut text, ref mut updated_at) = *guard;
-        if let Some(ts) = *updated_at {
-            if ts.elapsed().as_secs() > CONTEXT_TTL_SECS {
-                text.clear();
-            }
+        let (ref mut text, ref mut updated_at, ref mut stored_hwnd) = *guard;
+        let expired = updated_at
+            .map(|ts| ts.elapsed().as_secs() > CONTEXT_TTL_SECS)
+            .unwrap_or(false);
+        let hwnd_switched = hwnd != 0 && *stored_hwnd != 0 && *stored_hwnd != hwnd;
+        if expired || hwnd_switched {
+            text.clear();
         }
         if !text.is_empty() {
             text.push(' ');
@@ -152,6 +285,11 @@ fn push_valid_context(state: &AppState, cleaned: &str) -> String {
         text.push_str(cleaned.trim());
         *text = trailing_chars(text, CONTEXT_MAX_CHARS);
         *updated_at = Some(Instant::now());
+        if hwnd != 0 {
+            *stored_hwnd = hwnd;
+        } else if hwnd_switched {
+            *stored_hwnd = 0;
+        }
         return text.clone();
     }
     String::new()
@@ -162,6 +300,7 @@ async fn commit_quick_segment(
     raw_text: String,
     typed_in_dialog: String,
     initial_hwnd: isize,
+    app_context: Option<String>,
     inline_override: bool,
     mode_label: &str,
     finish_session: bool,
@@ -173,8 +312,18 @@ async fn commit_quick_segment(
         if inline_override && !typed_in_dialog.is_empty() {
             let typed = typed_in_dialog.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
-                if initial_hwnd == 0 || platform::get_foreground_hwnd() == initial_hwnd {
-                    let _ = platform::send_backspaces(typed.chars().count());
+                if (initial_hwnd == 0 || platform::get_foreground_hwnd() == initial_hwnd)
+                    && !platform::is_cursor_disturbed()
+                {
+                    let count = typed.chars().count();
+                    if !platform::is_foreground_terminal()
+                        && platform::select_left_chars(count).is_ok()
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        let _ = platform::send_backspaces(1);
+                    } else {
+                        let _ = platform::send_backspaces(count);
+                    }
                 }
             })
             .await;
@@ -191,12 +340,14 @@ async fn commit_quick_segment(
     }
 
     let (
-        base_url,
-        model,
+        endpoint,
+        system_prompts,
         hotwords,
         snippets,
         punctuation_style,
+        configured_template,
         smart_calc_enabled,
+        smart_voice_commands_enabled,
         weather_enabled,
         use_unicode,
         delay_ms,
@@ -205,26 +356,41 @@ async fn commit_quick_segment(
     ) = {
         let mut rt = match state.runtime.lock() {
             Ok(g) => g,
-            Err(_) => return,
+            Err(_) => {
+                if finish_session {
+                    hide_overlay_win(&app);
+                }
+                return;
+            }
         };
         if finish_session {
             rt.phase = AppPhase::Polishing;
             rt.partial_text = raw_trimmed.clone();
         }
+        let ep = llm::resolve_active_endpoint(&rt.config);
+        let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
         (
-            rt.config.llm_base_url.clone(),
-            rt.config.llm_model.clone(),
-            rt.config.hotwords.clone(),
+            ep,
+            rt.config.system_prompts.clone(),
+            llm_hw,
             rt.config.snippets.clone(),
             rt.config.punctuation_style,
+            rt.config.polish_template,
             rt.config.smart_calc_enabled,
+            rt.config.smart_voice_commands_enabled,
             rt.config.weather_enabled,
             rt.config.use_unicode_typing,
             rt.config.paste_restore_delay_ms,
             state.logs_dir.clone(),
-            read_valid_context(&state),
+            read_valid_context(&state, initial_hwnd, raw_trimmed.chars().count()),
         )
     };
+    let model = endpoint.model.clone();
+    let log_scope = RecordScope::from_engine_source(if endpoint.is_cloud {
+        EngineSource::Cloud
+    } else {
+        EngineSource::Local
+    });
     let weather_snap = state.weather_cache.read().ok().and_then(|g| g.clone());
     if finish_session {
         emit_snapshot(&app, &state);
@@ -247,7 +413,15 @@ async fn commit_quick_segment(
         Err(String),
     }
 
-    let outcome = if let Some(expanded) = llm::apply_voice_snippets(&raw_trimmed, &snippets) {
+    let pre_corrected =
+        hotwords::apply_pinyin_hotwords_with_context(&raw_trimmed, &hotwords, app_context.as_deref());
+    let prompt_active = !system_prompts.quick_clean.trim().is_empty();
+    let effective_template =
+        llm::resolve_effective_template(configured_template, &pre_corrected, app_context.as_deref());
+
+    let outcome = if let Some(expanded) = llm::apply_voice_snippets(&raw_trimmed, &snippets)
+        .or_else(|| llm::apply_voice_snippets(&pre_corrected, &snippets))
+    {
         let rendered = extensions::expand_dynamic_variables(&expanded, weather_snap.as_ref());
         SegmentOutcome::Ok {
             cleaned: rendered,
@@ -258,6 +432,13 @@ async fn commit_quick_segment(
         }
     } else if let Some((dyn_text, dyn_label)) =
         extensions::try_builtin_dynamic_command(&raw_trimmed, weather_enabled, weather_snap.as_ref())
+            .or_else(|| {
+                extensions::try_builtin_dynamic_command(
+                    &pre_corrected,
+                    weather_enabled,
+                    weather_snap.as_ref(),
+                )
+            })
     {
         SegmentOutcome::Ok {
             cleaned: dyn_text,
@@ -268,6 +449,7 @@ async fn commit_quick_segment(
         }
     } else if let Some(calc_result) = if smart_calc_enabled {
         extensions::try_evaluate_trailing_calc(&raw_trimmed)
+            .or_else(|| extensions::try_evaluate_trailing_calc(&pre_corrected))
     } else {
         None
     } {
@@ -278,23 +460,68 @@ async fn commit_quick_segment(
             template_label: "算式补全".to_string(),
             snippet_used: true,
         }
-    } else if punctuation_style == PunctuationStyle::RawNoPunct {
+    } else if let Some(transform_cmd) = if smart_voice_commands_enabled {
+        extensions::try_parse_voice_transform_command(&pre_corrected)
+            .or_else(|| extensions::try_parse_voice_transform_command(&raw_trimmed))
+    } else {
+        None
+    } {
+        match llm::apply_voice_transform_via_endpoint(
+            &endpoint,
+            &transform_cmd,
+            &hotwords,
+            app_context.as_deref(),
+        )
+        .await
+        {
+            Ok(res) => SegmentOutcome::Ok {
+                cleaned: res.cleaned_text,
+                duration_ms: Some(res.duration_ms),
+                model_used: res.model,
+                template_label: transform_cmd.label,
+                snippet_used: true,
+            },
+            Err(err) => SegmentOutcome::Err(err),
+        }
+    } else if punctuation_style == PunctuationStyle::RawNoPunct
+        && effective_template == PolishTemplate::QuickClean
+    {
         SegmentOutcome::Ok {
-            cleaned: llm::strip_all_punctuation(&raw_trimmed),
+            cleaned: llm::strip_all_punctuation(&pre_corrected),
             duration_ms: Some(0),
             model_used: "SenseVoice-Small (直出)".to_string(),
             template_label: llm::punctuation_style_label(PunctuationStyle::RawNoPunct).to_string(),
             snippet_used: false,
         }
+    } else if let Some(fast_cleaned) =
+        if !prompt_active && effective_template == PolishTemplate::QuickClean {
+            llm::try_fast_path_quick_clean_with_context(
+                &pre_corrected,
+                punctuation_style,
+                prev_ctx,
+                app_context.as_deref(),
+            )
+        } else {
+            None
+        }
+    {
+        SegmentOutcome::Ok {
+            cleaned: fast_cleaned,
+            duration_ms: Some(0),
+            model_used: "极速零模型直出 (<1ms)".to_string(),
+            template_label: "零延迟快路径".to_string(),
+            snippet_used: false,
+        }
     } else {
-        match llm::polish_text_with_style(
-            &base_url,
-            &model,
-            PolishTemplate::QuickClean,
+        match llm::polish_text_via_endpoint(
+            &endpoint,
+            effective_template,
             punctuation_style,
             &hotwords,
             prev_ctx,
-            &raw_trimmed,
+            app_context.as_deref(),
+            &pre_corrected,
+            &system_prompts,
         )
         .await
         {
@@ -334,11 +561,16 @@ async fn commit_quick_segment(
                         snippet_used: true,
                     }
                 } else {
+                    let t_label = if effective_template == PolishTemplate::QuickClean {
+                        llm::punctuation_style_label(punctuation_style).to_string()
+                    } else {
+                        llm::template_label(effective_template).to_string()
+                    };
                     SegmentOutcome::Ok {
                         cleaned: res.cleaned_text,
                         duration_ms: Some(res.duration_ms),
                         model_used: res.model,
-                        template_label: llm::punctuation_style_label(punctuation_style).to_string(),
+                        template_label: t_label,
                         snippet_used: false,
                     }
                 }
@@ -355,33 +587,47 @@ async fn commit_quick_segment(
             template_label,
             snippet_used,
         } => {
-            if finish_session {
-                hide_overlay_win(&app);
-            }
-
-            let delivery = if cleaned.is_empty() {
+            let mut copied_fallback = false;
+            let cleaned_was_empty = cleaned.is_empty();
+            let delivery = if cleaned_was_empty {
                 "整理后为空跳过".to_string()
             } else {
                 let text_to_commit = cleaned.clone();
                 let typed_draft = typed_in_dialog.clone();
                 let sleep_ms = if finish_session { 35 } else { 15 };
-                match tauri::async_runtime::spawn_blocking(move || {
+                match tauri::async_runtime::spawn_blocking(move || -> Result<(&'static str, bool), String> {
                     std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
                     if inline_override && !typed_draft.is_empty() {
-                        platform::replace_inline_draft_with_final(
+                        match platform::replace_inline_draft_with_final(
                             &typed_draft,
                             &text_to_commit,
                             initial_hwnd,
                             use_unicode,
                             delay_ms,
-                        )
+                        ) {
+                            Ok(method) => Ok((method, false)),
+                            Err(_) => {
+                                platform::copy_text_to_clipboard(&text_to_commit)?;
+                                Ok(("光标变动 · 已复制到剪贴板", true))
+                            }
+                        }
+                    } else if !platform::has_editable_focus() {
+                        platform::copy_text_to_clipboard(&text_to_commit)?;
+                        Ok(("无输入框 · 已复制到剪贴板", true))
                     } else {
-                        platform::inject_text_streaming(&text_to_commit, use_unicode, delay_ms)
+                        match platform::inject_text_streaming(&text_to_commit, use_unicode, delay_ms) {
+                            Ok(method) => Ok((method, false)),
+                            Err(_) => {
+                                platform::copy_text_to_clipboard(&text_to_commit)?;
+                                Ok(("上屏受阻 · 已复制到剪贴板", true))
+                            }
+                        }
                     }
                 })
                 .await
                 {
-                    Ok(Ok(method)) => {
+                    Ok(Ok((method, is_fallback))) => {
+                        copied_fallback = is_fallback;
                         if snippet_used {
                             format!("口令展开 · {method}")
                         } else {
@@ -394,7 +640,7 @@ async fn commit_quick_segment(
             };
 
             let st = app.state::<AppState>();
-            let updated_ctx = push_valid_context(&st, &cleaned);
+            let updated_ctx = push_valid_context(&st, &cleaned, initial_hwnd);
             let log_entry = ConversionLogEntry {
                 mode_label: mode_label.to_string(),
                 template_label,
@@ -404,9 +650,15 @@ async fn commit_quick_segment(
                 polished_text: cleaned.clone(),
                 delivery_status: delivery,
             };
-            let log_path = storage::append_daily_markdown_log(&logs_dir, &log_entry)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string());
+            let (log_path, stored_opt) =
+                match vault::append_encrypted_or_plain_log_scoped(&logs_dir, log_scope, &log_entry)
+                {
+                    Ok((p, stored)) => (Some(p.to_string_lossy().to_string()), Some(stored)),
+                    Err(_) => (None, None),
+                };
+            if let Some(stored) = stored_opt {
+                st.record_today_entry(log_scope, stored);
+            }
 
             if let Ok(mut rt) = st.runtime.lock() {
                 rt.polished_text = cleaned;
@@ -422,11 +674,25 @@ async fn commit_quick_segment(
                 }
             }
             emit_snapshot(&app, &st);
+
+            if cleaned_was_empty && finish_session {
+                hide_overlay_win(&app);
+            } else if copied_fallback {
+                schedule_overlay_toast_hide(
+                    &app,
+                    serde_json::json!({ "kind": "copied_to_clipboard" }),
+                    1800,
+                );
+            } else if finish_session {
+                schedule_overlay_toast_hide(
+                    &app,
+                    serde_json::json!({ "kind": "inserted_ok" }),
+                    950,
+                );
+            }
         }
         SegmentOutcome::Err(err) => {
-            if finish_session {
-                hide_overlay_win(&app);
-            }
+            let err_for_toast = err.clone();
             let log_entry = ConversionLogEntry {
                 mode_label: mode_label.to_string(),
                 template_label: llm::punctuation_style_label(punctuation_style).to_string(),
@@ -436,7 +702,12 @@ async fn commit_quick_segment(
                 polished_text: String::new(),
                 delivery_status: format!("整理失败: {err}"),
             };
-            let _ = storage::append_daily_markdown_log(&logs_dir, &log_entry);
+            if let Ok((_, stored)) =
+                vault::append_encrypted_or_plain_log_scoped(&logs_dir, log_scope, &log_entry)
+            {
+                let st_rec = app.state::<AppState>();
+                st_rec.record_today_entry(log_scope, stored);
+            }
 
             let st = app.state::<AppState>();
             if let Ok(mut rt) = st.runtime.lock() {
@@ -447,6 +718,13 @@ async fn commit_quick_segment(
                 }
             }
             emit_snapshot(&app, &st);
+            if finish_session {
+                schedule_overlay_toast_hide(
+                    &app,
+                    serde_json::json!({ "kind": "error", "message": err_for_toast }),
+                    1600,
+                );
+            }
         }
     }
 }
@@ -456,6 +734,7 @@ fn begin_listening_internal(
     trigger_mode: TriggerMode,
 ) -> Result<AppSnapshot, String> {
     let state = app.state::<AppState>();
+    state.mark_user_activity();
 
     {
         let rec_guard = state
@@ -482,7 +761,18 @@ fn begin_listening_internal(
         .store(trigger_mode == TriggerMode::Toggle, Ordering::SeqCst);
 
     let initial_hwnd = platform::get_foreground_hwnd();
-    let (selected_mic, asr_dir, asr_lang, mode, inline_override) = {
+    let initial_app_context = platform::get_foreground_window_context();
+    let (
+        selected_mic,
+        asr_dir,
+        asr_lang,
+        mode,
+        inline_override,
+        asr_engine_mode,
+        whisper_ready,
+        whisper_url,
+        hotwords,
+    ) = {
         let mut rt = state
             .runtime
             .lock()
@@ -503,11 +793,34 @@ fn begin_listening_internal(
             rt.config.asr_language.clone(),
             forced_mode,
             rt.config.inline_override_experimental,
+            rt.config.asr_engine_mode,
+            rt.whisper_ready,
+            rt.config.whisper_server_url.clone(),
+            rt.config.hotwords.clone(),
         )
     };
 
-    let engine = ensure_asr_loaded(app, &asr_dir, &asr_lang);
-    let (chunk_tx, chunk_rx) = if engine.is_some() {
+    let whisper_pass2 = if asr_engine_mode == AsrEngineMode::WhisperTurbo && whisper_ready {
+        Some(asr::WhisperPass2Config {
+            base_url: whisper_url,
+            language: whisper_server::map_whisper_language(&asr_lang).to_string(),
+            initial_prompt: whisper_server::build_whisper_initial_prompt(
+                &hotwords,
+                initial_app_context.as_deref(),
+            ),
+        })
+    } else {
+        None
+    };
+
+    let asr_ready_on_disk = asr::check_asr_models_for_mode(&asr_dir, asr_engine_mode).ready
+        || state
+            .asr_engine
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
+    let qwen3_hw_csv = asr::build_qwen3_hotwords_csv(&hotwords);
+    let (chunk_tx, chunk_rx) = if asr_ready_on_disk {
         let (tx, rx) = mpsc::channel::<Vec<f32>>();
         (Some(tx), Some(rx))
     } else {
@@ -533,12 +846,27 @@ fn begin_listening_internal(
         *rec_guard = Some(recorder);
     }
 
-    if let (Some(asr_eng), Some(rx)) = (engine, chunk_rx) {
+    if let Some(rx) = chunk_rx {
         let app_clone = app.clone();
         let worker = std::thread::spawn(move || {
+            let Some(asr_eng) = ensure_asr_loaded(
+                &app_clone,
+                &asr_dir,
+                &asr_lang,
+                asr_engine_mode,
+                &hotwords,
+            ) else {
+                return WorkerFinish {
+                    final_raw_text: String::new(),
+                    typed_in_dialog: String::new(),
+                    initial_hwnd,
+                    initial_app_context,
+                };
+            };
             if trigger_mode == TriggerMode::Toggle {
                 let (seg_tx, mut seg_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let consumer_app = app_clone.clone();
+                let toggle_app_ctx = initial_app_context.clone();
                 tauri::async_runtime::spawn(async move {
                     while let Some(seg_text) = seg_rx.recv().await {
                         if consumer_app
@@ -553,6 +881,7 @@ fn begin_listening_internal(
                             seg_text,
                             String::new(),
                             initial_hwnd,
+                            toggle_app_ctx.clone(),
                             false,
                             "连续语音输入",
                             false,
@@ -561,15 +890,17 @@ fn begin_listening_internal(
                     }
                     let st = consumer_app.state::<AppState>();
                     st.toggle_session_active.store(false, Ordering::SeqCst);
-                    hide_overlay_win(&consumer_app);
                     if let Ok(mut rt) = st.runtime.lock() {
                         rt.phase = AppPhase::Idle;
                         rt.active_trigger_mode = None;
+                        rt.partial_text.clear();
                     }
                     emit_snapshot(&consumer_app, &st);
+                    hide_overlay_win(&consumer_app);
                 });
 
-                let mut session = asr_eng.create_continuous_session();
+                let mut session = asr_eng
+                    .create_continuous_session_with_options(whisper_pass2.clone(), qwen3_hw_csv.clone());
                 let mut last_emitted = String::new();
                 while let Ok(chunk) = rx.recv() {
                     if app_clone
@@ -613,11 +944,15 @@ fn begin_listening_internal(
                     final_raw_text: String::new(),
                     typed_in_dialog: "__TOGGLE_HANDLED__".to_string(),
                     initial_hwnd,
+                    initial_app_context,
                 };
             }
 
             if mode == InputMode::Quick {
-                let mut session = asr_eng.create_quick_session();
+                platform::reset_cursor_disturbed();
+                let can_inline_stream = inline_override && platform::has_editable_focus();
+                let mut session = asr_eng
+                    .create_quick_session_with_options(whisper_pass2.clone(), qwen3_hw_csv.clone());
                 let mut last_emitted = String::new();
                 let mut typed_in_dialog = String::new();
 
@@ -633,8 +968,12 @@ fn begin_listening_internal(
                     if draft != last_emitted {
                         last_emitted = draft.clone();
 
-                        if inline_override && !draft.is_empty() {
-                            if let Some(delta) = draft.strip_prefix(&typed_in_dialog) {
+                        if can_inline_stream
+                            && !draft.is_empty()
+                            && !platform::is_cursor_disturbed()
+                        {
+                            let draft_flat = draft.replace(['\r', '\n'], " ");
+                            if let Some(delta) = draft_flat.strip_prefix(&typed_in_dialog) {
                                 if !delta.is_empty()
                                     && (initial_hwnd == 0
                                         || platform::get_foreground_hwnd() == initial_hwnd)
@@ -677,6 +1016,7 @@ fn begin_listening_internal(
                     final_raw_text,
                     typed_in_dialog,
                     initial_hwnd,
+                    initial_app_context,
                 };
             }
 
@@ -766,6 +1106,7 @@ fn begin_listening_internal(
                 final_raw_text: full_text,
                 typed_in_dialog: String::new(),
                 initial_hwnd,
+                initial_app_context,
             }
         });
 
@@ -823,6 +1164,7 @@ fn cancel_listening_internal(app: &AppHandle) -> Result<AudioStopResult, String>
             final_raw_text: String::new(),
             typed_in_dialog: String::new(),
             initial_hwnd: 0,
+            initial_app_context: None,
         });
 
     if !finish.typed_in_dialog.is_empty() && finish.typed_in_dialog != "__TOGGLE_HANDLED__" {
@@ -882,6 +1224,7 @@ fn finish_listening_internal(
             final_raw_text: String::new(),
             typed_in_dialog: String::new(),
             initial_hwnd: 0,
+            initial_app_context: None,
         });
 
     if finish.typed_in_dialog == "__TOGGLE_HANDLED__" {
@@ -909,6 +1252,7 @@ fn finish_listening_internal(
             };
         }
         emit_snapshot(app, &state);
+        hide_overlay_win(app);
         return Ok(result);
     }
 
@@ -919,6 +1263,7 @@ fn finish_listening_internal(
             finish.final_raw_text,
             finish.typed_in_dialog,
             finish.initial_hwnd,
+            finish.initial_app_context,
             inline_override,
             "按住说话",
             true,
@@ -927,6 +1272,43 @@ fn finish_listening_internal(
     });
 
     Ok(result)
+}
+
+fn append_startup_diag(data_dir: &std::path::Path, line: &str) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join("startup.log");
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let clean: String = line
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .take(500)
+        .collect();
+    let too_large = std::fs::metadata(&path)
+        .map(|m| m.len() > 128 * 1024)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if too_large {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        use std::io::Write;
+        let _ = writeln!(file, "[{ts}] {clean}");
+    }
+}
+
+#[tauri::command]
+fn mark_ui_ready(state: State<'_, AppState>) {
+    if !state.ui_ready.swap(true, Ordering::SeqCst) {
+        append_startup_diag(&state.data_dir, "ui_ready confirmed");
+    }
+}
+
+#[tauri::command]
+fn report_frontend_error(state: State<'_, AppState>, message: String) {
+    append_startup_diag(&state.data_dir, &format!("frontend error: {message}"));
 }
 
 #[tauri::command]
@@ -967,31 +1349,126 @@ fn update_config(
     if let Ok(mut hk_guard) = state.hotkey_config.write() {
         *hk_guard = config.to_hotkey_runtime_config();
     }
-    let (snapshot, need_reload_asr, asr_dir, asr_lang, weather_changed) = {
+    let (
+        snapshot,
+        need_reload_asr,
+        asr_dir,
+        asr_lang,
+        weather_changed,
+        startup_sync_changed,
+        asr_mode_changed,
+        new_asr_mode,
+        cfg_snapshot,
+    ) = {
         let mut guard = state
             .runtime
             .lock()
             .map_err(|_| "runtime state lock poisoned".to_string())?;
         let changed = guard.config.asr_language != config.asr_language
-            || guard.config.asr_model_dir != config.asr_model_dir;
+            || guard.config.asr_model_dir != config.asr_model_dir
+            || guard.config.asr_engine_mode != config.asr_engine_mode;
         let w_changed = guard.config.weather_enabled != config.weather_enabled
             || guard.config.weather_city != config.weather_city;
+        let startup_sync_changed = guard.config.auto_start_on_login != config.auto_start_on_login
+            || guard.config.hotkey_wake_daemon_enabled != config.hotkey_wake_daemon_enabled;
+        let mode_changed = guard.config.asr_engine_mode != config.asr_engine_mode;
+        let target_mode = config.asr_engine_mode;
         let dir = config.asr_model_dir.clone();
         let lang = config.asr_language.clone();
+        let is_cloud = config.engine_source == EngineSource::Cloud;
+        let has_cloud_key = !config.cloud_api.api_key.trim().is_empty();
         guard.config = config;
         if changed {
             guard.asr_loaded = false;
         }
-        (guard.snapshot(), changed, dir, lang, w_changed)
+        if is_cloud {
+            guard.llm_ready = has_cloud_key;
+        }
+        (
+            guard.snapshot(),
+            changed,
+            dir,
+            lang,
+            w_changed,
+            startup_sync_changed,
+            mode_changed,
+            target_mode,
+            guard.config.clone(),
+        )
     };
+    if startup_sync_changed {
+        let auto_start = cfg_snapshot.auto_start_on_login;
+        let wake_daemon = cfg_snapshot.hotkey_wake_daemon_enabled;
+        std::thread::spawn(move || {
+            platform::sync_startup_and_wake_daemon(auto_start, wake_daemon);
+        });
+    }
     if need_reload_asr {
         if let Ok(mut guard) = state.asr_engine.lock() {
             *guard = None;
         }
         let reload_app = app.clone();
+        let hw_for_reload = cfg_snapshot.hotwords.clone();
         std::thread::spawn(move || {
-            let _ = ensure_asr_loaded(&reload_app, &asr_dir, &asr_lang);
+            let _ = ensure_asr_loaded(&reload_app, &asr_dir, &asr_lang, new_asr_mode, &hw_for_reload);
         });
+    }
+    if asr_mode_changed {
+        match new_asr_mode {
+            AsrEngineMode::WhisperTurbo => {
+                let w_app = app.clone();
+                let w_cfg = cfg_snapshot;
+                std::thread::spawn(move || {
+                    let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&w_cfg);
+                    if bin_path.is_file() && model_path.is_file() {
+                        let use_gpu =
+                            w_cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
+                        let st = w_app.state::<AppState>();
+                        let already_alive = st
+                            .whisper_server
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.as_mut().map(|h| h.is_alive()))
+                            .unwrap_or(false);
+                        if !already_alive {
+                            if let Ok(handle) = WhisperServerHandle::spawn(
+                                &bin_path,
+                                &model_path,
+                                &w_cfg.whisper_server_url,
+                                use_gpu,
+                            ) {
+                                if let Ok(mut srv) = st.whisper_server.lock() {
+                                    *srv = Some(handle);
+                                }
+                                if let Ok(mut rt) = st.runtime.lock() {
+                                    rt.whisper_server_running = true;
+                                    rt.whisper_ready = false;
+                                }
+                                emit_snapshot(&w_app, &st);
+                                spawn_whisper_readiness_watcher(
+                                    w_app.clone(),
+                                    w_cfg.whisper_server_url.clone(),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            AsrEngineMode::SenseVoice
+            | AsrEngineMode::Qwen3Asr06B
+            | AsrEngineMode::Qwen3Asr17B => {
+                if let Ok(mut srv) = state.whisper_server.lock() {
+                    if let Some(mut handle) = srv.take() {
+                        handle.stop();
+                    }
+                }
+                if let Ok(mut rt) = state.runtime.lock() {
+                    rt.whisper_server_running = false;
+                    rt.whisper_ready = false;
+                }
+                emit_snapshot(&app, &state);
+            }
+        }
     }
     if weather_changed {
         let w_app = app.clone();
@@ -1117,6 +1594,7 @@ async fn start_setup_install(
     let cancel_flag = Arc::clone(&state.setup_cancel);
     let running_flag = Arc::clone(&state.setup_running);
     let app_clone = app.clone();
+    let is_cloud_setup = request.engine_source == EngineSource::Cloud;
 
     tauri::async_runtime::spawn(async move {
         let mut steps = vec![
@@ -1132,9 +1610,18 @@ async fn start_setup_install(
             },
             installer::SetupStepProgress {
                 id: "llama".to_string(),
-                title: "llama.cpp 推理引擎".to_string(),
+                title: if is_cloud_setup {
+                    "本地推理引擎 (按需免下载)".to_string()
+                } else {
+                    "llama.cpp 推理引擎".to_string()
+                },
                 status: "pending".to_string(),
-                detail: "等待开始".to_string(),
+                detail: if is_cloud_setup {
+                    "云端引擎模式默认跳过"
+                } else {
+                    "等待开始"
+                }
+                .to_string(),
                 percent: 0.0,
                 downloaded_mb: 0.0,
                 total_mb: 0.0,
@@ -1142,7 +1629,7 @@ async fn start_setup_install(
             },
             installer::SetupStepProgress {
                 id: "asr".to_string(),
-                title: "语音识别双引擎".to_string(),
+                title: "前置语音识别双引擎 (必装)".to_string(),
                 status: "pending".to_string(),
                 detail: "等待开始".to_string(),
                 percent: 0.0,
@@ -1152,7 +1639,11 @@ async fn start_setup_install(
             },
             installer::SetupStepProgress {
                 id: "llm".to_string(),
-                title: "Qwen3.5 大语言模型".to_string(),
+                title: if is_cloud_setup {
+                    "云端大模型 API 配置".to_string()
+                } else {
+                    "Qwen3.5 大语言模型".to_string()
+                },
                 status: "pending".to_string(),
                 detail: "等待开始".to_string(),
                 percent: 0.0,
@@ -1224,14 +1715,18 @@ async fn start_setup_install(
         steps[0].detail = format!("目录已就绪：{}", models_dir.display());
         emit_setup_state(&app_clone, &steps, "llama", false, false, None);
 
-        // Step 2: Inference runtime (GenieX QNN on Snapdragon NPU, or llama.cpp)
+        // Step 2: Inference runtime (skipped in Cloud mode, or GenieX QNN / llama.cpp in Local mode)
         steps[1].status = "active".to_string();
-        let is_qnn = request.backend == LlmBackend::QnnNpu;
+        let is_qnn = !is_cloud_setup && request.backend == LlmBackend::QnnNpu;
         let llama_bin_name = installer::llama_binary_name();
         let llama_exe = llama_dir.join(llama_bin_name);
         let mut resolved_geniex_exe: Option<PathBuf> = None;
 
-        if is_qnn {
+        if is_cloud_setup {
+            steps[1].status = "done".to_string();
+            steps[1].percent = 100.0;
+            steps[1].detail = "云端模式已跳过本地推理引擎下载".to_string();
+        } else if is_qnn {
             steps[1].title = "骁龙 NPU 推理引擎 (GenieX / QNN)".to_string();
             emit_setup_state(&app_clone, &steps, "llama", false, false, None);
 
@@ -1705,7 +2200,32 @@ async fn start_setup_install(
         let mut active_model_path = gguf_dest.to_string_lossy().to_string();
         steps[3].status = "active".to_string();
 
-        if is_qnn {
+        if is_cloud_setup {
+            let cloud_cfg = request.cloud_api.clone().unwrap_or_default();
+            if cloud_cfg.api_key.trim().is_empty() {
+                fail_step(
+                    &app_clone,
+                    &mut steps,
+                    3,
+                    "云端引擎需要先填入有效的 API Key（DeepSeek / OpenAI / Anthropic）".to_string(),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+            let detected = llm::detect_cloud_api(
+                &cloud_cfg.api_key,
+                &cloud_cfg.base_url,
+                cloud_cfg.api_format,
+                &cloud_cfg.model,
+            );
+            active_model_label = detected.model.clone();
+            steps[3].status = "done".to_string();
+            steps[3].percent = 100.0;
+            steps[3].detail = format!(
+                "已绑定云端引擎：{} ({})",
+                detected.provider_name, detected.model
+            );
+        } else if is_qnn {
             let chipset = installer::detect_system_hardware(&models_dir.to_string_lossy())
                 .snapdragon_chipset;
             let qnn_spec = installer::snapdragon_qnn_qwen3_4b_archive(chipset.as_deref());
@@ -1928,7 +2448,7 @@ async fn start_setup_install(
         let asr_dir_str = asr_dir.to_string_lossy().to_string();
         let models_root_str = models_dir.to_string_lossy().to_string();
 
-        let (base_url, asr_lang) = {
+        let (base_url, asr_lang, effective_cloud_cfg) = {
             let mut rt = match st.runtime.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -1938,37 +2458,110 @@ async fn start_setup_install(
                 }
             };
             rt.config.models_root_dir = models_root_str;
-            rt.config.llm_binary_path = active_bin_str.clone();
-            rt.config.llm_model_path = active_model_path.clone();
-            rt.config.llm_model = active_model_label.clone();
-            if is_qnn {
-                rt.config.llm_base_url = installer::GENIEX_DEFAULT_BASE_URL.to_string();
-            } else if rt.config.llm_base_url == installer::GENIEX_DEFAULT_BASE_URL {
-                rt.config.llm_base_url = "http://127.0.0.1:18080".to_string();
-            }
             rt.config.asr_model_dir = asr_dir_str.clone();
-            rt.config.llm_tier = request.tier;
-            rt.config.llm_backend = request.backend;
             rt.config.download_mirror = request.mirror;
             rt.config.custom_mirror_base = request.custom_mirror_base.clone();
-            rt.config.setup_completed = true;
-            rt.asr_loaded = false;
-            rt.llm_ready = false;
-            rt.llm_server_running = false;
-            if let Err(e) = storage::save_config(&st.data_dir, &rt.config) {
-                fail_step(&app_clone, &mut steps, 4, format!("保存配置失败: {e}"));
-                running_flag.store(false, Ordering::SeqCst);
-                return;
+            if is_cloud_setup {
+                let mut cloud_cfg = request
+                    .cloud_api
+                    .clone()
+                    .unwrap_or_else(|| rt.config.cloud_api.clone());
+                let detected = llm::detect_cloud_api(
+                    &cloud_cfg.api_key,
+                    &cloud_cfg.base_url,
+                    cloud_cfg.api_format,
+                    &cloud_cfg.model,
+                );
+                cloud_cfg.provider_name = detected.provider_name;
+                cloud_cfg.base_url = detected.base_url;
+                cloud_cfg.model = detected.model;
+                rt.config.engine_source = EngineSource::Cloud;
+                rt.config.cloud_api = cloud_cfg.clone();
+                rt.config.setup_completed = true;
+                rt.asr_loaded = false;
+                rt.llm_ready = false;
+                rt.llm_server_running = false;
+                if let Err(e) = storage::save_config(&st.data_dir, &rt.config) {
+                    fail_step(&app_clone, &mut steps, 4, format!("保存配置失败: {e}"));
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+                (
+                    rt.config.llm_base_url.clone(),
+                    rt.config.asr_language.clone(),
+                    Some(cloud_cfg),
+                )
+            } else {
+                rt.config.engine_source = EngineSource::Local;
+                rt.config.llm_binary_path = active_bin_str.clone();
+                rt.config.llm_model_path = active_model_path.clone();
+                rt.config.llm_model = active_model_label.clone();
+                if is_qnn {
+                    rt.config.llm_base_url = installer::GENIEX_DEFAULT_BASE_URL.to_string();
+                } else if rt.config.llm_base_url == installer::GENIEX_DEFAULT_BASE_URL {
+                    rt.config.llm_base_url = "http://127.0.0.1:18080".to_string();
+                }
+                rt.config.llm_tier = request.tier;
+                rt.config.llm_backend = request.backend;
+                rt.config.setup_completed = true;
+                rt.asr_loaded = false;
+                rt.llm_ready = false;
+                rt.llm_server_running = false;
+                if let Err(e) = storage::save_config(&st.data_dir, &rt.config) {
+                    fail_step(&app_clone, &mut steps, 4, format!("保存配置失败: {e}"));
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+                (
+                    rt.config.llm_base_url.clone(),
+                    rt.config.asr_language.clone(),
+                    None,
+                )
             }
-            (rt.config.llm_base_url.clone(), rt.config.asr_language.clone())
         };
 
         steps[4].percent = 45.0;
         steps[4].detail = "正在预加载语音识别引擎...".to_string();
         emit_setup_state(&app_clone, &steps, "verify", false, false, None);
 
-        if ensure_asr_loaded(&app_clone, &asr_dir_str, &asr_lang).is_none() {
+        let (setup_asr_mode, setup_hw) = {
+            let st_guard = app_clone.state::<AppState>();
+            let rt_g = st_guard.runtime.lock().unwrap();
+            (rt_g.config.asr_engine_mode, rt_g.config.hotwords.clone())
+        };
+        if ensure_asr_loaded(&app_clone, &asr_dir_str, &asr_lang, setup_asr_mode, &setup_hw)
+            .is_none()
+        {
             fail_step(&app_clone, &mut steps, 4, "语音识别模型加载失败，请检查 ASR 文件完整性".to_string());
+            running_flag.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        if let Some(cloud_cfg) = effective_cloud_cfg {
+            steps[4].percent = 72.0;
+            steps[4].detail = format!("正在验证云端 API 连通性 ({})...", active_model_label);
+            emit_setup_state(&app_clone, &steps, "verify", false, false, None);
+
+            let cloud_status = llm::test_cloud_connection(&cloud_cfg).await;
+            if !cloud_status.reachable {
+                fail_step(&app_clone, &mut steps, 4, cloud_status.message);
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            if let Ok(mut rt) = st.runtime.lock() {
+                rt.llm_server_running = false;
+                rt.llm_ready = true;
+                rt.asr_loaded = true;
+                rt.setup_required = false;
+                rt.last_error = None;
+            }
+            emit_snapshot(&app_clone, &st);
+
+            steps[4].status = "done".to_string();
+            steps[4].percent = 100.0;
+            steps[4].detail = cloud_status.message;
+            emit_setup_state(&app_clone, &steps, "verify", true, false, None);
             running_flag.store(false, Ordering::SeqCst);
             return;
         }
@@ -2046,8 +2639,50 @@ async fn start_setup_install(
     Ok(())
 }
 
+fn lock_vault_and_clear_sensitive_runtime(
+    app: &AppHandle,
+    st: &AppState,
+    emit_always: bool,
+) -> Result<VaultStatus, String> {
+    let (was_unlocked, status) = {
+        let mut v = st
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        let was_unlocked = v.is_unlocked();
+        if was_unlocked {
+            v.lock();
+        }
+        (was_unlocked, v.status(&st.logs_dir))
+    };
+
+    if vault::is_vault_initialized(&st.logs_dir) {
+        let mut clear_meeting = false;
+        if let Ok(mut rt) = st.runtime.lock() {
+            if rt.meeting.current_record.is_some() {
+                rt.meeting.current_record = None;
+                clear_meeting = true;
+            }
+            if rt.meeting.status == MeetingStatus::Completed {
+                rt.meeting.status = MeetingStatus::Idle;
+                clear_meeting = true;
+            }
+        }
+        if clear_meeting {
+            emit_meeting_state(app, st);
+        }
+    }
+
+    if was_unlocked || emit_always {
+        let _ = app.emit("vault-locked", ());
+    }
+    Ok(status)
+}
+
 #[tauri::command]
 fn hide_main_window(app: AppHandle) {
+    let st = app.state::<AppState>();
+    let _ = lock_vault_and_clear_sensitive_runtime(&app, &st, false);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }
@@ -2066,8 +2701,244 @@ fn set_hotkey_capture_mode(state: State<'_, AppState>, enabled: bool) {
 }
 
 #[tauri::command]
-fn get_today_log(state: State<'_, AppState>) -> String {
-    storage::read_today_log(&state.logs_dir)
+fn get_today_log(state: State<'_, AppState>, scope: Option<RecordScope>) -> String {
+    if vault::is_vault_initialized(&state.logs_dir) {
+        return String::new();
+    }
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let scoped_dir = vault::scoped_logs_dir(&state.logs_dir, scope);
+    let scoped_text = storage::read_today_log(&scoped_dir);
+    if !scoped_text.trim().is_empty() {
+        return scoped_text;
+    }
+    if scope == RecordScope::Local {
+        return storage::read_today_log(&state.logs_dir);
+    }
+    String::new()
+}
+
+fn emit_history_worker_status(app: &AppHandle, state: &AppState, status: HistoryWorkerStatus) {
+    if let Ok(mut guard) = state.history_worker_status.lock() {
+        *guard = status.clone();
+    }
+    let _ = app.emit("history-worker-status", status);
+}
+
+#[tauri::command]
+fn get_vault_status(state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    let mut vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    Ok(vault.status(&state.logs_dir))
+}
+
+#[tauri::command]
+fn setup_vault_pin(
+    state: State<'_, AppState>,
+    pin: String,
+    confirm_pin: String,
+) -> Result<VaultStatus, String> {
+    let mut vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    vault.setup_pin_with_meetings(&state.logs_dir, Some(&state.meetings_dir), &pin, &confirm_pin)
+}
+
+#[tauri::command]
+fn unlock_vault(state: State<'_, AppState>, pin: String) -> Result<VaultStatus, String> {
+    let mut vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    vault.unlock(&state.logs_dir, &pin)
+}
+
+#[tauri::command]
+fn lock_vault(app: AppHandle, state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    lock_vault_and_clear_sensitive_runtime(&app, &state, true)
+}
+
+#[tauri::command]
+fn change_vault_pin(
+    state: State<'_, AppState>,
+    old_pin: String,
+    new_pin: String,
+    confirm_pin: String,
+) -> Result<VaultStatus, String> {
+    let mut vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    vault.change_pin(&state.logs_dir, &old_pin, &new_pin, &confirm_pin)
+}
+
+#[tauri::command]
+fn reset_vault_and_wipe(app: AppHandle, state: State<'_, AppState>) -> Result<VaultStatus, String> {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    state.clear_today_buffers(&today);
+    let st = {
+        let mut vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        vault.reset_and_wipe_all(&state.logs_dir, Some(&state.meetings_dir))?
+    };
+    if let Ok(mut rt) = state.runtime.lock() {
+        rt.meeting.current_record = None;
+        if rt.meeting.status == MeetingStatus::Completed {
+            rt.meeting.status = MeetingStatus::Idle;
+        }
+    }
+    emit_meeting_state(&app, &state);
+    let _ = app.emit("vault-locked", ());
+    Ok(st)
+}
+
+#[tauri::command]
+fn get_history_timeline(
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+) -> Result<Vec<TimelineDayNode>, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    let dates = vault.list_log_dates_scoped(&state.logs_dir, scope)?;
+    let mut nodes = Vec::with_capacity(dates.len());
+    for date in dates {
+        let entries = vault.read_day_entries_scoped(&state.logs_dir, scope, &date)?;
+        let fp = history_projects::compute_entries_fingerprint(&entries);
+        let summary_opt = vault
+            .load_summary_decrypted_scoped(&state.logs_dir, scope, &date)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<DailyProjectSummary>(&b).ok());
+        let (summarized, keywords, overview, project_count) = match summary_opt {
+            Some(s) => (
+                s.source_fingerprint == fp,
+                s.keywords,
+                s.overview,
+                s.projects.len(),
+            ),
+            None => (false, Vec::new(), String::new(), 0),
+        };
+        nodes.push(TimelineDayNode {
+            date,
+            entry_count: entries.len(),
+            summarized,
+            keywords,
+            overview,
+            project_count,
+        });
+    }
+    Ok(nodes)
+}
+
+#[tauri::command]
+fn get_day_review_detail(
+    state: State<'_, AppState>,
+    date: String,
+    scope: Option<RecordScope>,
+) -> Result<DayReviewDetail, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    let entries = vault.read_day_entries_scoped(&state.logs_dir, scope, &date)?;
+    let summary = vault
+        .load_summary_decrypted_scoped(&state.logs_dir, scope, &date)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<DailyProjectSummary>(&b).ok());
+    Ok(DayReviewDetail {
+        date,
+        summary,
+        entries,
+    })
+}
+
+#[tauri::command]
+async fn summarize_history_day_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    date: String,
+    scope: Option<RecordScope>,
+) -> Result<DailyProjectSummary, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let entries = {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        vault.read_day_entries_scoped(&state.logs_dir, scope, &date)?
+    };
+    if entries.is_empty() {
+        return Err("当天暂无可整理的转换记录".to_string());
+    }
+
+    let (endpoint, history_prompt) = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        let ep = match scope {
+            RecordScope::Local => {
+                if !rt.llm_ready {
+                    return Err(
+                        "本地大模型未就绪：为严格隔离隐私，本地记录仅允许由本地模型整理，请先启动本地引擎"
+                            .to_string(),
+                    );
+                }
+                llm::resolve_local_endpoint(&rt.config)
+            }
+            RecordScope::Cloud => llm::resolve_cloud_only_endpoint(&rt.config).ok_or_else(|| {
+                "云端引擎尚未就绪或未完成首次隐私授权确认，无法整理云端历史记录".to_string()
+            })?,
+        };
+        (ep, rt.config.system_prompts.history_projects.clone())
+    };
+
+    let summary = history_projects::summarize_day_entries(
+        &endpoint,
+        &history_prompt,
+        &date,
+        &entries,
+        None,
+    )
+    .await?;
+    let json_bytes =
+        serde_json::to_vec(&summary).map_err(|e| format!("序列化总结失败: {e}"))?;
+    vault::save_summary_encrypted_or_plain_scoped(&state.logs_dir, scope, &date, &json_bytes)?;
+    let _ = app.emit("history-projects-updated", &date);
+    Ok(summary)
+}
+
+#[tauri::command]
+fn export_day_log_markdown(
+    state: State<'_, AppState>,
+    date: String,
+    scope: Option<RecordScope>,
+) -> Result<String, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    let entries = vault.read_day_entries_scoped(&state.logs_dir, scope, &date)?;
+    Ok(vault::format_day_markdown(&date, &entries))
+}
+
+#[tauri::command]
+fn get_history_worker_status(state: State<'_, AppState>) -> HistoryWorkerStatus {
+    state
+        .history_worker_status
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| HistoryWorkerStatus::idle("等待空闲时段整理"))
 }
 
 #[tauri::command]
@@ -2075,6 +2946,7 @@ fn clear_context(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapsh
     if let Ok(mut guard) = state.recent_context.lock() {
         guard.0.clear();
         guard.1 = None;
+        guard.2 = 0;
     }
     let snap = {
         let mut rt = state
@@ -2160,7 +3032,8 @@ async fn polish_raw_text(
     raw_text: String,
     template: PolishTemplate,
 ) -> Result<PolishResult, String> {
-    let (base_url, model, hotwords) = {
+    state.mark_user_activity();
+    let (endpoint, system_prompts, hotwords) = {
         let mut guard = state
             .runtime
             .lock()
@@ -2168,15 +3041,34 @@ async fn polish_raw_text(
         guard.phase = AppPhase::Polishing;
         guard.partial_text = raw_text.clone();
         guard.last_error = None;
+        let ep = llm::resolve_active_endpoint(&guard.config);
+        let llm_hw = llm::scoped_hotwords(&guard.config, ep.is_cloud).to_vec();
         (
-            guard.config.llm_base_url.clone(),
-            guard.config.llm_model.clone(),
-            guard.config.hotwords.clone(),
+            ep,
+            guard.config.system_prompts.clone(),
+            llm_hw,
         )
     };
+    let model = endpoint.model.clone();
+    let log_scope = RecordScope::from_engine_source(if endpoint.is_cloud {
+        EngineSource::Cloud
+    } else {
+        EngineSource::Local
+    });
     emit_snapshot(&app, &state);
 
-    let outcome = llm::polish_text(&base_url, &model, template, &hotwords, &raw_text).await;
+    let pre_corrected = hotwords::apply_pinyin_hotwords(&raw_text, &hotwords);
+    let outcome = llm::polish_text_via_endpoint(
+        &endpoint,
+        template,
+        PunctuationStyle::Smart,
+        &hotwords,
+        None,
+        None,
+        &pre_corrected,
+        &system_prompts,
+    )
+    .await;
 
     let log_entry = match &outcome {
         Ok(res) => ConversionLogEntry {
@@ -2198,9 +3090,17 @@ async fn polish_raw_text(
             delivery_status: format!("整理失败: {err}"),
         },
     };
-    let log_path = storage::append_daily_markdown_log(&state.logs_dir, &log_entry)
-        .ok()
-        .map(|p| p.to_string_lossy().to_string());
+    let (log_path, stored_opt) = match vault::append_encrypted_or_plain_log_scoped(
+        &state.logs_dir,
+        log_scope,
+        &log_entry,
+    ) {
+        Ok((p, stored)) => (Some(p.to_string_lossy().to_string()), Some(stored)),
+        Err(_) => (None, None),
+    };
+    if let Some(stored) = stored_opt {
+        state.record_today_entry(log_scope, stored);
+    }
 
     {
         let mut guard = state
@@ -2265,13 +3165,60 @@ async fn check_llm_health(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<LlmHealthStatus, String> {
-    let (base_url, model) = {
+    let (engine_source, cloud_api, base_url, model) = {
         let guard = state
             .runtime
             .lock()
             .map_err(|_| "runtime state lock poisoned".to_string())?;
-        (guard.config.llm_base_url.clone(), guard.config.llm_model.clone())
+        (
+            guard.config.engine_source,
+            guard.config.cloud_api.clone(),
+            guard.config.llm_base_url.clone(),
+            guard.config.llm_model.clone(),
+        )
     };
+
+    if engine_source == EngineSource::Cloud {
+        let detected = llm::detect_cloud_api(
+            &cloud_api.api_key,
+            &cloud_api.base_url,
+            cloud_api.api_format,
+            &cloud_api.model,
+        );
+        let has_key = !cloud_api.api_key.trim().is_empty();
+        let format_label = match detected.resolved_format {
+            CloudApiFormat::Anthropic => "Anthropic",
+            CloudApiFormat::Openai | CloudApiFormat::Auto => "OpenAI",
+        };
+        let status = LlmHealthStatus {
+            reachable: has_key,
+            status_code: has_key.then_some(200),
+            message: if has_key {
+                format!(
+                    "云端引擎已就绪：{} ({} · {})",
+                    detected.provider_name, format_label, detected.model
+                )
+            } else {
+                "云端引擎已选中，请填入 API Key".to_string()
+            },
+            base_url: detected.base_url,
+            model: detected.model,
+        };
+        let changed = {
+            let mut guard = state
+                .runtime
+                .lock()
+                .map_err(|_| "runtime state lock poisoned".to_string())?;
+            let prev = guard.llm_ready;
+            guard.llm_ready = has_key;
+            prev != guard.llm_ready
+        };
+        if changed {
+            emit_snapshot(&app, &state);
+        }
+        return Ok(status);
+    }
+
     let status = llm::check_health(&base_url, &model).await;
     let changed = {
         let mut guard = state
@@ -2292,15 +3239,86 @@ async fn check_llm_health(
 }
 
 #[tauri::command]
+fn detect_cloud_api_config(
+    api_key: String,
+    base_url: String,
+    api_format: CloudApiFormat,
+    model: String,
+) -> llm::DetectedCloudEndpoint {
+    llm::detect_cloud_api(&api_key, &base_url, api_format, &model)
+}
+
+#[tauri::command]
+async fn test_cloud_api_connection(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    cloud_api: CloudApiConfig,
+) -> Result<LlmHealthStatus, String> {
+    let status = llm::test_cloud_connection(&cloud_api).await;
+    let is_cloud = state
+        .runtime
+        .lock()
+        .map(|rt| rt.config.engine_source == EngineSource::Cloud)
+        .unwrap_or(false);
+    if is_cloud {
+        if let Ok(mut rt) = state.runtime.lock() {
+            rt.llm_ready = status.reachable;
+        }
+        emit_snapshot(&app, &state);
+    }
+    Ok(status)
+}
+
+#[tauri::command]
+fn get_default_system_prompts() -> SystemPromptConfig {
+    llm::default_system_prompts()
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
 fn check_asr_status(state: State<'_, AppState>) -> Result<AsrModelStatus, String> {
-    let dir = {
+    let (dir, mode) = {
         let guard = state
             .runtime
             .lock()
             .map_err(|_| "runtime state lock poisoned".to_string())?;
-        guard.config.asr_model_dir.clone()
+        (guard.config.asr_model_dir.clone(), guard.config.asr_engine_mode)
     };
-    Ok(asr::check_asr_models(&dir))
+    Ok(asr::check_asr_models_for_mode(&dir, mode))
 }
 
 #[tauri::command]
@@ -2367,17 +3385,811 @@ fn stop_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnap
     Ok(snap)
 }
 
+fn spawn_whisper_readiness_watcher(app: AppHandle, base_url: String) {
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..75 {
+            let st = app.state::<AppState>();
+            if whisper_server::check_whisper_health(&base_url).await {
+                if let Ok(mut rt) = st.runtime.lock() {
+                    rt.whisper_server_running = true;
+                    rt.whisper_ready = true;
+                    rt.last_error = None;
+                }
+                emit_snapshot(&app, &st);
+                break;
+            }
+            let exited = st
+                .whisper_server
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().map(|h| !h.is_alive()))
+                .unwrap_or(false);
+            if exited {
+                if let Ok(mut srv) = st.whisper_server.lock() {
+                    srv.take();
+                }
+                if let Ok(mut rt) = st.runtime.lock() {
+                    rt.whisper_server_running = false;
+                    rt.whisper_ready = false;
+                    rt.last_error =
+                        Some("whisper-server 启动后异常退出，请查看 whisper-server.log".to_string());
+                }
+                emit_snapshot(&app, &st);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+    });
+}
+
+#[tauri::command]
+async fn check_whisper_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<WhisperStatus, String> {
+    let cfg = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        rt.config.clone()
+    };
+
+    let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
+    let binary_present = bin_path.is_file();
+    let model_present = model_path.is_file();
+    let installed = binary_present && model_present;
+    let cuda_ready = if cfg!(target_os = "macos") {
+        std::env::consts::ARCH == "aarch64"
+    } else {
+        bin_path
+            .parent()
+            .map(|p| p.join("ggml-cuda.dll").is_file())
+            .unwrap_or(false)
+    };
+    let alive = state
+        .whisper_server
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().map(|h| h.is_alive()))
+        .unwrap_or(false);
+    let reachable = if installed {
+        whisper_server::check_whisper_health(&cfg.whisper_server_url).await
+    } else {
+        false
+    };
+
+    let changed = {
+        let mut rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        let prev_run = rt.whisper_server_running;
+        let prev_ready = rt.whisper_ready;
+        rt.whisper_server_running = alive || reachable;
+        rt.whisper_ready = reachable;
+        prev_run != rt.whisper_server_running || prev_ready != rt.whisper_ready
+    };
+    if changed {
+        emit_snapshot(&app, &state);
+    }
+
+    let message = if reachable {
+        if cuda_ready {
+            "Whisper-Large-v3-Turbo 在线（GPU CUDA / Metal 加速 + 原生热词）".to_string()
+        } else {
+            "Whisper-Large-v3-Turbo 在线（CPU 推理 + 原生热词）".to_string()
+        }
+    } else if alive {
+        "正在加载 Whisper-Large-v3-Turbo 权重...".to_string()
+    } else if installed {
+        "Whisper-Large-v3-Turbo 已安装，服务未启动".to_string()
+    } else {
+        "尚未安装 Whisper-Large-v3-Turbo 可选高精度识别包".to_string()
+    };
+
+    Ok(WhisperStatus {
+        installed,
+        binary_present,
+        model_present,
+        binary_path: bin_path.to_string_lossy().to_string(),
+        model_path: model_path.to_string_lossy().to_string(),
+        cuda_ready,
+        server_running: alive || reachable,
+        server_reachable: reachable,
+        message,
+    })
+}
+
+#[tauri::command]
+fn start_whisper_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    let cfg = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        rt.config.clone()
+    };
+    let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
+    let use_gpu = cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
+
+    {
+        let mut srv = state
+            .whisper_server
+            .lock()
+            .map_err(|_| "whisper server lock poisoned".to_string())?;
+        if let Some(ref mut existing) = *srv {
+            if existing.is_alive() {
+                let mut rt = state.runtime.lock().unwrap();
+                rt.whisper_server_running = true;
+                return Ok(rt.snapshot());
+            }
+        }
+        let handle =
+            WhisperServerHandle::spawn(&bin_path, &model_path, &cfg.whisper_server_url, use_gpu)?;
+        *srv = Some(handle);
+    }
+
+    let snap = {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.whisper_server_running = true;
+        rt.whisper_ready = false;
+        rt.last_error = None;
+        rt.snapshot()
+    };
+    let _ = app.emit("state-changed", &snap);
+    spawn_whisper_readiness_watcher(app, cfg.whisper_server_url);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn stop_whisper_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    {
+        let mut srv = state
+            .whisper_server
+            .lock()
+            .map_err(|_| "whisper server lock poisoned".to_string())?;
+        if let Some(mut handle) = srv.take() {
+            handle.stop();
+        }
+    }
+    let snap = {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.whisper_server_running = false;
+        rt.whisper_ready = false;
+        rt.snapshot()
+    };
+    let _ = app.emit("state-changed", &snap);
+    Ok(snap)
+}
+
+#[tauri::command]
+fn cancel_whisper_install(state: State<'_, AppState>) {
+    state.whisper_download_cancel.store(true, Ordering::SeqCst);
+}
+
+fn emit_whisper_download_progress(
+    app: &AppHandle,
+    stage: &str,
+    percent: f64,
+    downloaded_mb: f64,
+    total_mb: f64,
+    speed_mb_s: f64,
+    detail: impl Into<String>,
+    finished: bool,
+    failed: bool,
+    error_message: Option<String>,
+) {
+    let _ = app.emit(
+        "whisper-download-progress",
+        WhisperDownloadProgress {
+            stage: stage.to_string(),
+            percent: percent.clamp(0.0, 100.0),
+            downloaded_mb,
+            total_mb,
+            speed_mb_s,
+            detail: detail.into(),
+            finished,
+            failed,
+            error_message,
+        },
+    );
+}
+
+#[tauri::command]
+async fn install_whisper_turbo(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state
+        .whisper_download_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Whisper 高精度识别包正在下载中".to_string());
+    }
+    state.whisper_download_cancel.store(false, Ordering::SeqCst);
+
+    let cfg = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        rt.config.clone()
+    };
+    let cancel_flag = Arc::clone(&state.whisper_download_cancel);
+    let running_flag = Arc::clone(&state.whisper_download_running);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let hw = installer::detect_system_hardware(&cfg.models_root_dir);
+        let use_cuda = cfg!(target_os = "windows")
+            && std::env::consts::ARCH == "x86_64"
+            && (cfg.llm_backend == LlmBackend::Cuda || hw.has_nvidia);
+
+        let root = whisper_server::resolve_whisper_root(&cfg);
+        let bin_dir = root.join("bin").join("whisper-server");
+        let bin_path = bin_dir.join(installer::whisper_binary_name());
+        let model_dir = root.join("asr").join("whisper");
+        let model_path = model_dir.join(installer::WHISPER_TURBO_MODEL_FILENAME);
+        let tmp_dir = root.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        let bin_ready = bin_path.is_file() && (!use_cuda || bin_dir.join("ggml-cuda.dll").is_file());
+        if !bin_ready {
+            if cfg!(target_os = "windows") && std::env::consts::ARCH == "x86_64" {
+                let (fname, gh_url, mb_hint) = installer::whisper_windows_archive(use_cuda);
+                let zip_dest = tmp_dir.join(fname);
+                let urls = installer::build_github_urls(
+                    cfg.download_mirror,
+                    &cfg.custom_mirror_base,
+                    gh_url,
+                    fname,
+                );
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "binary",
+                    1.0,
+                    0.0,
+                    mb_hint,
+                    0.0,
+                    format!("正在下载 {fname}..."),
+                    false,
+                    false,
+                    None,
+                );
+                if let Err(e) = installer::download_file_resumable(
+                    &urls,
+                    &zip_dest,
+                    mb_hint,
+                    &cancel_flag,
+                    |pct, dl, tot, speed| {
+                        emit_whisper_download_progress(
+                            &app_clone,
+                            "binary",
+                            pct * 0.50,
+                            dl,
+                            tot,
+                            speed,
+                            format!("正在下载 whisper-server ({dl:.1}/{tot:.1} MB)..."),
+                            false,
+                            false,
+                            None,
+                        );
+                    },
+                )
+                .await
+                {
+                    emit_whisper_download_progress(
+                        &app_clone,
+                        "error",
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        &e,
+                        false,
+                        true,
+                        Some(e.clone()),
+                    );
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "binary",
+                    52.0,
+                    mb_hint,
+                    mb_hint,
+                    0.0,
+                    format!("正在解压 {fname}..."),
+                    false,
+                    false,
+                    None,
+                );
+                let extract_dir = tmp_dir.join("whisper_extract");
+                let _ = std::fs::remove_dir_all(&extract_dir);
+                if let Err(e) = installer::run_tar_extract_fmt(
+                    &zip_dest,
+                    &extract_dir,
+                    installer::ArchiveFormat::Zip,
+                )
+                .and_then(|_| installer::flatten_whisper_dir(&extract_dir, &bin_dir))
+                {
+                    emit_whisper_download_progress(
+                        &app_clone,
+                        "error",
+                        52.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        &e,
+                        false,
+                        true,
+                        Some(e.clone()),
+                    );
+                    running_flag.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let _ = std::fs::remove_file(&zip_dest);
+                let _ = std::fs::remove_dir_all(&extract_dir);
+            } else if !bin_path.is_file() {
+                let err = format!("请先将 whisper-server 放入 {}", bin_dir.display());
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "error",
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &err,
+                    false,
+                    true,
+                    Some(err.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+
+        if !model_path.is_file() {
+            let urls = installer::build_hf_urls(
+                cfg.download_mirror,
+                &cfg.custom_mirror_base,
+                installer::WHISPER_TURBO_HF_REPO,
+                installer::WHISPER_TURBO_MODEL_FILENAME,
+            );
+            emit_whisper_download_progress(
+                &app_clone,
+                "model",
+                55.0,
+                0.0,
+                installer::WHISPER_TURBO_MODEL_MB,
+                0.0,
+                "正在下载 Whisper-Large-v3-Turbo (Q5_0)...",
+                false,
+                false,
+                None,
+            );
+            if let Err(e) = installer::download_file_resumable(
+                &urls,
+                &model_path,
+                installer::WHISPER_TURBO_MODEL_MB,
+                &cancel_flag,
+                |pct, dl, tot, speed| {
+                    emit_whisper_download_progress(
+                        &app_clone,
+                        "model",
+                        55.0 + pct * 0.40,
+                        dl,
+                        tot,
+                        speed,
+                        format!("正在下载 Whisper-Large-v3-Turbo ({dl:.1}/{tot:.1} MB)..."),
+                        false,
+                        false,
+                        None,
+                    );
+                },
+            )
+            .await
+            {
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "error",
+                    55.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &e,
+                    false,
+                    true,
+                    Some(e.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+
+        emit_whisper_download_progress(
+            &app_clone,
+            "starting",
+            96.0,
+            installer::WHISPER_TURBO_MODEL_MB,
+            installer::WHISPER_TURBO_MODEL_MB,
+            0.0,
+            "正在启动 Whisper-Large-v3-Turbo 识别服务...",
+            false,
+            false,
+            None,
+        );
+
+        let st = app_clone.state::<AppState>();
+        let bin_str = bin_path.to_string_lossy().to_string();
+        let model_str = model_path.to_string_lossy().to_string();
+        let whisper_url = {
+            if let Ok(mut rt) = st.runtime.lock() {
+                rt.config.whisper_binary_path = bin_str;
+                rt.config.whisper_model_path = model_str;
+                rt.config.asr_engine_mode = AsrEngineMode::WhisperTurbo;
+                let _ = storage::save_config(&st.data_dir, &rt.config);
+                rt.config.whisper_server_url.clone()
+            } else {
+                cfg.whisper_server_url.clone()
+            }
+        };
+
+        if let Ok(mut srv) = st.whisper_server.lock() {
+            if let Some(mut old) = srv.take() {
+                old.stop();
+            }
+        }
+
+        match WhisperServerHandle::spawn(&bin_path, &model_path, &whisper_url, use_cuda) {
+            Ok(handle) => {
+                if let Ok(mut srv) = st.whisper_server.lock() {
+                    *srv = Some(handle);
+                }
+                if let Ok(mut rt) = st.runtime.lock() {
+                    rt.whisper_server_running = true;
+                    rt.whisper_ready = false;
+                }
+                emit_snapshot(&app_clone, &st);
+                spawn_whisper_readiness_watcher(app_clone.clone(), whisper_url);
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "done",
+                    100.0,
+                    installer::WHISPER_TURBO_MODEL_MB,
+                    installer::WHISPER_TURBO_MODEL_MB,
+                    0.0,
+                    "Whisper-Large-v3-Turbo 安装并启动成功",
+                    true,
+                    false,
+                    None,
+                );
+            }
+            Err(e) => {
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "error",
+                    96.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &e,
+                    false,
+                    true,
+                    Some(e.clone()),
+                );
+            }
+        }
+        running_flag.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+fn cancel_qwen3_asr_install(state: State<'_, AppState>) {
+    state.qwen3_asr_download_cancel.store(true, Ordering::SeqCst);
+}
+
+fn emit_qwen3_download_progress(
+    app: &AppHandle,
+    variant: &str,
+    percent: f64,
+    downloaded_mb: f64,
+    total_mb: f64,
+    speed_mb_s: f64,
+    detail: impl Into<String>,
+    finished: bool,
+    failed: bool,
+    error_message: Option<String>,
+) {
+    let _ = app.emit(
+        "qwen3-asr-download-progress",
+        Qwen3AsrDownloadProgress {
+            variant: variant.to_string(),
+            percent: percent.clamp(0.0, 100.0),
+            downloaded_mb,
+            total_mb,
+            speed_mb_s,
+            detail: detail.into(),
+            finished,
+            failed,
+            error_message,
+        },
+    );
+}
+
+#[tauri::command]
+async fn install_qwen3_asr(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    variant: String,
+) -> Result<(), String> {
+    let Some(spec) = installer::qwen3_asr_spec(&variant) else {
+        return Err(format!("不支持的 Qwen3-ASR 规格: {variant}"));
+    };
+
+    if state
+        .qwen3_asr_download_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Qwen3-ASR 模型正在下载中，请稍候".to_string());
+    }
+    state.qwen3_asr_download_cancel.store(false, Ordering::SeqCst);
+
+    let (asr_dir_raw, mirror, custom_mirror_base) = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        (
+            rt.config.asr_model_dir.clone(),
+            rt.config.download_mirror,
+            rt.config.custom_mirror_base.clone(),
+        )
+    };
+
+    let cancel_flag = Arc::clone(&state.qwen3_asr_download_cancel);
+    let running_flag = Arc::clone(&state.qwen3_asr_download_running);
+    let app_clone = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let asr_dir = llm_server::resolve_workspace_or_exe_path(&asr_dir_raw);
+        let dest_dir = asr_dir.join(spec.dir_name);
+        if let Err(e) = std::fs::create_dir_all(dest_dir.join("tokenizer")) {
+            let msg = format!("创建 Qwen3-ASR 目录失败: {e}");
+            emit_qwen3_download_progress(
+                &app_clone,
+                spec.variant,
+                0.0,
+                0.0,
+                spec.total_mb,
+                0.0,
+                &msg,
+                false,
+                true,
+                Some(msg.clone()),
+            );
+            running_flag.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        let mut completed_mb = 0.0_f64;
+        for fspec in spec.files {
+            if cancel_flag.load(Ordering::Relaxed) {
+                let msg = "用户已取消 Qwen3-ASR 下载".to_string();
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    (completed_mb / spec.total_mb) * 95.0,
+                    completed_mb,
+                    spec.total_mb,
+                    0.0,
+                    &msg,
+                    false,
+                    true,
+                    Some(msg.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            let dest = dest_dir.join(fspec.rel_path);
+            let exists_non_empty = dest.is_file()
+                && std::fs::metadata(&dest)
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false);
+            if exists_non_empty {
+                completed_mb = (completed_mb + fspec.size_mb).min(spec.total_mb);
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    (completed_mb / spec.total_mb) * 95.0,
+                    completed_mb,
+                    spec.total_mb,
+                    0.0,
+                    format!("已跳过完整文件：{}", fspec.rel_path),
+                    false,
+                    false,
+                    None,
+                );
+                continue;
+            }
+
+            let mirror_label = match mirror {
+                DownloadMirror::CnMirror => "魔搭 ModelScope 国内镜像",
+                DownloadMirror::GithubOfficial => "HuggingFace 官方源",
+                DownloadMirror::Custom => "自定义镜像源",
+                DownloadMirror::LocalOffline => "本地离线模式",
+            };
+            let urls = installer::build_qwen3_file_urls(
+                mirror,
+                &custom_mirror_base,
+                &spec,
+                fspec,
+            );
+            emit_qwen3_download_progress(
+                &app_clone,
+                spec.variant,
+                ((completed_mb / spec.total_mb) * 95.0).max(0.5),
+                completed_mb,
+                spec.total_mb,
+                0.0,
+                format!("正在通过 [{mirror_label}] 准备下载 {}...", fspec.rel_path),
+                false,
+                false,
+                None,
+            );
+
+            if let Err(e) = installer::download_file_resumable(
+                &urls,
+                &dest,
+                fspec.size_mb,
+                &cancel_flag,
+                |_, dl_mb, _tot_mb, speed| {
+                    let overall_dl = (completed_mb + dl_mb).min(spec.total_mb);
+                    let overall_pct = ((overall_dl / spec.total_mb) * 95.0).clamp(0.5, 95.0);
+                    emit_qwen3_download_progress(
+                        &app_clone,
+                        spec.variant,
+                        overall_pct,
+                        overall_dl,
+                        spec.total_mb,
+                        speed,
+                        format!("[{mirror_label}] 正在下载 {} ({overall_dl:.1}/{:.1} MB)...", fspec.rel_path, spec.total_mb),
+                        false,
+                        false,
+                        None,
+                    );
+                },
+            )
+            .await
+            {
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    (completed_mb / spec.total_mb) * 95.0,
+                    completed_mb,
+                    spec.total_mb,
+                    0.0,
+                    &e,
+                    false,
+                    true,
+                    Some(e.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+            completed_mb = (completed_mb + fspec.size_mb).min(spec.total_mb);
+        }
+
+        emit_qwen3_download_progress(
+            &app_clone,
+            spec.variant,
+            97.0,
+            spec.total_mb,
+            spec.total_mb,
+            0.0,
+            format!("正在加载 {} 识别引擎...", spec.display_name),
+            false,
+            false,
+            None,
+        );
+
+        let target_mode = if spec.variant == "1.7b" {
+            AsrEngineMode::Qwen3Asr17B
+        } else {
+            AsrEngineMode::Qwen3Asr06B
+        };
+
+        let st = app_clone.state::<AppState>();
+        if let Ok(mut wsrv) = st.whisper_server.lock() {
+            if let Some(mut old) = wsrv.take() {
+                old.stop();
+            }
+        }
+        let (asr_lang, hotwords) = {
+            let mut rt = st.runtime.lock().unwrap();
+            rt.config.asr_engine_mode = target_mode;
+            rt.asr_loaded = false;
+            rt.whisper_server_running = false;
+            rt.whisper_ready = false;
+            let _ = storage::save_config(&st.data_dir, &rt.config);
+            (rt.config.asr_language.clone(), rt.config.hotwords.clone())
+        };
+        if let Ok(mut eng_guard) = st.asr_engine.lock() {
+            *eng_guard = None;
+        }
+        emit_snapshot(&app_clone, &st);
+
+        let app_load = app_clone.clone();
+        let dir_for_load = asr_dir_raw.clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            ensure_asr_loaded(&app_load, &dir_for_load, &asr_lang, target_mode, &hotwords).is_some()
+        })
+        .await
+        .unwrap_or(false);
+
+        if loaded {
+            emit_qwen3_download_progress(
+                &app_clone,
+                spec.variant,
+                100.0,
+                spec.total_mb,
+                spec.total_mb,
+                0.0,
+                format!("{} 已安装并激活使用", spec.display_name),
+                true,
+                false,
+                None,
+            );
+        } else {
+            let err = format!(
+                "{} 权重已下载到 {}，但加载识别器失败，请点击重载或检查内存空间",
+                spec.display_name,
+                dest_dir.display()
+            );
+            emit_qwen3_download_progress(
+                &app_clone,
+                spec.variant,
+                97.0,
+                spec.total_mb,
+                spec.total_mb,
+                0.0,
+                &err,
+                false,
+                true,
+                Some(err.clone()),
+            );
+        }
+
+        running_flag.store(false, Ordering::SeqCst);
+    });
+
+    Ok(())
+}
+
 #[tauri::command]
 fn reload_asr_engine(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    let (asr_dir, asr_lang) = {
+    let (asr_dir, asr_lang, asr_mode, hotwords) = {
         let rt = state.runtime.lock().unwrap();
-        (rt.config.asr_model_dir.clone(), rt.config.asr_language.clone())
+        (
+            rt.config.asr_model_dir.clone(),
+            rt.config.asr_language.clone(),
+            rt.config.asr_engine_mode,
+            rt.config.hotwords.clone(),
+        )
     };
     {
         let mut guard = state.asr_engine.lock().unwrap();
         *guard = None;
     }
-    let loaded = ensure_asr_loaded(&app, &asr_dir, &asr_lang).is_some();
+    let loaded = ensure_asr_loaded(&app, &asr_dir, &asr_lang, asr_mode, &hotwords).is_some();
     let mut rt = state.runtime.lock().unwrap();
     rt.asr_loaded = loaded;
     let snap = rt.snapshot();
@@ -2516,6 +4328,654 @@ fn get_system_language() -> String {
     platform::detect_system_language().to_string()
 }
 
+fn emit_meeting_state(app: &AppHandle, state: &AppState) {
+    if let Ok(guard) = state.runtime.lock() {
+        let snap = guard.snapshot();
+        let _ = app.emit("meeting-updated", &snap.meeting);
+        let _ = app.emit("state-changed", snap);
+    }
+}
+
+fn update_meeting_progress(app: &AppHandle, status: MeetingStatus, percent: f64, detail: String) {
+    let st = app.state::<AppState>();
+    if let Ok(mut rt) = st.runtime.lock() {
+        rt.meeting.status = status;
+        rt.meeting.progress_percent = percent;
+        rt.meeting.progress_detail = detail;
+    }
+    emit_meeting_state(app, &st);
+}
+
+fn fail_meeting_pipeline(app: &AppHandle, err: String) {
+    let st = app.state::<AppState>();
+    st.meeting_processing.store(false, Ordering::SeqCst);
+    if let Ok(mut rt) = st.runtime.lock() {
+        rt.meeting.status = MeetingStatus::Error;
+        rt.meeting.progress_detail = err.clone();
+        rt.meeting.error_message = Some(err);
+    }
+    emit_meeting_state(app, &st);
+    hide_overlay_win(app);
+}
+
+fn start_meeting_internal(app: &AppHandle, mode: MeetingMode) -> Result<MeetingLiveState, String> {
+    let st = app.state::<AppState>();
+    st.mark_user_activity();
+    if st.meeting_processing.load(Ordering::SeqCst) {
+        return Err("上一场会议正在做声纹分离或纪要整理，请稍候".to_string());
+    }
+    if st
+        .meeting_recorder
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+    {
+        return Err("会议正在录制中".to_string());
+    }
+
+    let (preferred_mic, meetings_dir, asr_dir, asr_lang, asr_mode, hotwords) = {
+        let rt = st
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        (
+            rt.config.selected_mic.clone(),
+            st.meetings_dir.clone(),
+            rt.config.asr_model_dir.clone(),
+            rt.config.asr_language.clone(),
+            rt.config.asr_engine_mode,
+            rt.config.hotwords.clone(),
+        )
+    };
+
+    let preview_asr = ensure_asr_loaded(app, &asr_dir, &asr_lang, asr_mode, &hotwords);
+    let session_id = meeting::new_meeting_session_id();
+    let session_dir = meetings_dir.join(&session_id);
+    let rec = MeetingRecorderHandle::start(
+        app.clone(),
+        mode,
+        session_id.clone(),
+        session_dir,
+        preferred_mic,
+        preview_asr,
+    )?;
+
+    {
+        let mut guard = st
+            .meeting_recorder
+            .lock()
+            .map_err(|_| "meeting recorder lock poisoned".to_string())?;
+        *guard = Some(rec);
+    }
+
+    let live = {
+        let mut rt = st.runtime.lock().unwrap();
+        rt.meeting = MeetingLiveState {
+            status: MeetingStatus::Recording,
+            mode: Some(mode),
+            session_id: Some(session_id),
+            elapsed_sec: 0,
+            progress_percent: 0.0,
+            progress_detail: match mode {
+                MeetingMode::OfflineMic => "正在录制线下会议（单麦克风）...".to_string(),
+                MeetingMode::OnlineDual => "正在录制线上会议（麦克风 + 系统内录）...".to_string(),
+            },
+            live_preview: String::new(),
+            current_record: rt.meeting.current_record.clone(),
+            error_message: None,
+        };
+        rt.meeting.clone()
+    };
+
+    emit_meeting_state(app, &st);
+    show_overlay(app);
+    Ok(live)
+}
+
+fn stop_meeting_internal(app: &AppHandle) -> Result<MeetingLiveState, String> {
+    let st = app.state::<AppState>();
+    let recorder = {
+        let mut guard = st
+            .meeting_recorder
+            .lock()
+            .map_err(|_| "meeting recorder lock poisoned".to_string())?;
+        guard.take()
+    };
+
+    let Some(rec) = recorder else {
+        return Err("当前没有正在录制的会议".to_string());
+    };
+
+    let stop_info = rec.stop();
+    st.mark_user_activity();
+    st.meeting_processing.store(true, Ordering::SeqCst);
+
+    let (
+        asr_dir,
+        asr_lang,
+        asr_mode,
+        mirror,
+        custom_mirror,
+        endpoint,
+        custom_meeting_prompt,
+        asr_hotwords,
+        llm_hotwords,
+        meeting_scope,
+        logs_dir,
+        meetings_dir,
+        cancel_flag,
+        live_snap,
+    ) = {
+        let mut rt = st.runtime.lock().unwrap();
+        rt.meeting.status = MeetingStatus::DownloadingModels;
+        rt.meeting.elapsed_sec = stop_info.duration_sec;
+        rt.meeting.progress_percent = 5.0;
+        rt.meeting.progress_detail = "正在检查声纹分离模型...".to_string();
+        rt.meeting.error_message = None;
+        let ep = llm::resolve_active_endpoint(&rt.config);
+        let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
+        let scope = RecordScope::from_engine_source(if ep.is_cloud {
+            EngineSource::Cloud
+        } else {
+            EngineSource::Local
+        });
+        (
+            rt.config.asr_model_dir.clone(),
+            rt.config.asr_language.clone(),
+            rt.config.asr_engine_mode,
+            rt.config.download_mirror,
+            rt.config.custom_mirror_base.clone(),
+            ep,
+            rt.config.system_prompts.meeting_minutes.clone(),
+            rt.config.hotwords.clone(),
+            llm_hw,
+            scope,
+            st.logs_dir.clone(),
+            st.meetings_dir.clone(),
+            Arc::clone(&st.setup_cancel),
+            rt.meeting.clone(),
+        )
+    };
+    emit_meeting_state(app, &st);
+
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let diar_dir = meeting::resolve_diarization_dir(&asr_dir);
+        let app_dl = app_clone.clone();
+        let (seg_model, emb_model) = match meeting::ensure_diarization_models(
+            &diar_dir,
+            mirror,
+            &custom_mirror,
+            &cancel_flag,
+            |pct, msg| {
+                update_meeting_progress(
+                    &app_dl,
+                    MeetingStatus::DownloadingModels,
+                    5.0 + pct * 0.20,
+                    msg,
+                );
+            },
+        )
+        .await
+        {
+            Ok(paths) => paths,
+            Err(e) => {
+                fail_meeting_pipeline(&app_clone, e);
+                return;
+            }
+        };
+
+        update_meeting_progress(
+            &app_clone,
+            MeetingStatus::Diarizing,
+            28.0,
+            "正在加载语音识别引擎与音频轨道...".to_string(),
+        );
+
+        let app_asr = app_clone.clone();
+        let asr_dir_clone = asr_dir.clone();
+        let asr_lang_clone = asr_lang.clone();
+        let hw_for_meeting = asr_hotwords.clone();
+        let asr_opt = tokio::task::spawn_blocking(move || {
+            ensure_asr_loaded(&app_asr, &asr_dir_clone, &asr_lang_clone, asr_mode, &hw_for_meeting)
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(asr_engine) = asr_opt else {
+            fail_meeting_pipeline(
+                &app_clone,
+                "语音识别引擎未就绪，请先在向导或引擎设置中下载 ASR 模型".to_string(),
+            );
+            return;
+        };
+
+        let mode = stop_info.mode;
+        let mic_wav = stop_info.mic_wav.clone();
+        let sys_wav = stop_info.sys_wav.clone();
+        let app_diar = app_clone.clone();
+        let asr_for_diar = Arc::clone(&asr_engine);
+
+        let diar_res = tokio::task::spawn_blocking(move || -> Result<(Vec<meeting::RawSpeakerTurn>, Vec<f32>, Option<Vec<f32>>), String> {
+            let mic_samples = meeting::read_wav_16k_f32(&mic_wav)?;
+            let sys_samples = if let Some(ref sp) = sys_wav {
+                Some(meeting::read_wav_16k_f32(sp)?)
+            } else {
+                None
+            };
+
+            let turns = match mode {
+                MeetingMode::OfflineMic => {
+                    let app_cb = app_diar.clone();
+                    let raw = meeting::diarize_samples(
+                        &mic_samples,
+                        &seg_model,
+                        &emb_model,
+                        "spk",
+                        "说话人",
+                        true,
+                        move |ratio| {
+                            update_meeting_progress(
+                                &app_cb,
+                                MeetingStatus::Diarizing,
+                                30.0 + ratio * 22.0,
+                                format!("正在做离线声纹分离 ({:.0}%)...", ratio * 100.0),
+                            );
+                        },
+                    )?;
+                    meeting::merge_and_sort_turns(raw, 1.2, 22.0)
+                }
+                MeetingMode::OnlineDual => {
+                    let sys_ref = sys_samples.as_deref().unwrap_or(&[]);
+                    let app_cb = app_diar.clone();
+                    let mut remote_turns = meeting::diarize_samples(
+                        sys_ref,
+                        &seg_model,
+                        &emb_model,
+                        "remote",
+                        "参会人",
+                        false,
+                        move |ratio| {
+                            update_meeting_progress(
+                                &app_cb,
+                                MeetingStatus::Diarizing,
+                                30.0 + ratio * 20.0,
+                                format!("正在分离线上参会人声纹 ({:.0}%)...", ratio * 100.0),
+                            );
+                        },
+                    )?;
+                    let mut mic_turns =
+                        meeting::segment_mic_turns(&mic_samples, asr_for_diar.vad_model_path());
+                    remote_turns.append(&mut mic_turns);
+                    meeting::merge_and_sort_turns(remote_turns, 1.2, 22.0)
+                }
+            };
+
+            Ok((turns, mic_samples, sys_samples))
+        })
+        .await;
+
+        let (turns, mic_samples, sys_samples) = match diar_res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                fail_meeting_pipeline(&app_clone, e);
+                return;
+            }
+            Err(e) => {
+                fail_meeting_pipeline(&app_clone, format!("声纹分离任务异常: {e}"));
+                return;
+            }
+        };
+
+        update_meeting_progress(
+            &app_clone,
+            MeetingStatus::Transcribing,
+            55.0,
+            format!("正在转写 {} 段语音片段...", turns.len()),
+        );
+
+        let app_tr = app_clone.clone();
+        let asr_for_tr = Arc::clone(&asr_engine);
+        let utterances = tokio::task::spawn_blocking(move || {
+            meeting::transcribe_merged_turns(
+                &turns,
+                &mic_samples,
+                sys_samples.as_deref(),
+                &asr_for_tr,
+                |done, total| {
+                    let ratio = done as f64 / total.max(1) as f64;
+                    update_meeting_progress(
+                        &app_tr,
+                        MeetingStatus::Transcribing,
+                        55.0 + ratio * 25.0,
+                        format!("正在按声纹转写第 {done}/{total} 段..."),
+                    );
+                },
+            )
+        })
+        .await
+        .unwrap_or_default();
+
+        let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let title_prefix = match mode {
+            MeetingMode::OfflineMic => "线下会议",
+            MeetingMode::OnlineDual => "线上会议",
+        };
+        let fallback_title = format!("{title_prefix} {}", &created_at);
+
+        update_meeting_progress(
+            &app_clone,
+            MeetingStatus::Summarizing,
+            82.0,
+            format!("正在用 {} 分段整理会议纪要...", endpoint.model),
+        );
+
+        let app_sum = app_clone.clone();
+        let summary_markdown = meeting::generate_meeting_summary_with_fallback(
+            &endpoint,
+            &custom_meeting_prompt,
+            &llm_hotwords,
+            &fallback_title,
+            mode,
+            &utterances,
+            |done, total| {
+                let ratio = done as f64 / total.max(1) as f64;
+                update_meeting_progress(
+                    &app_sum,
+                    MeetingStatus::Summarizing,
+                    82.0 + ratio * 12.0,
+                    format!("正在汇总第 {done}/{total} 段纪要..."),
+                );
+            },
+        )
+        .await;
+
+        update_meeting_progress(
+            &app_clone,
+            MeetingStatus::Summarizing,
+            96.0,
+            "正在自动提炼会议标题...".to_string(),
+        );
+        let transcript_preview = build_meeting_transcript_preview(&utterances);
+        let title = llm::generate_meeting_title_via_endpoint(
+            &endpoint,
+            &summary_markdown,
+            &transcript_preview,
+        )
+        .await
+        .unwrap_or(fallback_title);
+
+        let mut record = MeetingRecord {
+            id: stop_info.session_id.clone(),
+            title,
+            mode,
+            created_at,
+            duration_sec: stop_info.duration_sec,
+            speaker_count: meeting::count_distinct_speakers(&utterances),
+            utterances,
+            summary_markdown,
+            markdown_path: String::new(),
+        };
+
+        if let Err(e) =
+            meeting::save_meeting_record_vault(&meetings_dir, meeting_scope, &logs_dir, &mut record)
+        {
+            fail_meeting_pipeline(&app_clone, e);
+            return;
+        }
+
+        let st_done = app_clone.state::<AppState>();
+        let vault_allows_view = st_done
+            .vault
+            .lock()
+            .map(|v| v.require_unlocked(&logs_dir).is_ok())
+            .unwrap_or(false);
+        st_done.meeting_processing.store(false, Ordering::SeqCst);
+        if let Ok(mut rt) = st_done.runtime.lock() {
+            rt.meeting.status = MeetingStatus::Completed;
+            rt.meeting.progress_percent = 100.0;
+            if vault_allows_view {
+                rt.meeting.progress_detail = "会议整理完成".to_string();
+                rt.meeting.current_record = Some(record);
+            } else {
+                rt.meeting.progress_detail = "会议已加密归档，请解锁隐私锁后查看".to_string();
+                rt.meeting.current_record = None;
+            }
+            rt.meeting.error_message = None;
+        }
+        emit_meeting_state(&app_clone, &st_done);
+        hide_overlay_win(&app_clone);
+    });
+
+    Ok(live_snap)
+}
+
+fn build_meeting_transcript_preview(utterances: &[state::MeetingUtterance]) -> String {
+    utterances
+        .iter()
+        .filter(|u| !u.text.trim().is_empty())
+        .take(14)
+        .map(|u| format!("[{}] {}", u.speaker_label, u.text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn handle_meeting_hotkey(app: &AppHandle, target_mode: MeetingMode) {
+    let st = app.state::<AppState>();
+    let (active_mode, is_recording, is_processing) = {
+        let active_rec = st.meeting_recorder.lock().map(|g| g.is_some()).unwrap_or(false);
+        let cur_mode = st.runtime.lock().ok().and_then(|rt| rt.meeting.mode);
+        let proc_busy = st.meeting_processing.load(Ordering::SeqCst);
+        (cur_mode, active_rec, proc_busy)
+    };
+
+    if is_processing {
+        return;
+    }
+
+    if is_recording {
+        if active_mode == Some(target_mode) {
+            let _ = stop_meeting_internal(app);
+        } else {
+            if let Ok(mut rt) = st.runtime.lock() {
+                rt.meeting.progress_detail = "已有另一场会议正在录制，请先按原快捷键结束".to_string();
+            }
+            emit_meeting_state(app, &st);
+        }
+    } else {
+        let _ = start_meeting_internal(app, target_mode);
+    }
+}
+
+#[tauri::command]
+fn start_meeting(app: AppHandle, mode: MeetingMode) -> Result<MeetingLiveState, String> {
+    start_meeting_internal(&app, mode)
+}
+
+#[tauri::command]
+fn stop_meeting(app: AppHandle) -> Result<MeetingLiveState, String> {
+    stop_meeting_internal(&app)
+}
+
+#[tauri::command]
+fn get_meeting_state(state: State<'_, AppState>) -> MeetingLiveState {
+    state
+        .runtime
+        .lock()
+        .map(|rt| rt.meeting.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn list_meeting_records(
+    state: State<'_, AppState>,
+    scope: Option<RecordScope>,
+) -> Result<Vec<MeetingRecordSummary>, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    meeting::list_meeting_records_vault(&state.meetings_dir, scope, &state.logs_dir, &vault)
+}
+
+#[tauri::command]
+fn load_meeting_record(
+    state: State<'_, AppState>,
+    id: String,
+    scope: Option<RecordScope>,
+) -> Result<MeetingRecord, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|_| "vault lock poisoned".to_string())?;
+    meeting::load_meeting_record_vault(&state.meetings_dir, scope, &state.logs_dir, &vault, &id)
+}
+
+#[tauri::command]
+fn rename_meeting_speaker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    speaker_id: String,
+    new_label: String,
+    scope: Option<RecordScope>,
+) -> Result<MeetingRecord, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let updated = {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        meeting::rename_speaker_in_record_vault(
+            &state.meetings_dir,
+            scope,
+            &state.logs_dir,
+            &vault,
+            &id,
+            &speaker_id,
+            &new_label,
+        )?
+    };
+    if let Ok(mut rt) = state.runtime.lock() {
+        if rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str()) {
+            rt.meeting.current_record = Some(updated.clone());
+        }
+    }
+    emit_meeting_state(&app, &state);
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn resummarize_meeting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    scope: Option<RecordScope>,
+) -> Result<MeetingRecord, String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    let mut rec = {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        meeting::load_meeting_record_vault(&state.meetings_dir, scope, &state.logs_dir, &vault, &id)?
+    };
+
+    let (endpoint, custom_meeting_prompt, hotwords, meetings_dir, logs_dir) = {
+        let rt = state
+            .runtime
+            .lock()
+            .map_err(|_| "runtime state lock poisoned".to_string())?;
+        let ep = match scope {
+            RecordScope::Local => {
+                if !rt.llm_ready {
+                    return Err(
+                        "本地大模型未就绪：为严格隔离隐私，本地会议纪要仅允许由本地模型重新整理"
+                            .to_string(),
+                    );
+                }
+                llm::resolve_local_endpoint(&rt.config)
+            }
+            RecordScope::Cloud => llm::resolve_cloud_only_endpoint(&rt.config).ok_or_else(|| {
+                "云端引擎尚未就绪或未完成隐私确认，无法重新生成云端会议纪要".to_string()
+            })?,
+        };
+        let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
+        (
+            ep,
+            rt.config.system_prompts.meeting_minutes.clone(),
+            llm_hw,
+            state.meetings_dir.clone(),
+            state.logs_dir.clone(),
+        )
+    };
+
+    rec.summary_markdown = meeting::generate_meeting_summary_with_fallback(
+        &endpoint,
+        &custom_meeting_prompt,
+        &hotwords,
+        &rec.title,
+        rec.mode,
+        &rec.utterances,
+        |_, _| {},
+    )
+    .await;
+    let transcript_preview = build_meeting_transcript_preview(&rec.utterances);
+    if let Ok(ai_title) = llm::generate_meeting_title_via_endpoint(
+        &endpoint,
+        &rec.summary_markdown,
+        &transcript_preview,
+    )
+    .await
+    {
+        rec.title = ai_title;
+    }
+    meeting::save_meeting_record_vault(&meetings_dir, scope, &logs_dir, &mut rec)?;
+    if let Ok(mut rt) = state.runtime.lock() {
+        if rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str()) {
+            rt.meeting.current_record = Some(rec.clone());
+        }
+    }
+    emit_meeting_state(&app, &state);
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_meeting_record(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    scope: Option<RecordScope>,
+) -> Result<(), String> {
+    let scope = scope.unwrap_or(RecordScope::Local);
+    {
+        let vault = state
+            .vault
+            .lock()
+            .map_err(|_| "vault lock poisoned".to_string())?;
+        meeting::delete_meeting_record_scoped(
+            &state.meetings_dir,
+            scope,
+            &state.logs_dir,
+            &vault,
+            &id,
+        )?;
+    }
+    if let Ok(mut rt) = state.runtime.lock() {
+        if rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str()) {
+            rt.meeting.current_record = None;
+            if rt.meeting.status == MeetingStatus::Completed {
+                rt.meeting.status = MeetingStatus::Idle;
+            }
+        }
+    }
+    emit_meeting_state(&app, &state);
+    Ok(())
+}
+
 struct TrayMenuHandles {
     hotkeys: MenuItem<tauri::Wry>,
     overlay: MenuItem<tauri::Wry>,
@@ -2553,6 +5013,7 @@ fn apply_tray_language(app: &AppHandle, lang: &str) {
 
 fn handle_review_hotkey(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state.mark_user_activity();
     if let Ok(mut guard) = state.runtime.lock() {
         guard.config.mode = InputMode::Review;
         let _ = storage::save_config(&state.data_dir, &guard.config);
@@ -2580,7 +5041,24 @@ fn handle_quick_hotkey_toggle(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if !platform::ensure_single_instance_or_activate_existing() {
+    let startup = StartupArgs::parse(std::env::args().skip(1));
+    if startup.hotkey_daemon {
+        platform::run_hotkey_wake_daemon();
+        return;
+    }
+
+    let focus_existing = !startup.background && startup.initial_trigger.is_none();
+    let mut acquired = platform::ensure_single_instance_or_activate_existing(focus_existing);
+    if !acquired && startup.software_webview {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if platform::ensure_single_instance_or_activate_existing(focus_existing) {
+                acquired = true;
+                break;
+            }
+        }
+    }
+    if !acquired {
         return;
     }
     let builder = tauri::Builder::default();
@@ -2605,12 +5083,13 @@ pub fn run() {
     );
 
     let app = builder
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = app
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
             let logs_dir = storage::resolve_logs_dir();
+            let meetings_dir = storage::resolve_meetings_dir();
             let today_log_path = storage::today_log_file_path(&logs_dir)
                 .to_string_lossy()
                 .to_string();
@@ -2619,18 +5098,77 @@ pub fn run() {
             let warmup_cfg = config.clone();
             let startup_ui_lang = platform::resolve_ui_language(&config.ui_language);
 
-            let state = AppState::new(config, data_dir, logs_dir, today_log_path, setup_required);
+            let state = AppState::new(
+                config,
+                data_dir,
+                logs_dir,
+                meetings_dir,
+                today_log_path,
+                setup_required,
+            );
             let hk_cfg_arc = Arc::clone(&state.hotkey_config);
             let capture_arc = Arc::clone(&state.hotkey_capture_mode);
             let toggle_active_arc = Arc::clone(&state.toggle_session_active);
+            let ui_ready_arc = Arc::clone(&state.ui_ready);
+            let diag_data_dir = state.data_dir.clone();
             app.manage(state);
 
+            let mut main_shown_at_boot = false;
             if let Some(main_win) = app.get_webview_window("main") {
                 let win_for_close = main_win.clone();
+                let app_for_close = app.handle().clone();
                 main_win.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
+                        let st = app_for_close.state::<AppState>();
+                        let _ = lock_vault_and_clear_sensitive_runtime(&app_for_close, &st, false);
                         let _ = win_for_close.hide();
+                    }
+                });
+                let should_show_main = setup_required
+                    || startup.software_webview
+                    || (!startup.background
+                        && !matches!(
+                            startup.initial_trigger,
+                            Some(StartupTrigger::Hold | StartupTrigger::Toggle)
+                        ));
+                main_shown_at_boot = should_show_main;
+                if should_show_main {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+            }
+
+            append_startup_diag(
+                &diag_data_dir,
+                &format!(
+                    "setup start: version={} setup_required={setup_required} software_webview={} should_show_main={main_shown_at_boot}",
+                    env!("CARGO_PKG_VERSION"),
+                    startup.software_webview
+                ),
+            );
+
+            #[cfg(target_os = "windows")]
+            if main_shown_at_boot && !startup.software_webview {
+                let watchdog_app = app.handle().clone();
+                let watchdog_ui_ready = Arc::clone(&ui_ready_arc);
+                let watchdog_dir = diag_data_dir.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(6));
+                    if !watchdog_ui_ready.load(Ordering::SeqCst) {
+                        append_startup_diag(
+                            &watchdog_dir,
+                            "WebView2 UI did not signal ready within 6s; relaunching with --software-webview",
+                        );
+                        if let Ok(exe) = std::env::current_exe() {
+                            use std::os::windows::process::CommandExt;
+                            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                            let _ = std::process::Command::new(exe)
+                                .arg("--software-webview")
+                                .creation_flags(CREATE_NO_WINDOW)
+                                .spawn();
+                        }
+                        watchdog_app.exit(0);
                     }
                 });
             }
@@ -2665,7 +5203,10 @@ pub fn run() {
                 quit: item_quit.clone(),
             });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
+            let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-color.png"))
+                .ok()
+                .or_else(|| app.default_window_icon().cloned());
+            if let Some(icon) = tray_icon {
                 let _tray = TrayIconBuilder::new()
                     .icon(icon)
                     .menu(&tray_menu)
@@ -2740,6 +5281,12 @@ pub fn run() {
                             HotkeyAction::ReviewToggle => {
                                 handle_review_hotkey(&hk_app);
                             }
+                            HotkeyAction::MeetingOfflineToggle => {
+                                handle_meeting_hotkey(&hk_app, MeetingMode::OfflineMic);
+                            }
+                            HotkeyAction::MeetingOnlineToggle => {
+                                handle_meeting_hotkey(&hk_app, MeetingMode::OnlineDual);
+                            }
                         }
                     }
                 });
@@ -2754,6 +5301,51 @@ pub fn run() {
                 let _ = app.global_shortcut().register(review_sc);
             }
 
+            // Sync Windows login auto-start & background hotkey wake daemon.
+            let sync_auto_start = warmup_cfg.auto_start_on_login;
+            let sync_wake_daemon = warmup_cfg.hotkey_wake_daemon_enabled;
+            std::thread::spawn(move || {
+                platform::sync_startup_and_wake_daemon(sync_auto_start, sync_wake_daemon);
+            });
+
+            if !setup_required {
+                if let Some(trigger) = startup.initial_trigger {
+                    let trigger_app = app.handle().clone();
+                    let trigger_cfg = warmup_cfg.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        match trigger {
+                            StartupTrigger::Hold => {
+                                let still_pressed = trigger_cfg
+                                    .quick_hotkey
+                                    .as_ref()
+                                    .is_some_and(platform::is_hotkey_binding_currently_pressed);
+                                if still_pressed {
+                                    platform::arm_hold_hotkey_latched();
+                                    let _ = begin_listening_internal(&trigger_app, TriggerMode::Hold);
+                                } else {
+                                    let _ =
+                                        begin_listening_internal(&trigger_app, TriggerMode::Toggle);
+                                }
+                            }
+                            StartupTrigger::Toggle => {
+                                let _ = begin_listening_internal(&trigger_app, TriggerMode::Toggle);
+                            }
+                            StartupTrigger::Review => {
+                                show_main_window(&trigger_app);
+                                handle_review_hotkey(&trigger_app);
+                            }
+                            StartupTrigger::MeetingOffline => {
+                                handle_meeting_hotkey(&trigger_app, MeetingMode::OfflineMic);
+                            }
+                            StartupTrigger::MeetingOnline => {
+                                handle_meeting_hotkey(&trigger_app, MeetingMode::OnlineDual);
+                            }
+                        }
+                    });
+                }
+            }
+
             // Background warmup of local ASR & LLM engines when assets are already configured.
             let warmup_app = app.handle().clone();
             if !setup_required {
@@ -2762,9 +5354,61 @@ pub fn run() {
                         &warmup_app,
                         &warmup_cfg.asr_model_dir,
                         &warmup_cfg.asr_language,
+                        warmup_cfg.asr_engine_mode,
+                        &warmup_cfg.hotwords,
                     );
 
-                    if warmup_cfg.auto_start_llm {
+                    if warmup_cfg.asr_engine_mode == AsrEngineMode::WhisperTurbo {
+                        let (w_bin, w_model) = whisper_server::resolve_whisper_paths(&warmup_cfg);
+                        if w_bin.is_file() && w_model.is_file() {
+                            let w_up = tauri::async_runtime::block_on(
+                                whisper_server::check_whisper_health(
+                                    &warmup_cfg.whisper_server_url,
+                                ),
+                            );
+                            if w_up {
+                                let st = warmup_app.state::<AppState>();
+                                if let Ok(mut rt) = st.runtime.lock() {
+                                    rt.whisper_server_running = true;
+                                    rt.whisper_ready = true;
+                                }
+                                emit_snapshot(&warmup_app, &st);
+                            } else {
+                                let use_gpu = warmup_cfg.llm_backend == LlmBackend::Cuda
+                                    || cfg!(target_os = "macos");
+                                if let Ok(handle) = WhisperServerHandle::spawn(
+                                    &w_bin,
+                                    &w_model,
+                                    &warmup_cfg.whisper_server_url,
+                                    use_gpu,
+                                ) {
+                                    let st = warmup_app.state::<AppState>();
+                                    if let Ok(mut srv) = st.whisper_server.lock() {
+                                        *srv = Some(handle);
+                                    }
+                                    if let Ok(mut rt) = st.runtime.lock() {
+                                        rt.whisper_server_running = true;
+                                        rt.whisper_ready = false;
+                                    }
+                                    emit_snapshot(&warmup_app, &st);
+                                    spawn_whisper_readiness_watcher(
+                                        warmup_app.clone(),
+                                        warmup_cfg.whisper_server_url.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if warmup_cfg.engine_source == EngineSource::Cloud {
+                        let cloud_ready = !warmup_cfg.cloud_api.api_key.trim().is_empty();
+                        let st = warmup_app.state::<AppState>();
+                        if let Ok(mut rt) = st.runtime.lock() {
+                            rt.llm_ready = cloud_ready;
+                            rt.llm_server_running = false;
+                        }
+                        emit_snapshot(&warmup_app, &st);
+                    } else if warmup_cfg.auto_start_llm {
                         let already_up = tauri::async_runtime::block_on(llm::check_health(
                             &warmup_cfg.llm_base_url,
                             &warmup_cfg.llm_model,
@@ -2821,9 +5465,204 @@ pub fn run() {
                 }
             });
 
+            // Background silent idle history projects worker (auto-preempted on user activity,
+            // strictly isolating Local records -> Local LLM and Cloud records -> Cloud LLM).
+            let idle_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_local_buf_fp: Option<String> = None;
+                let mut last_cloud_buf_fp: Option<String> = None;
+                let mut last_emitted_state = String::new();
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    let st = idle_app.state::<AppState>();
+
+                    let (busy, idle_ms, local_ep_opt, cloud_ep_opt, history_prompt, setup_req) = {
+                        let Ok(rt) = st.runtime.lock() else {
+                            continue;
+                        };
+                        let phase_busy = rt.phase != AppPhase::Idle;
+                        let meeting_busy = matches!(
+                            rt.meeting.status,
+                            MeetingStatus::Recording
+                                | MeetingStatus::DownloadingModels
+                                | MeetingStatus::Diarizing
+                                | MeetingStatus::Transcribing
+                                | MeetingStatus::Summarizing
+                        );
+                        let setup_busy = st.setup_running.load(Ordering::Relaxed);
+                        let last_act = st.last_user_activity_epoch_ms.load(Ordering::Relaxed);
+                        let now_ms = state::epoch_ms_now();
+                        (
+                            phase_busy || meeting_busy || setup_busy,
+                            now_ms.saturating_sub(last_act),
+                            rt.llm_ready.then(|| llm::resolve_local_endpoint(&rt.config)),
+                            llm::resolve_cloud_only_endpoint(&rt.config),
+                            rt.config.system_prompts.history_projects.clone(),
+                            rt.setup_required,
+                        )
+                    };
+
+                    if setup_req || (local_ep_opt.is_none() && cloud_ep_opt.is_none()) {
+                        continue;
+                    }
+                    if busy || idle_ms < 22_000 {
+                        if busy && last_emitted_state != "paused_busy" {
+                            let s = HistoryWorkerStatus::paused_busy();
+                            last_emitted_state = s.state.clone();
+                            emit_history_worker_status(&idle_app, &st, s);
+                        } else if !busy && last_emitted_state != "idle" {
+                            let s = HistoryWorkerStatus::idle("等待空闲时段整理");
+                            last_emitted_state = s.state.clone();
+                            emit_history_worker_status(&idle_app, &st, s);
+                        }
+                        continue;
+                    }
+
+                    let today_str = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let scopes_to_check = [
+                        (RecordScope::Local, local_ep_opt),
+                        (RecordScope::Cloud, cloud_ep_opt),
+                    ];
+
+                    let mut chosen: Option<(
+                        RecordScope,
+                        llm::LlmEndpoint,
+                        String,
+                        Vec<vault::StoredLogEntry>,
+                        String,
+                        bool,
+                    )> = None;
+
+                    for (scope, ep_opt) in scopes_to_check {
+                        let Some(ep) = ep_opt else {
+                            continue;
+                        };
+                        let last_fp_ref = match scope {
+                            RecordScope::Local => last_local_buf_fp.as_deref(),
+                            RecordScope::Cloud => last_cloud_buf_fp.as_deref(),
+                        };
+                        let found_for_scope = if let Ok(vault) = st.vault.lock() {
+                            if vault.is_unlocked() || !vault::is_vault_initialized(&st.logs_dir) {
+                                let dates = vault
+                                    .list_log_dates_scoped(&st.logs_dir, scope)
+                                    .unwrap_or_default();
+                                let mut picked = None;
+                                for date in dates.into_iter().take(14) {
+                                    let Ok(entries) =
+                                        vault.read_day_entries_scoped(&st.logs_dir, scope, &date)
+                                    else {
+                                        continue;
+                                    };
+                                    if entries.is_empty() {
+                                        continue;
+                                    }
+                                    let fp = history_projects::compute_entries_fingerprint(&entries);
+                                    let cached_fp = vault
+                                        .load_summary_decrypted_scoped(&st.logs_dir, scope, &date)
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|b| {
+                                            serde_json::from_slice::<DailyProjectSummary>(&b).ok()
+                                        })
+                                        .map(|s| s.source_fingerprint);
+                                    if cached_fp.as_deref() != Some(fp.as_str()) {
+                                        picked = Some((date, entries, fp, false));
+                                        break;
+                                    }
+                                }
+                                picked
+                            } else {
+                                let buf_entries = st.snapshot_today_buffer(scope, &today_str);
+                                if buf_entries.is_empty() {
+                                    None
+                                } else {
+                                    let fp =
+                                        history_projects::compute_entries_fingerprint(&buf_entries);
+                                    if last_fp_ref != Some(fp.as_str()) {
+                                        Some((today_str.clone(), buf_entries, fp, true))
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((d, e, fp, from_buf)) = found_for_scope {
+                            chosen = Some((scope, ep, d, e, fp, from_buf));
+                            break;
+                        }
+                    }
+
+                    let Some((target_scope, endpoint, target_date, entries, fp, from_today_buf)) =
+                        chosen
+                    else {
+                        if last_emitted_state != "idle" {
+                            let s = HistoryWorkerStatus::idle("历史项目已同步整理");
+                            last_emitted_state = s.state.clone();
+                            emit_history_worker_status(&idle_app, &st, s);
+                        }
+                        continue;
+                    };
+
+                    let running_st = HistoryWorkerStatus::running(&target_date);
+                    emit_history_worker_status(&idle_app, &st, running_st);
+
+                    let cancel_notify = Arc::clone(&st.idle_cancel_notify);
+                    match history_projects::summarize_day_entries(
+                        &endpoint,
+                        &history_prompt,
+                        &target_date,
+                        &entries,
+                        Some(cancel_notify),
+                    )
+                    .await
+                    {
+                        Ok(summary) => {
+                            if let Ok(json_bytes) = serde_json::to_vec(&summary) {
+                                if vault::save_summary_encrypted_or_plain_scoped(
+                                    &st.logs_dir,
+                                    target_scope,
+                                    &target_date,
+                                    &json_bytes,
+                                )
+                                .is_ok()
+                                {
+                                    if from_today_buf {
+                                        match target_scope {
+                                            RecordScope::Local => last_local_buf_fp = Some(fp),
+                                            RecordScope::Cloud => last_cloud_buf_fp = Some(fp),
+                                        }
+                                    }
+                                    let _ = idle_app.emit("history-projects-updated", &target_date);
+                                }
+                            }
+                            let done_st = HistoryWorkerStatus::idle("历史项目已同步整理");
+                            last_emitted_state = done_st.state.clone();
+                            emit_history_worker_status(&idle_app, &st, done_st);
+                        }
+                        Err(e) => {
+                            if e.contains("让位") {
+                                let paused = HistoryWorkerStatus::paused_busy();
+                                last_emitted_state = paused.state.clone();
+                                emit_history_worker_status(&idle_app, &st, paused);
+                            } else {
+                                let err_st =
+                                    HistoryWorkerStatus::idle(format!("等待重试: {e}"));
+                                last_emitted_state = err_st.state.clone();
+                                emit_history_worker_status(&idle_app, &st, err_st);
+                                tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                            }
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            mark_ui_ready,
+            report_frontend_error,
             get_snapshot,
             set_mode,
             update_config,
@@ -2839,7 +5678,18 @@ pub fn run() {
             polish_raw_text,
             paste_to_active_window,
             check_llm_health,
+            detect_cloud_api_config,
+            test_cloud_api_connection,
+            get_default_system_prompts,
+            open_external_url,
             check_asr_status,
+            check_whisper_status,
+            start_whisper_server,
+            stop_whisper_server,
+            install_whisper_turbo,
+            cancel_whisper_install,
+            install_qwen3_asr,
+            cancel_qwen3_asr_install,
             start_llm_server,
             stop_llm_server,
             reload_asr_engine,
@@ -2854,6 +5704,25 @@ pub fn run() {
             check_macos_permissions,
             open_macos_privacy_settings,
             get_system_language,
+            start_meeting,
+            stop_meeting,
+            get_meeting_state,
+            list_meeting_records,
+            load_meeting_record,
+            rename_meeting_speaker,
+            resummarize_meeting,
+            delete_meeting_record,
+            get_vault_status,
+            setup_vault_pin,
+            unlock_vault,
+            lock_vault,
+            change_vault_pin,
+            reset_vault_and_wipe,
+            get_history_timeline,
+            get_day_review_detail,
+            summarize_history_day_now,
+            export_day_log_markdown,
+            get_history_worker_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShionType");
@@ -2861,11 +5730,85 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
+            if let Ok(mut mr) = state.meeting_recorder.lock() {
+                if let Some(rec) = mr.take() {
+                    let _ = rec.stop();
+                }
+            }
             if let Ok(mut srv) = state.llm_server.lock() {
                 if let Some(mut handle) = srv.take() {
                     handle.stop();
                 }
             };
+            if let Ok(mut wsrv) = state.whisper_server.lock() {
+                if let Some(mut handle) = wsrv.take() {
+                    handle.stop();
+                }
+            };
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_args_parse_handles_daemon_background_and_triggers() {
+        assert_eq!(
+            StartupArgs::parse(["--hotkey-daemon"]),
+            StartupArgs {
+                hotkey_daemon: true,
+                background: false,
+                software_webview: false,
+                initial_trigger: None,
+            }
+        );
+        assert_eq!(
+            StartupArgs::parse(["--background", "--trigger=hold"]),
+            StartupArgs {
+                hotkey_daemon: false,
+                background: true,
+                software_webview: false,
+                initial_trigger: Some(StartupTrigger::Hold),
+            }
+        );
+        assert_eq!(
+            StartupArgs::parse(["--autostart", "--trigger=meeting_online"]),
+            StartupArgs {
+                hotkey_daemon: false,
+                background: true,
+                software_webview: false,
+                initial_trigger: Some(StartupTrigger::MeetingOnline),
+            }
+        );
+        assert_eq!(
+            StartupArgs::parse(["--software-webview"]),
+            StartupArgs {
+                hotkey_daemon: false,
+                background: false,
+                software_webview: true,
+                initial_trigger: None,
+            }
+        );
+        assert_eq!(
+            StartupArgs::parse(["--trigger=toggle"]).initial_trigger,
+            Some(StartupTrigger::Toggle)
+        );
+        assert_eq!(
+            StartupArgs::parse(["--trigger=review"]).initial_trigger,
+            Some(StartupTrigger::Review)
+        );
+        assert_eq!(
+            StartupArgs::parse(["--trigger=meeting_offline"]).initial_trigger,
+            Some(StartupTrigger::MeetingOffline)
+        );
+    }
+
+    #[test]
+    fn default_config_enables_autostart_and_wake_daemon() {
+        let cfg = AppConfig::default();
+        assert!(cfg.auto_start_on_login);
+        assert!(cfg.hotkey_wake_daemon_enabled);
+    }
 }

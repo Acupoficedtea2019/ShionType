@@ -48,6 +48,7 @@ const K_VK_RETURN: u16 = 0x24;
 const K_VK_ESCAPE: u16 = 0x35;
 const K_VK_DELETE: u16 = 0x33;
 const K_VK_ANSI_V: u16 = 0x09;
+const K_VK_LEFT_ARROW: u16 = 0x7B;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -453,6 +454,17 @@ pub fn send_backspaces(count: usize) -> Result<(), String> {
     Ok(())
 }
 
+pub fn select_left_chars(count: usize) -> Result<(), String> {
+    for _ in 0..count {
+        unsafe {
+            post_tagged_key(K_VK_LEFT_ARROW, true, Some(K_CG_EVENT_FLAG_MASK_SHIFT))?;
+            post_tagged_key(K_VK_LEFT_ARROW, false, Some(K_CG_EVENT_FLAG_MASK_SHIFT))?;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
 pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
     match name.trim() {
         "RightAlt" | "AltRight" => Some(0x3D),
@@ -517,6 +529,10 @@ pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
         "Digit7" | "7" => Some(0x1A),
         "Digit8" | "8" => Some(0x1C),
         "Digit9" | "9" => Some(0x19),
+        "ArrowLeft" => Some(0x7B),
+        "ArrowRight" => Some(0x7C),
+        "ArrowDown" => Some(0x7D),
+        "ArrowUp" => Some(0x7E),
         _ => None,
     }
 }
@@ -577,6 +593,8 @@ struct HookSharedState {
     hold_held: AtomicBool,
     toggle_key_held: AtomicBool,
     review_held: AtomicBool,
+    meeting_offline_held: AtomicBool,
+    meeting_online_held: AtomicBool,
     tap_port: AtomicPtr<c_void>,
 }
 
@@ -637,6 +655,16 @@ unsafe extern "C" fn cg_event_callback(
         if let Some(ref rb) = cfg.review_binding {
             if key_name_to_mac_keycode(&rb.key) == Some(keycode) {
                 shared.review_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mo) = cfg.meeting_offline_binding {
+            if key_name_to_mac_keycode(&mo.key) == Some(keycode) {
+                shared.meeting_offline_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mon) = cfg.meeting_online_binding {
+            if key_name_to_mac_keycode(&mon.key) == Some(keycode) {
+                shared.meeting_online_held.store(false, Ordering::SeqCst);
             }
         }
     }
@@ -738,6 +766,29 @@ unsafe extern "C" fn cg_event_callback(
         }
     }
 
+    if cfg.meeting_enabled && is_down {
+        if let Some(ref mo) = cfg.meeting_offline_binding {
+            if matches_binding(keycode, flags, mo) {
+                if !shared.meeting_offline_held.swap(true, Ordering::SeqCst) {
+                    let _ = shared.event_tx.send(HotkeyAction::MeetingOfflineToggle);
+                }
+                if !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+            }
+        }
+        if let Some(ref mon) = cfg.meeting_online_binding {
+            if matches_binding(keycode, flags, mon) {
+                if !shared.meeting_online_held.swap(true, Ordering::SeqCst) {
+                    let _ = shared.event_tx.send(HotkeyAction::MeetingOnlineToggle);
+                }
+                if !is_modifier_keycode(keycode) {
+                    return ptr::null_mut();
+                }
+            }
+        }
+    }
+
     event
 }
 
@@ -755,6 +806,8 @@ pub fn start_hotkey_hook(
         hold_held: AtomicBool::new(false),
         toggle_key_held: AtomicBool::new(false),
         review_held: AtomicBool::new(false),
+        meeting_offline_held: AtomicBool::new(false),
+        meeting_online_held: AtomicBool::new(false),
         tap_port: AtomicPtr::new(ptr::null_mut()),
     });
 
