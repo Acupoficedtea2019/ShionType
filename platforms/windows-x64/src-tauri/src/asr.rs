@@ -15,6 +15,16 @@ const SAMPLE_RATE_HZ: i32 = 16_000;
 const VAD_WINDOW_SAMPLES: usize = 512;
 const QUICK_MAX_BUFFER_SAMPLES: usize = 16_000 * 180;
 const SENSE_VOICE_DIRECT_MAX_SAMPLES: usize = 16_000 * 25;
+const MAX_ONLINE_DECODE_STEPS: usize = 512;
+
+fn drain_online_decode(recognizer: &OnlineRecognizer, stream: &OnlineStream) {
+    for _ in 0..MAX_ONLINE_DECODE_STEPS {
+        if !recognizer.is_ready(stream) {
+            break;
+        }
+        recognizer.decode(stream);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct WhisperPass2Config {
@@ -350,12 +360,19 @@ pub fn preferred_asr_providers() -> Vec<&'static str> {
 }
 
 pub fn optimal_asr_threads() -> (i32, i32) {
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    let paraformer = (cores / 4).clamp(2, 4) as i32;
-    let sense_voice = (cores / 2).clamp(4, 8) as i32;
-    (paraformer, sense_voice)
+    #[cfg(target_os = "macos")]
+    {
+        return (2, 4);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let paraformer = (cores / 4).clamp(2, 4) as i32;
+        let sense_voice = (cores / 2).clamp(4, 8) as i32;
+        (paraformer, sense_voice)
+    }
 }
 
 pub struct StreamingAsrEngine {
@@ -582,9 +599,7 @@ impl StreamingAsrEngine {
             let tail_silence = vec![0.0_f32; 6400];
             stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
             stream.input_finished();
-            while recognizer.is_ready(&stream) {
-                recognizer.decode(&stream);
-            }
+            drain_online_decode(recognizer, &stream);
             return recognizer
                 .get_result(&stream)
                 .map(|r| r.text.trim().to_string())
@@ -614,7 +629,7 @@ impl StreamingAsrEngine {
     ) -> QuickTwoPassSession {
         let stream = self.online_draft.as_ref().map(|r| r.create_stream());
         let (vad, pipelined_tx, pipelined_worker) =
-            if whisper_cfg.is_none() && self.offline_precise.is_some() {
+            if !cfg!(target_os = "macos") && whisper_cfg.is_none() && self.offline_precise.is_some() {
                 if let Some(ref vp) = self.vad_path {
                     let mut vad_cfg = VadModelConfig::default();
                     vad_cfg.silero_vad = SileroVadModelConfig {
@@ -787,9 +802,7 @@ impl LivePreviewSession {
         let recognizer = self.engine.online_draft.as_ref()?;
         if !samples_16k.is_empty() {
             self.stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
-            while recognizer.is_ready(&self.stream) {
-                recognizer.decode(&self.stream);
-            }
+            drain_online_decode(recognizer, &self.stream);
         }
 
         let current = recognizer
@@ -889,9 +902,7 @@ impl QuickTwoPassSession {
         if let (Some(recognizer), Some(stream)) = (&self.engine.online_draft, &self.stream) {
             if !samples_16k.is_empty() {
                 stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
-                while recognizer.is_ready(stream) {
-                    recognizer.decode(stream);
-                }
+                drain_online_decode(recognizer, stream);
             }
 
             let current = recognizer
@@ -1033,9 +1044,7 @@ impl QuickTwoPassSession {
             let tail_silence = vec![0.0_f32; 6400];
             stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
             stream.input_finished();
-            while recognizer.is_ready(stream) {
-                recognizer.decode(stream);
-            }
+            drain_online_decode(recognizer, stream);
             let current = recognizer
                 .get_result(stream)
                 .map(|r| r.text.trim().to_string())
@@ -1127,9 +1136,7 @@ impl ContinuousQuickSession {
                 recognizer.reset(stream);
             } else if !samples_16k.is_empty() {
                 stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
-                while recognizer.is_ready(stream) {
-                    recognizer.decode(stream);
-                }
+                drain_online_decode(recognizer, stream);
                 let current = recognizer
                     .get_result(stream)
                     .map(|r| r.text.trim().to_string())
@@ -1201,9 +1208,7 @@ impl ContinuousQuickSession {
             let tail_silence = vec![0.0_f32; 6400];
             stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
             stream.input_finished();
-            while recognizer.is_ready(stream) {
-                recognizer.decode(stream);
-            }
+            drain_online_decode(recognizer, stream);
             let text = recognizer
                 .get_result(stream)
                 .map(|r| r.text.trim().to_string())
@@ -1519,9 +1524,7 @@ impl ReviewSession {
             (ReviewInner::Paraformer { stream }, _, Some(recognizer)) => {
                 if !samples_16k.is_empty() {
                     stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
-                    while recognizer.is_ready(stream) {
-                        recognizer.decode(stream);
-                    }
+                    drain_online_decode(recognizer, stream);
                 }
 
                 let current = recognizer
@@ -1611,9 +1614,7 @@ impl ReviewSession {
                 let tail_silence = vec![0.0_f32; 6400];
                 stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
                 stream.input_finished();
-                while recognizer.is_ready(stream) {
-                    recognizer.decode(stream);
-                }
+                drain_online_decode(recognizer, stream);
                 let text = recognizer
                     .get_result(stream)
                     .map(|r| r.text.trim().to_string())

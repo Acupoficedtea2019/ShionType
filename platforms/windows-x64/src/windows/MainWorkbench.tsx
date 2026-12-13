@@ -748,6 +748,29 @@ export function MainWorkbench({
     };
   }, [macPermIncomplete, refreshMacPerm]);
 
+  useEffect(() => {
+    if (snapshot?.phase !== "polishing") return;
+    const pollId = window.setInterval(() => {
+      void invoke<AppSnapshot>("get_snapshot")
+        .then((s) => setSnapshot(s))
+        .catch(() => {});
+    }, 1500);
+    return () => {
+      window.clearInterval(pollId);
+    };
+  }, [snapshot?.phase]);
+
+  const handleCopyDiagnostics = useCallback(() => {
+    void invoke<string>("get_recent_startup_log")
+      .then((text) => navigator.clipboard.writeText(text))
+      .then(() => {
+        showToast(wt.voice.diagCopiedToast);
+      })
+      .catch((err) => {
+        showToast(String(err));
+      });
+  }, [showToast, wt.voice.diagCopiedToast]);
+
   const engineSource: EngineSource = snapshot?.config.engine_source ?? "local";
   const isCloudEngine = engineSource === "cloud";
   const cloudKeyEncrypted = Boolean(snapshot?.cloud_api_key_encrypted);
@@ -1784,12 +1807,26 @@ export function MainWorkbench({
                       borderColor: "var(--danger-border)",
                       background: "var(--danger-soft)",
                       color: "var(--danger)",
+                      display: "flex",
+                      alignItems: "flex-start",
+                      justifyContent: "space-between",
+                      gap: 12,
                     }}
                   >
-                    <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
-                      {wt.voice.errorBannerTitle}
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 4 }}>
+                        {wt.voice.errorBannerTitle}
+                      </div>
+                      <div style={{ fontSize: 13, lineHeight: 1.5 }}>{snapshot.last_error}</div>
                     </div>
-                    <div style={{ fontSize: 13, lineHeight: 1.5 }}>{snapshot.last_error}</div>
+                    <button
+                      type="button"
+                      className="wx-btn"
+                      style={{ flexShrink: 0 }}
+                      onClick={handleCopyDiagnostics}
+                    >
+                      {wt.voice.copyDiagBtn}
+                    </button>
                   </div>
                 )}
 
@@ -1813,8 +1850,7 @@ export function MainWorkbench({
                           if (manualPending) return;
                           setManualPending(true);
                           void invoke<AppSnapshot>("toggle_manual_listening")
-                            .then((nextSnap) => {
-                              setSnapshot(nextSnap);
+                            .then(() => {
                               if (IS_MAC) void refreshMacPerm();
                             })
                             .catch((err) => {
@@ -1823,6 +1859,9 @@ export function MainWorkbench({
                             })
                             .finally(() => {
                               setManualPending(false);
+                              void invoke<AppSnapshot>("get_snapshot")
+                                .then((s) => setSnapshot(s))
+                                .catch(() => {});
                             });
                         }}
                       >
@@ -1833,27 +1872,36 @@ export function MainWorkbench({
                             : wt.voice.manualStartBtn}
                       </button>
                       {snapshot?.phase === "polishing" && (
-                        <button
-                          type="button"
-                          className="wx-btn"
-                          disabled={manualPending}
-                          onClick={() => {
-                            if (manualPending) return;
-                            setManualPending(true);
-                            void invoke<AppSnapshot>("cancel_listening")
-                              .then((nextSnap) => {
-                                setSnapshot(nextSnap);
-                              })
-                              .catch((err) => {
-                                showToast(String(err));
-                              })
-                              .finally(() => {
-                                setManualPending(false);
-                              });
-                          }}
-                        >
-                          {wt.voice.manualCancelBtn}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            disabled={manualPending}
+                            onClick={() => {
+                              if (manualPending) return;
+                              setManualPending(true);
+                              void invoke<AppSnapshot>("cancel_listening")
+                                .catch((err) => {
+                                  showToast(String(err));
+                                })
+                                .finally(() => {
+                                  setManualPending(false);
+                                  void invoke<AppSnapshot>("get_snapshot")
+                                    .then((s) => setSnapshot(s))
+                                    .catch(() => {});
+                                });
+                            }}
+                          >
+                            {wt.voice.manualCancelBtn}
+                          </button>
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={handleCopyDiagnostics}
+                          >
+                            {wt.voice.copyDiagBtn}
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>

@@ -1159,6 +1159,30 @@ pub fn try_fast_path_quick_clean(
     try_fast_path_quick_clean_with_context(pre_corrected, style, prev_context, None)
 }
 
+pub async fn is_local_server_ready_fast(base_url: &str, timeout: Duration) -> bool {
+    let clean_base = base_url.trim_end_matches('/');
+    let Ok(client) = http_client_for_url(base_url, false) else {
+        return false;
+    };
+    let health_url = format!("{clean_base}/health");
+    match client.get(&health_url).timeout(timeout).send().await {
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            if resp.status().is_success() {
+                return true;
+            }
+            if code == 404 || code == 405 {
+                let models_url = format!("{clean_base}/v1/models");
+                if let Ok(m_resp) = client.get(&models_url).timeout(timeout).send().await {
+                    return m_resp.status().is_success();
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
     let clean_base = base_url.trim_end_matches('/');
     let url = format!("{clean_base}/health");
@@ -1363,7 +1387,11 @@ async fn send_single_endpoint_completion(
             if use_json_mode && matches!(status.as_u16(), 400 | 422 | 501) {
                 continue;
             }
-            let body = resp.text().await.unwrap_or_default();
+            let body = tokio::time::timeout(Duration::from_secs(3), resp.text())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
             let clipped_body: String = body.chars().take(280).collect();
             let msg = crate::secrets::redact_secret_in_text(&format!("{svc_label}错误 {status}: {clipped_body}"), api_key);
             return Err(msg);

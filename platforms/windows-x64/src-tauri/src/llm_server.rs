@@ -101,30 +101,41 @@ pub fn build_llama_server_args(
         }
     }
 
+    let is_metal = backend == LlmBackend::Metal;
     args.extend([
         "-c".to_string(),
-        "8192".to_string(),
-        "-ctk".to_string(),
-        "q8_0".to_string(),
-        "-ctv".to_string(),
-        "q8_0".to_string(),
+        if is_metal { "4096" } else { "8192" }.to_string(),
+    ]);
+    if !is_metal {
+        args.extend([
+            "-ctk".to_string(),
+            "q8_0".to_string(),
+            "-ctv".to_string(),
+            "q8_0".to_string(),
+        ]);
+    }
+    args.extend([
         "--cache-prompt".to_string(),
         "--chat-template-kwargs".to_string(),
         r#"{"enable_thinking":false}"#.to_string(),
     ]);
 
     if enable_advanced_kv {
-        args.extend([
-            "-np".to_string(),
-            "1".to_string(),
-            "-fa".to_string(),
-            "on".to_string(),
-            "--cache-reuse".to_string(),
-            "256".to_string(),
-        ]);
+        if is_metal {
+            args.extend(["-np".to_string(), "2".to_string()]);
+        } else {
+            args.extend([
+                "-np".to_string(),
+                "1".to_string(),
+                "-fa".to_string(),
+                "on".to_string(),
+                "--cache-reuse".to_string(),
+                "256".to_string(),
+            ]);
+        }
     }
 
-    if enable_speculative {
+    if enable_speculative && !is_metal {
         args.extend([
             "--spec-type".to_string(),
             "ngram-simple".to_string(),
@@ -369,5 +380,12 @@ mod tests {
         let compat = build_llama_server_args(model, 18080, LlmBackend::Metal, 8, false, false);
         assert!(!compat.contains(&"-np".to_string()));
         assert!(!compat.contains(&"-fa".to_string()));
+
+        let metal = build_llama_server_args(model, 18080, LlmBackend::Metal, 8, true, true);
+        assert!(metal.windows(2).any(|w| w == ["-c", "4096"]));
+        assert!(metal.windows(2).any(|w| w == ["-np", "2"]));
+        assert!(!metal.contains(&"-ctk".to_string()));
+        assert!(!metal.contains(&"--cache-reuse".to_string()));
+        assert!(!metal.contains(&"--spec-type".to_string()));
     }
 }

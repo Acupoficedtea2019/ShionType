@@ -454,6 +454,13 @@ async fn commit_quick_segment(
     let commit_started = Instant::now();
     let diag_data_dir = state.data_dir.clone();
     let mut local_fallback_notice: Option<String> = None;
+    let is_cloud_ep = endpoint.is_cloud;
+    let raw_chars = raw_trimmed.chars().count();
+
+    append_startup_diag(
+        &diag_data_dir,
+        &format!("[dictation] 3_commit_start raw_chars={raw_chars} is_cloud={is_cloud_ep}"),
+    );
 
     let prev_ctx = if prev_ctx_str.is_empty() {
         None
@@ -477,6 +484,25 @@ async fn commit_quick_segment(
     let prompt_active = !system_prompts.quick_clean.trim().is_empty();
     let effective_template =
         llm::resolve_effective_template(configured_template, &pre_corrected, app_context.as_deref());
+
+    let make_local_fallback = |reason: String| -> (SegmentOutcome, Option<String>) {
+        let fallback_text = match punctuation_style {
+            PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&pre_corrected),
+            PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&pre_corrected),
+            PunctuationStyle::Smart | PunctuationStyle::CleanOnly => pre_corrected.clone(),
+        };
+        let short_reason: String = reason.chars().take(42).collect();
+        (
+            SegmentOutcome::Ok {
+                cleaned: fallback_text,
+                duration_ms: Some(0),
+                model_used: "ASR 直出（本地整理跳过）".to_string(),
+                template_label: format!("降级直出 · {short_reason}"),
+                snippet_used: false,
+            },
+            Some(reason),
+        )
+    };
 
     let outcome = if let Some(expanded) = llm::apply_voice_snippets(&raw_trimmed, &snippets)
         .or_else(|| llm::apply_voice_snippets(&pre_corrected, &snippets))
@@ -525,22 +551,74 @@ async fn commit_quick_segment(
     } else {
         None
     } {
-        match llm::apply_voice_transform_via_endpoint(
-            &endpoint,
-            &transform_cmd,
-            &hotwords,
-            app_context.as_deref(),
-        )
-        .await
+        if !endpoint.is_cloud
+            && !llm::is_local_server_ready_fast(
+                &endpoint.base_url,
+                std::time::Duration::from_millis(1200),
+            )
+            .await
         {
-            Ok(res) => SegmentOutcome::Ok {
-                cleaned: res.cleaned_text,
-                duration_ms: Some(res.duration_ms),
-                model_used: res.model,
-                template_label: transform_cmd.label,
-                snippet_used: true,
-            },
-            Err(err) => SegmentOutcome::Err(err),
+            append_startup_diag(
+                &diag_data_dir,
+                "[dictation] 4_llm_not_ready_fast_fallback (transform)",
+            );
+            let (fb_outcome, fb_notice) = make_local_fallback(
+                "本地大模型服务未就绪或繁忙，已直出语音识别结果（可在「模型引擎」查看或启动本地服务）"
+                    .to_string(),
+            );
+            local_fallback_notice = fb_notice;
+            fb_outcome
+        } else {
+            let outer_secs = if endpoint.is_cloud { 25 } else { 8 };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(outer_secs),
+                llm::apply_voice_transform_via_endpoint(
+                    &endpoint,
+                    &transform_cmd,
+                    &hotwords,
+                    app_context.as_deref(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(res)) => SegmentOutcome::Ok {
+                    cleaned: res.cleaned_text,
+                    duration_ms: Some(res.duration_ms),
+                    model_used: res.model,
+                    template_label: transform_cmd.label,
+                    snippet_used: true,
+                },
+                Ok(Err(err)) => {
+                    if !endpoint.is_cloud {
+                        append_startup_diag(
+                            &diag_data_dir,
+                            &format!("[dictation] 4_llm_fallback (transform) err={err}"),
+                        );
+                        let (fb_outcome, fb_notice) = make_local_fallback(format!(
+                            "本地模型整理超时或不可用，已直接输出识别结果：{err}"
+                        ));
+                        local_fallback_notice = fb_notice;
+                        fb_outcome
+                    } else {
+                        SegmentOutcome::Err(err)
+                    }
+                }
+                Err(_) => {
+                    if !endpoint.is_cloud {
+                        append_startup_diag(
+                            &diag_data_dir,
+                            "[dictation] 4_llm_fallback (transform) outer_timeout=8s",
+                        );
+                        let (fb_outcome, fb_notice) = make_local_fallback(
+                            "本地模型响应超时 (8s)，已直接输出识别结果".to_string(),
+                        );
+                        local_fallback_notice = fb_notice;
+                        fb_outcome
+                    } else {
+                        SegmentOutcome::Err("云端模型响应超时 (25s)".to_string())
+                    }
+                }
+            }
         }
     } else if punctuation_style == PunctuationStyle::RawNoPunct
         && effective_template == PolishTemplate::QuickClean
@@ -572,89 +650,119 @@ async fn commit_quick_segment(
             snippet_used: false,
         }
     } else {
-        match llm::polish_text_via_endpoint_with_memory(
-            &endpoint,
-            effective_template,
-            punctuation_style,
-            &hotwords,
-            prev_ctx,
-            app_context.as_deref(),
-            mem_ctx.memory_prompt_hint.as_deref(),
-            &pre_corrected,
-            &system_prompts,
-        )
-        .await
+        if !endpoint.is_cloud
+            && !llm::is_local_server_ready_fast(
+                &endpoint.base_url,
+                std::time::Duration::from_millis(1200),
+            )
+            .await
         {
-            Ok(res) => {
-                if let Some(expanded) = llm::apply_voice_snippets(&res.cleaned_text, &snippets) {
-                    let rendered =
-                        extensions::expand_dynamic_variables(&expanded, weather_snap.as_ref());
-                    SegmentOutcome::Ok {
-                        cleaned: rendered,
-                        duration_ms: Some(res.duration_ms),
-                        model_used: res.model,
-                        template_label: "口令展开".to_string(),
-                        snippet_used: true,
-                    }
-                } else if let Some((dyn_text, dyn_label)) = extensions::try_builtin_dynamic_command(
-                    &res.cleaned_text,
-                    weather_enabled,
-                    weather_snap.as_ref(),
-                ) {
-                    SegmentOutcome::Ok {
-                        cleaned: dyn_text,
-                        duration_ms: Some(res.duration_ms),
-                        model_used: res.model,
-                        template_label: dyn_label.to_string(),
-                        snippet_used: true,
-                    }
-                } else if let Some(calc_result) = if smart_calc_enabled {
-                    extensions::try_evaluate_trailing_calc(&res.cleaned_text)
-                } else {
-                    None
-                } {
-                    SegmentOutcome::Ok {
-                        cleaned: calc_result,
-                        duration_ms: Some(res.duration_ms),
-                        model_used: "本地算式计算".to_string(),
-                        template_label: "算式补全".to_string(),
-                        snippet_used: true,
-                    }
-                } else {
-                    let t_label = if effective_template == PolishTemplate::QuickClean {
-                        llm::punctuation_style_label(punctuation_style).to_string()
+            append_startup_diag(&diag_data_dir, "[dictation] 4_llm_not_ready_fast_fallback");
+            let (fb_outcome, fb_notice) = make_local_fallback(
+                "本地大模型服务未就绪或繁忙，已直出语音识别结果（可在「模型引擎」查看或启动本地服务）"
+                    .to_string(),
+            );
+            local_fallback_notice = fb_notice;
+            fb_outcome
+        } else {
+            let outer_secs = if endpoint.is_cloud { 15 } else { 8 };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(outer_secs),
+                llm::polish_text_via_endpoint_with_memory(
+                    &endpoint,
+                    effective_template,
+                    punctuation_style,
+                    &hotwords,
+                    prev_ctx,
+                    app_context.as_deref(),
+                    mem_ctx.memory_prompt_hint.as_deref(),
+                    &pre_corrected,
+                    &system_prompts,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(res)) => {
+                    if let Some(expanded) = llm::apply_voice_snippets(&res.cleaned_text, &snippets) {
+                        let rendered =
+                            extensions::expand_dynamic_variables(&expanded, weather_snap.as_ref());
+                        SegmentOutcome::Ok {
+                            cleaned: rendered,
+                            duration_ms: Some(res.duration_ms),
+                            model_used: res.model,
+                            template_label: "口令展开".to_string(),
+                            snippet_used: true,
+                        }
+                    } else if let Some((dyn_text, dyn_label)) =
+                        extensions::try_builtin_dynamic_command(
+                            &res.cleaned_text,
+                            weather_enabled,
+                            weather_snap.as_ref(),
+                        )
+                    {
+                        SegmentOutcome::Ok {
+                            cleaned: dyn_text,
+                            duration_ms: Some(res.duration_ms),
+                            model_used: res.model,
+                            template_label: dyn_label.to_string(),
+                            snippet_used: true,
+                        }
+                    } else if let Some(calc_result) = if smart_calc_enabled {
+                        extensions::try_evaluate_trailing_calc(&res.cleaned_text)
                     } else {
-                        llm::template_label(effective_template).to_string()
-                    };
-                    SegmentOutcome::Ok {
-                        cleaned: res.cleaned_text,
-                        duration_ms: Some(res.duration_ms),
-                        model_used: res.model,
-                        template_label: t_label,
-                        snippet_used: false,
+                        None
+                    } {
+                        SegmentOutcome::Ok {
+                            cleaned: calc_result,
+                            duration_ms: Some(res.duration_ms),
+                            model_used: "本地算式计算".to_string(),
+                            template_label: "算式补全".to_string(),
+                            snippet_used: true,
+                        }
+                    } else {
+                        let t_label = if effective_template == PolishTemplate::QuickClean {
+                            llm::punctuation_style_label(punctuation_style).to_string()
+                        } else {
+                            llm::template_label(effective_template).to_string()
+                        };
+                        SegmentOutcome::Ok {
+                            cleaned: res.cleaned_text,
+                            duration_ms: Some(res.duration_ms),
+                            model_used: res.model,
+                            template_label: t_label,
+                            snippet_used: false,
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                if !endpoint.is_cloud {
-                    let fallback_text = match punctuation_style {
-                        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&pre_corrected),
-                        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&pre_corrected),
-                        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => pre_corrected.clone(),
-                    };
-                    let short_err: String = err.chars().take(42).collect();
-                    local_fallback_notice = Some(format!(
-                        "本地模型整理超时或不可用，已直接输出识别结果：{err}"
-                    ));
-                    SegmentOutcome::Ok {
-                        cleaned: fallback_text,
-                        duration_ms: Some(0),
-                        model_used: "ASR 直出（本地整理降级）".to_string(),
-                        template_label: format!("降级直出 · {short_err}"),
-                        snippet_used: false,
+                Ok(Err(err)) => {
+                    if !endpoint.is_cloud {
+                        append_startup_diag(
+                            &diag_data_dir,
+                            &format!("[dictation] 4_llm_fallback err={err}"),
+                        );
+                        let (fb_outcome, fb_notice) = make_local_fallback(format!(
+                            "本地模型整理超时或不可用，已直接输出识别结果：{err}"
+                        ));
+                        local_fallback_notice = fb_notice;
+                        fb_outcome
+                    } else {
+                        SegmentOutcome::Err(err)
                     }
-                } else {
-                    SegmentOutcome::Err(err)
+                }
+                Err(_) => {
+                    if !endpoint.is_cloud {
+                        append_startup_diag(
+                            &diag_data_dir,
+                            "[dictation] 4_llm_fallback outer_timeout=8s",
+                        );
+                        let (fb_outcome, fb_notice) = make_local_fallback(
+                            "本地模型响应超时 (8s)，已直接输出识别结果".to_string(),
+                        );
+                        local_fallback_notice = fb_notice;
+                        fb_outcome
+                    } else {
+                        SegmentOutcome::Err("云端模型响应超时 (15s)".to_string())
+                    }
                 }
             }
         }
@@ -1010,6 +1118,9 @@ fn begin_listening_internal(
                 let consumer_app = app_clone.clone();
                 let toggle_app_ctx = initial_app_context.clone();
                 tauri::async_runtime::spawn(async move {
+                    let _toggle_guard = PolishingPhaseGuard {
+                        app: consumer_app.clone(),
+                    };
                     while let Some(seg_text) = seg_rx.recv().await {
                         if consumer_app
                             .state::<AppState>()
@@ -1076,9 +1187,11 @@ fn begin_listening_internal(
                         rt.phase = AppPhase::Polishing;
                     }
                     emit_snapshot(&app_clone, &st);
+                    append_startup_diag(&st.data_dir, "[dictation] toggle_finish_tail_start");
                     if let Some(tail) = session.finish_tail() {
                         let _ = seg_tx.send(tail);
                     }
+                    append_startup_diag(&st.data_dir, "[dictation] toggle_finish_tail_done");
                 }
                 drop(seg_tx);
 
@@ -1330,6 +1443,35 @@ fn cancel_listening_internal(app: &AppHandle) -> Result<AudioStopResult, String>
     Ok(result)
 }
 
+struct PolishingPhaseGuard {
+    app: AppHandle,
+}
+
+impl Drop for PolishingPhaseGuard {
+    fn drop(&mut self) {
+        let st = self.app.state::<AppState>();
+        let should_reset = st
+            .runtime
+            .lock()
+            .map(|mut rt| {
+                if rt.phase == AppPhase::Polishing {
+                    rt.phase = AppPhase::Idle;
+                    rt.active_trigger_mode = None;
+                    rt.partial_text.clear();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if should_reset {
+            append_startup_diag(&st.data_dir, "[dictation] PolishingPhaseGuard forced reset to Idle");
+            emit_snapshot(&self.app, &st);
+            hide_overlay_win(&self.app);
+        }
+    }
+}
+
 fn finish_listening_internal(
     app: &AppHandle,
     auto_polish_and_paste: bool,
@@ -1361,7 +1503,7 @@ fn finish_listening_internal(
         });
     }
 
-    let (mode, inline_override, active_trigger) = {
+    let (mode, inline_override, active_trigger, draft_backup, asr_mode) = {
         let rt = state
             .runtime
             .lock()
@@ -1370,6 +1512,8 @@ fn finish_listening_internal(
             rt.config.mode,
             rt.config.inline_override_experimental,
             rt.active_trigger_mode,
+            rt.partial_text.clone(),
+            rt.config.asr_engine_mode,
         )
     };
 
@@ -1407,18 +1551,49 @@ fn finish_listening_internal(
         let app_clone = app.clone();
         let diag_dir = state.data_dir.clone();
         tauri::async_runtime::spawn(async move {
+            let _phase_guard = PolishingPhaseGuard {
+                app: app_clone.clone(),
+            };
+            append_startup_diag(&diag_dir, "[dictation] 1_asr_join_start");
             let join_started = Instant::now();
+            let asr_timeout_secs = match asr_mode {
+                AsrEngineMode::SenseVoice => 6,
+                _ => 12,
+            };
             let finish = match worker {
-                Some(h) => tauri::async_runtime::spawn_blocking(move || h.join().ok())
+                Some(h) => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(asr_timeout_secs),
+                        tauri::async_runtime::spawn_blocking(move || h.join().ok()),
+                    )
                     .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(WorkerFinish {
-                        final_raw_text: String::new(),
-                        typed_in_dialog: String::new(),
-                        initial_hwnd: 0,
-                        initial_app_context: None,
-                    }),
+                    {
+                        Ok(joined) => joined.ok().flatten().unwrap_or(WorkerFinish {
+                            final_raw_text: String::new(),
+                            typed_in_dialog: String::new(),
+                            initial_hwnd: 0,
+                            initial_app_context: None,
+                        }),
+                        Err(_) => {
+                            let draft_chars = draft_backup.chars().count();
+                            append_startup_diag(
+                                &diag_dir,
+                                &format!(
+                                    "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) fallback_draft_chars={draft_chars}"
+                                ),
+                            );
+                            if let Ok(mut g) = app_clone.state::<AppState>().asr_engine.lock() {
+                                *g = None;
+                            }
+                            WorkerFinish {
+                                final_raw_text: draft_backup,
+                                typed_in_dialog: String::new(),
+                                initial_hwnd: 0,
+                                initial_app_context: None,
+                            }
+                        }
+                    }
+                }
                 None => WorkerFinish {
                     final_raw_text: String::new(),
                     typed_in_dialog: String::new(),
@@ -1535,6 +1710,44 @@ fn mark_ui_ready(state: State<'_, AppState>) {
 #[tauri::command]
 fn report_frontend_error(state: State<'_, AppState>, message: String) {
     append_startup_diag(&state.data_dir, &format!("frontend error: {message}"));
+}
+
+fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+#[tauri::command]
+fn get_recent_startup_log(state: State<'_, AppState>) -> String {
+    let startup_path = state.data_dir.join("startup.log");
+    let mut sections = Vec::new();
+    let startup_tail = read_tail_lines(&startup_path, 45);
+    if !startup_tail.is_empty() {
+        sections.push(format!("=== startup.log ===\n{startup_tail}"));
+    }
+    let llama_bin = state
+        .runtime
+        .lock()
+        .map(|rt| rt.config.llm_binary_path.clone())
+        .unwrap_or_default();
+    if !llama_bin.trim().is_empty() {
+        if let Some(llama_dir) = llm_server::resolve_workspace_or_exe_path(&llama_bin).parent() {
+            let llama_log = llama_dir.join("llama-server.log");
+            let llama_tail = read_tail_lines(&llama_log, 20);
+            if !llama_tail.is_empty() {
+                sections.push(format!("=== llama-server.log ===\n{llama_tail}"));
+            }
+        }
+    }
+    if sections.is_empty() {
+        "暂无诊断日志".to_string()
+    } else {
+        sections.join("\n\n")
+    }
 }
 
 #[tauri::command]
@@ -6816,6 +7029,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mark_ui_ready,
             report_frontend_error,
+            get_recent_startup_log,
             get_snapshot,
             set_mode,
             update_config,
