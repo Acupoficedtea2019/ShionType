@@ -2726,6 +2726,7 @@ fn minimize_main_window(app: AppHandle) {
 #[tauri::command]
 fn set_hotkey_capture_mode(state: State<'_, AppState>, enabled: bool) {
     state.hotkey_capture_mode.store(enabled, Ordering::SeqCst);
+    platform::reset_hotkey_capture_state();
 }
 
 #[tauri::command]
@@ -5346,6 +5347,15 @@ pub fn run() {
                             }
                             HotkeyAction::MeetingOnlineToggle => {
                                 handle_meeting_hotkey(&hk_app, MeetingMode::OnlineDual);
+                            }
+                            HotkeyAction::Captured(binding) => {
+                                let _ = hk_app.emit("hotkey-captured", binding);
+                            }
+                            HotkeyAction::CapturePreview(mods) => {
+                                let _ = hk_app.emit("hotkey-capture-preview", mods);
+                            }
+                            HotkeyAction::CaptureCancelled => {
+                                let _ = hk_app.emit("hotkey-capture-cancelled", ());
                             }
                         }
                     }

@@ -1,7 +1,9 @@
-use crate::platform::{compute_overlay_anchor_pos, HotkeyAction, LogicalRect};
+use crate::platform::{
+    compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
+};
 use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tauri::{LogicalPosition, Position};
 use windows::core::{Interface, PCWSTR, PWSTR};
@@ -603,7 +605,24 @@ pub fn key_name_to_vk(name: &str) -> Option<u32> {
         "Backquote" => Some(0xC0),
         "Minus" => Some(0xBD),
         "Equal" => Some(0xBB),
+        "BracketLeft" => Some(0xDB),
+        "BracketRight" => Some(0xDD),
+        "Backslash" => Some(0xDC),
+        "Semicolon" => Some(0xBA),
+        "Quote" => Some(0xDE),
+        "Comma" => Some(0xBC),
+        "Period" => Some(0xBE),
+        "Slash" => Some(0xBF),
         "Insert" => Some(0x2D),
+        "Delete" => Some(0x2E),
+        "Home" => Some(0x24),
+        "End" => Some(0x23),
+        "PageUp" => Some(0x21),
+        "PageDown" => Some(0x22),
+        "ArrowLeft" => Some(0x25),
+        "ArrowUp" => Some(0x26),
+        "ArrowRight" => Some(0x27),
+        "ArrowDown" => Some(0x28),
         "Pause" => Some(0x13),
         "ScrollLock" => Some(0x91),
         "F1" => Some(0x70),
@@ -618,6 +637,14 @@ pub fn key_name_to_vk(name: &str) -> Option<u32> {
         "F10" => Some(0x79),
         "F11" => Some(0x7A),
         "F12" => Some(0x7B),
+        s if s.starts_with("Numpad") && s.len() == 7 => {
+            let ch = s.as_bytes()[6];
+            if ch.is_ascii_digit() {
+                Some(0x60 + (ch - b'0') as u32)
+            } else {
+                None
+            }
+        }
         s if s.starts_with("Key") && s.len() == 4 => {
             let ch = s.as_bytes()[3];
             if ch.is_ascii_uppercase() {
@@ -648,6 +675,51 @@ pub fn key_name_to_vk(name: &str) -> Option<u32> {
     }
 }
 
+pub fn vk_to_key_name(vk: u32) -> Option<String> {
+    match vk {
+        0xA5 => Some("RightAlt".to_string()),
+        0xA4 | 0x12 => Some("LeftAlt".to_string()),
+        0xA3 => Some("RightCtrl".to_string()),
+        0xA2 | 0x11 => Some("LeftCtrl".to_string()),
+        0xA1 => Some("RightShift".to_string()),
+        0xA0 | 0x10 => Some("LeftShift".to_string()),
+        0x5B => Some("LeftWin".to_string()),
+        0x5C => Some("RightWin".to_string()),
+        0x1B => Some("Escape".to_string()),
+        0x14 => Some("CapsLock".to_string()),
+        0x20 => Some("Space".to_string()),
+        0x09 => Some("Tab".to_string()),
+        0xC0 => Some("Backquote".to_string()),
+        0xBD => Some("Minus".to_string()),
+        0xBB => Some("Equal".to_string()),
+        0xDB => Some("BracketLeft".to_string()),
+        0xDD => Some("BracketRight".to_string()),
+        0xDC => Some("Backslash".to_string()),
+        0xBA => Some("Semicolon".to_string()),
+        0xDE => Some("Quote".to_string()),
+        0xBC => Some("Comma".to_string()),
+        0xBE => Some("Period".to_string()),
+        0xBF => Some("Slash".to_string()),
+        0x2D => Some("Insert".to_string()),
+        0x2E => Some("Delete".to_string()),
+        0x24 => Some("Home".to_string()),
+        0x23 => Some("End".to_string()),
+        0x21 => Some("PageUp".to_string()),
+        0x22 => Some("PageDown".to_string()),
+        0x25 => Some("ArrowLeft".to_string()),
+        0x26 => Some("ArrowUp".to_string()),
+        0x27 => Some("ArrowRight".to_string()),
+        0x28 => Some("ArrowDown".to_string()),
+        0x13 => Some("Pause".to_string()),
+        0x91 => Some("ScrollLock".to_string()),
+        0x70..=0x7B => Some(format!("F{}", vk - 0x70 + 1)),
+        0x41..=0x5A => Some(format!("Key{}", (vk as u8) as char)),
+        0x30..=0x39 => Some(format!("Digit{}", (vk as u8) as char)),
+        0x60..=0x69 => Some(format!("Numpad{}", vk - 0x60)),
+        _ => None,
+    }
+}
+
 fn is_modifier_pressed(modifier: &str) -> bool {
     unsafe {
         match modifier {
@@ -656,8 +728,16 @@ fn is_modifier_pressed(modifier: &str) -> bool {
                     || (GetAsyncKeyState(0xA4) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA5) as u16 & 0x8000) != 0
             }
-            "Ctrl" => (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0,
-            "Shift" => (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0,
+            "Ctrl" => {
+                (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0xA2) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0xA3) as u16 & 0x8000) != 0
+            }
+            "Shift" => {
+                (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0
+            }
             "Win" | "Super" => {
                 (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0
@@ -708,18 +788,34 @@ fn matches_binding(vk: u32, binding: &HotkeyBinding) -> bool {
     let Some(target_vk) = key_name_to_vk(&binding.key) else {
         return false;
     };
-    if vk != target_vk {
-        return false;
+    if vk == target_vk {
+        return binding
+            .modifiers
+            .iter()
+            .all(|m| is_modifier_pressed(m.as_str()));
     }
-    binding
-        .modifiers
-        .iter()
-        .all(|m| is_modifier_pressed(m.as_str()))
+    if is_modifier_vk(target_vk)
+        && !binding.modifiers.is_empty()
+        && binding
+            .modifiers
+            .iter()
+            .any(|m| vk_matches_modifier(vk, m.as_str()))
+    {
+        let target_held = unsafe { (GetAsyncKeyState(target_vk as i32) as u16 & 0x8000) != 0 };
+        return target_held
+            && binding
+                .modifiers
+                .iter()
+                .all(|m| vk_matches_modifier(vk, m.as_str()) || is_modifier_pressed(m.as_str()));
+    }
+    false
 }
 
 struct HookSharedState {
     config: Arc<RwLock<HotkeyRuntimeConfig>>,
     capture_mode: Arc<AtomicBool>,
+    capture_state: Mutex<HotkeyCaptureState>,
+    suppress_vk_until_up: AtomicU32,
     toggle_active: Arc<AtomicBool>,
     event_tx: mpsc::Sender<HotkeyAction>,
     hold_held: AtomicBool,
@@ -731,6 +827,18 @@ struct HookSharedState {
 }
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
+
+pub fn reset_hotkey_capture_state() {
+    if let Some(shared) = HOOK_STATE.get() {
+        if let Ok(mut st) = shared.capture_state.lock() {
+            st.reset();
+        }
+        shared.suppress_vk_until_up.store(0, Ordering::SeqCst);
+        shared.hold_held.store(false, Ordering::SeqCst);
+        shared.hold_menu_mask_pending.store(false, Ordering::SeqCst);
+        shared.toggle_key_held.store(false, Ordering::SeqCst);
+    }
+}
 
 unsafe extern "system" fn ll_keyboard_proc(
     n_code: i32,
@@ -751,14 +859,64 @@ unsafe extern "system" fn ll_keyboard_proc(
         return CallNextHookEx(None, n_code, w_param, l_param);
     };
 
-    if shared.capture_mode.load(Ordering::Relaxed) {
-        return CallNextHookEx(None, n_code, w_param, l_param);
-    }
-
     let msg = w_param.0 as u32;
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let vk = kb.vkCode;
+
+    if shared.capture_mode.load(Ordering::Relaxed) {
+        if let Some(key_name) = vk_to_key_name(vk) {
+            if let Ok(mut st) = shared.capture_state.try_lock() {
+                match st.on_key_event(&key_name, is_down) {
+                    CaptureOutcome::Captured(binding) => {
+                        shared.capture_mode.store(false, Ordering::SeqCst);
+                        if !is_modifier_vk(vk) {
+                            shared.suppress_vk_until_up.store(vk, Ordering::SeqCst);
+                        }
+                        let _ = shared.event_tx.send(HotkeyAction::Captured(binding));
+                    }
+                    CaptureOutcome::Cancelled => {
+                        shared.capture_mode.store(false, Ordering::SeqCst);
+                        shared.suppress_vk_until_up.store(vk, Ordering::SeqCst);
+                        let _ = shared.event_tx.send(HotkeyAction::CaptureCancelled);
+                    }
+                    CaptureOutcome::Preview(mods) => {
+                        let _ = shared.event_tx.send(HotkeyAction::CapturePreview(mods));
+                    }
+                    CaptureOutcome::None => {}
+                }
+            }
+        }
+        if is_down {
+            return LRESULT(1);
+        }
+        if is_up {
+            if is_modifier_vk(vk) {
+                if is_menu_or_win_modifier_vk(vk)
+                    && (msg == WM_SYSKEYUP
+                        || (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+                {
+                    send_menu_mask_key();
+                }
+                return CallNextHookEx(None, n_code, w_param, l_param);
+            }
+            return LRESULT(1);
+        }
+        return CallNextHookEx(None, n_code, w_param, l_param);
+    }
+
+    let suppressed_vk = shared.suppress_vk_until_up.load(Ordering::Relaxed);
+    if suppressed_vk != 0 && vk == suppressed_vk {
+        if is_down {
+            return LRESULT(1);
+        }
+        if is_up {
+            shared.suppress_vk_until_up.store(0, Ordering::SeqCst);
+            if !is_modifier_vk(vk) {
+                return LRESULT(1);
+            }
+        }
+    }
 
     let Ok(cfg) = shared.config.try_read() else {
         return CallNextHookEx(None, n_code, w_param, l_param);
@@ -947,6 +1105,8 @@ pub fn start_hotkey_hook(
     let _ = HOOK_STATE.set(HookSharedState {
         config,
         capture_mode,
+        capture_state: Mutex::new(HotkeyCaptureState::default()),
+        suppress_vk_until_up: AtomicU32::new(0),
         toggle_active,
         event_tx,
         hold_held: AtomicBool::new(false),
@@ -1383,6 +1543,29 @@ mod tests {
         assert_eq!(key_name_to_vk("Space"), Some(0x20));
         assert_eq!(key_name_to_vk("F2"), Some(0x71));
         assert_eq!(key_name_to_vk("KeyV"), Some(b'V' as u32));
+
+        for (name, vk) in [
+            ("RightAlt", 0xA5),
+            ("LeftAlt", 0xA4),
+            ("LeftCtrl", 0xA2),
+            ("RightCtrl", 0xA3),
+            ("LeftShift", 0xA0),
+            ("RightShift", 0xA1),
+            ("LeftWin", 0x5B),
+            ("RightWin", 0x5C),
+            ("Space", 0x20),
+            ("KeyA", b'A' as u32),
+            ("Digit1", b'1' as u32),
+            ("F12", 0x7B),
+            ("BracketLeft", 0xDB),
+            ("Slash", 0xBF),
+            ("ArrowUp", 0x26),
+            ("Numpad5", 0x65),
+        ] {
+            assert_eq!(key_name_to_vk(name), Some(vk));
+            assert_eq!(vk_to_key_name(vk).as_deref(), Some(name));
+        }
+        assert_eq!(vk_to_key_name(0x1B).as_deref(), Some("Escape"));
     }
 
     #[test]

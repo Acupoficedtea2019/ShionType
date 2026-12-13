@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { formatHotkeyLocalized, getMessages, resolveUiLanguage } from "../i18n";
+import { formatHotkeyLocalized, formatModifierLabelLocalized, getMessages, resolveUiLanguage } from "../i18n";
 import { AppIcon, SHION_AVATAR, SHION_POSES, type AppIconName, type ShionPoseKey } from "../components/AppIcon";
 import { ShionAnimatedHero } from "../components/ShionAnimatedHero";
 import { OverlayBubbleView } from "../components/OverlayBubbleView";
@@ -174,6 +174,17 @@ const MODIFIER_KEYS = new Set([
   "RightWin",
 ]);
 
+const MODIFIER_KEY_TO_GROUP: Record<string, string> = {
+  LeftCtrl: "Ctrl",
+  RightCtrl: "Ctrl",
+  LeftAlt: "Alt",
+  RightAlt: "Alt",
+  LeftShift: "Shift",
+  RightShift: "Shift",
+  LeftWin: "Win",
+  RightWin: "Win",
+};
+
 function normalizeBrowserKeyCode(code: string): string {
   const map: Record<string, string> = {
     AltRight: "RightAlt",
@@ -309,6 +320,7 @@ export function MainWorkbench({
   const [macPerm, setMacPerm] = useState<MacosPermissionStatus | null>(null);
 
   const [recordingTarget, setRecordingTarget] = useState<RecordTarget | null>(null);
+  const [recordingPreview, setRecordingPreview] = useState<string[]>([]);
   const pendingSoloModRef = useRef<string | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const glossaryFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -746,6 +758,15 @@ export function MainWorkbench({
     [snapshot, showToast, wt.toasts],
   );
 
+  const persistConfigPatchRef = useRef(persistConfigPatch);
+  persistConfigPatchRef.current = persistConfigPatch;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
+  const toastsRef = useRef(wt.toasts);
+  toastsRef.current = wt.toasts;
+  const resolvedLangRef = useRef(resolvedLang);
+  resolvedLangRef.current = resolvedLang;
+
   const requestCloudActivation = useCallback(
     (action: (privacyPatch: Partial<AppConfig>) => Promise<void>) => {
       if (snapshot?.config.cloud_privacy_acknowledged) {
@@ -935,13 +956,29 @@ export function MainWorkbench({
   }, [hoveredTimelineNode, updateTimelineBubblePos]);
 
   useEffect(() => {
-    if (!recordingTarget || !snapshot) return;
+    if (!recordingTarget) {
+      setRecordingPreview([]);
+      return;
+    }
+    let finished = false;
+    let peakMods: string[] = [];
+    const heldMods = new Set<string>();
     pendingSoloModRef.current = null;
+    setRecordingPreview([]);
     void invoke("set_hotkey_capture_mode", { enabled: true });
 
+    const canonicalModList = (keys: Iterable<string>, excludeGroup?: string): string[] => {
+      const order = ["Ctrl", "Alt", "Shift", "Win"];
+      const keyArr = Array.from(keys);
+      return order.filter((g) => g !== excludeGroup && keyArr.some((k) => MODIFIER_KEY_TO_GROUP[k] === g));
+    };
+
     const finishRecording = (binding: HotkeyBinding | null) => {
+      if (finished) return;
+      finished = true;
       const target = recordingTarget;
       setRecordingTarget(null);
+      setRecordingPreview([]);
       pendingSoloModRef.current = null;
       void invoke("set_hotkey_capture_mode", { enabled: false });
       if (!binding) return;
@@ -957,45 +994,86 @@ export function MainWorkbench({
                 ? { meeting_online_hotkey: binding }
                 : { review_hotkey: binding };
 
-      void persistConfigPatch(
+      void persistConfigPatchRef.current(
         patch,
-        wt.toasts.hotkeyUpdated(formatHotkeyLocalized(binding, resolvedLang, IS_MAC)),
+        toastsRef.current.hotkeyUpdated(
+          formatHotkeyLocalized(binding, resolvedLangRef.current, IS_MAC),
+        ),
       );
     };
+
+    const unlistenCaptured = listen<HotkeyBinding>("hotkey-captured", (ev) => {
+      finishRecording(ev.payload);
+    });
+    const unlistenPreview = listen<string[]>("hotkey-capture-preview", (ev) => {
+      if (!finished) {
+        setRecordingPreview(Array.isArray(ev.payload) ? ev.payload : []);
+      }
+    });
+    const unlistenCancelled = listen("hotkey-capture-cancelled", () => {
+      if (finished) return;
+      finishRecording(null);
+      showToastRef.current(toastsRef.current.hotkeyCancelled);
+    });
 
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
+      if (e.repeat || !e.code || e.key === "Process") {
+        return;
+      }
+
       if (e.code === "Escape") {
         finishRecording(null);
-        showToast(wt.toasts.hotkeyCancelled);
+        showToastRef.current(toastsRef.current.hotkeyCancelled);
         return;
       }
 
       const canonicalKey = normalizeBrowserKeyCode(e.code);
       if (MODIFIER_KEYS.has(canonicalKey)) {
-        pendingSoloModRef.current = canonicalKey;
+        heldMods.add(canonicalKey);
+        if (!peakMods.includes(canonicalKey)) {
+          peakMods.push(canonicalKey);
+        }
+        pendingSoloModRef.current = peakMods[0] ?? canonicalKey;
+        setRecordingPreview(canonicalModList(heldMods));
         return;
       }
 
       pendingSoloModRef.current = null;
-      const modifiers: string[] = [];
-      if (e.ctrlKey) modifiers.push("Ctrl");
-      if (e.altKey) modifiers.push("Alt");
-      if (e.shiftKey) modifiers.push("Shift");
-      if (e.metaKey) modifiers.push("Win");
+      const groups = new Set<string>(canonicalModList(heldMods));
+      if (e.ctrlKey) groups.add("Ctrl");
+      if (e.altKey) groups.add("Alt");
+      if (e.shiftKey) groups.add("Shift");
+      if (e.metaKey) groups.add("Win");
+      const modifiers = ["Ctrl", "Alt", "Shift", "Win"].filter((g) => groups.has(g));
 
       finishRecording({ modifiers, key: canonicalKey });
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (!pendingSoloModRef.current) return;
+      if (!e.code) return;
       const canonicalKey = normalizeBrowserKeyCode(e.code);
-      if (canonicalKey === pendingSoloModRef.current) {
+      if (!MODIFIER_KEYS.has(canonicalKey)) return;
+
+      heldMods.delete(canonicalKey);
+      if (peakMods.length >= 2) {
+        const lastKey = peakMods[peakMods.length - 1];
+        const excludeGroup = MODIFIER_KEY_TO_GROUP[lastKey];
+        const modifiers = canonicalModList(peakMods, excludeGroup);
+        peakMods = [];
         e.preventDefault();
         e.stopPropagation();
-        finishRecording({ modifiers: [], key: canonicalKey });
+        finishRecording({ modifiers, key: lastKey });
+        return;
+      }
+      if (peakMods.length === 1 && heldMods.size === 0) {
+        const soloKey = peakMods[0];
+        peakMods = [];
+        e.preventDefault();
+        e.stopPropagation();
+        finishRecording({ modifiers: [], key: soloKey });
       }
     };
 
@@ -1004,9 +1082,14 @@ export function MainWorkbench({
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
-      void invoke("set_hotkey_capture_mode", { enabled: false });
+      void unlistenCaptured.then((fn) => fn()).catch(() => {});
+      void unlistenPreview.then((fn) => fn()).catch(() => {});
+      void unlistenCancelled.then((fn) => fn()).catch(() => {});
+      if (!finished) {
+        void invoke("set_hotkey_capture_mode", { enabled: false });
+      }
     };
-  }, [recordingTarget, snapshot, persistConfigPatch, showToast, resolvedLang, wt.toasts]);
+  }, [recordingTarget]);
 
   const cfg = snapshot?.config;
 
@@ -1150,7 +1233,13 @@ export function MainWorkbench({
         title={wt.keyPillTooltip}
       >
         <span>
-          {isRec ? wt.keyPillRecording : formatHotkeyLocalized(binding, resolvedLang, IS_MAC)}
+          {isRec
+            ? recordingPreview.length > 0
+              ? `${recordingPreview
+                  .map((m) => formatModifierLabelLocalized(m, resolvedLang, IS_MAC))
+                  .join(" ")} + ...`
+              : wt.keyPillRecording
+            : formatHotkeyLocalized(binding, resolvedLang, IS_MAC)}
         </span>
         {hasBinding && !isRec && (
           <button

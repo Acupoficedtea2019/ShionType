@@ -96,8 +96,25 @@ export function formatKeyLabelLocalized(
     if (winMap[key]) return winMap[key];
   }
 
+  const commonMap: Record<string, string> = {
+    BracketLeft: "[",
+    BracketRight: "]",
+    Backslash: "\\",
+    Semicolon: ";",
+    Quote: "'",
+    Comma: ",",
+    Period: ".",
+    Slash: "/",
+    ArrowLeft: "←",
+    ArrowRight: "→",
+    ArrowUp: "↑",
+    ArrowDown: "↓",
+  };
+  if (commonMap[key]) return commonMap[key];
+
   if (key.startsWith("Key") && key.length === 4) return key.slice(3);
   if (key.startsWith("Digit") && key.length === 6) return key.slice(5);
+  if (key.startsWith("Numpad") && key.length === 7) return `Num${key.slice(6)}`;
   return key;
 }
 

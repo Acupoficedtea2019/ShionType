@@ -1,11 +1,13 @@
-use crate::platform::{compute_overlay_anchor_pos, HotkeyAction, LogicalRect};
+use crate::platform::{
+    compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
+};
 use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::ffi::c_void;
 use std::os::raw::c_ulong;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tauri::{LogicalPosition, Position};
 
@@ -495,6 +497,20 @@ pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
         "Backquote" => Some(0x32),
         "Minus" => Some(0x1B),
         "Equal" => Some(0x18),
+        "BracketLeft" => Some(0x21),
+        "BracketRight" => Some(0x1E),
+        "Backslash" => Some(0x2A),
+        "Semicolon" => Some(0x29),
+        "Quote" => Some(0x27),
+        "Comma" => Some(0x2B),
+        "Period" => Some(0x2F),
+        "Slash" => Some(0x2C),
+        "Insert" => Some(0x72),
+        "Delete" => Some(0x75),
+        "Home" => Some(0x73),
+        "End" => Some(0x77),
+        "PageUp" => Some(0x74),
+        "PageDown" => Some(0x79),
         "F1" => Some(0x7A),
         "F2" => Some(0x78),
         "F3" => Some(0x63),
@@ -547,8 +563,116 @@ pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
         "ArrowRight" => Some(0x7C),
         "ArrowDown" => Some(0x7D),
         "ArrowUp" => Some(0x7E),
+        "Numpad0" => Some(0x52),
+        "Numpad1" => Some(0x53),
+        "Numpad2" => Some(0x54),
+        "Numpad3" => Some(0x55),
+        "Numpad4" => Some(0x56),
+        "Numpad5" => Some(0x57),
+        "Numpad6" => Some(0x58),
+        "Numpad7" => Some(0x59),
+        "Numpad8" => Some(0x5B),
+        "Numpad9" => Some(0x5C),
         _ => None,
     }
+}
+
+pub fn mac_keycode_to_key_name(keycode: u16) -> Option<String> {
+    let name = match keycode {
+        0x3D => "RightAlt",
+        0x3A => "LeftAlt",
+        0x3E => "RightCtrl",
+        0x3B => "LeftCtrl",
+        0x3C => "RightShift",
+        0x38 => "LeftShift",
+        0x37 => "LeftWin",
+        0x36 => "RightWin",
+        0x35 => "Escape",
+        0x39 => "CapsLock",
+        0x31 => "Space",
+        0x30 => "Tab",
+        0x32 => "Backquote",
+        0x1B => "Minus",
+        0x18 => "Equal",
+        0x21 => "BracketLeft",
+        0x1E => "BracketRight",
+        0x2A => "Backslash",
+        0x29 => "Semicolon",
+        0x27 => "Quote",
+        0x2B => "Comma",
+        0x2F => "Period",
+        0x2C => "Slash",
+        0x72 => "Insert",
+        0x75 => "Delete",
+        0x73 => "Home",
+        0x77 => "End",
+        0x74 => "PageUp",
+        0x79 => "PageDown",
+        0x7A => "F1",
+        0x78 => "F2",
+        0x63 => "F3",
+        0x76 => "F4",
+        0x60 => "F5",
+        0x61 => "F6",
+        0x62 => "F7",
+        0x64 => "F8",
+        0x65 => "F9",
+        0x6D => "F10",
+        0x67 => "F11",
+        0x6F => "F12",
+        0x00 => "KeyA",
+        0x0B => "KeyB",
+        0x08 => "KeyC",
+        0x02 => "KeyD",
+        0x0E => "KeyE",
+        0x03 => "KeyF",
+        0x05 => "KeyG",
+        0x04 => "KeyH",
+        0x22 => "KeyI",
+        0x26 => "KeyJ",
+        0x28 => "KeyK",
+        0x25 => "KeyL",
+        0x2E => "KeyM",
+        0x2D => "KeyN",
+        0x1F => "KeyO",
+        0x23 => "KeyP",
+        0x0C => "KeyQ",
+        0x0F => "KeyR",
+        0x01 => "KeyS",
+        0x11 => "KeyT",
+        0x20 => "KeyU",
+        0x09 => "KeyV",
+        0x0D => "KeyW",
+        0x07 => "KeyX",
+        0x10 => "KeyY",
+        0x06 => "KeyZ",
+        0x1D => "Digit0",
+        0x12 => "Digit1",
+        0x13 => "Digit2",
+        0x14 => "Digit3",
+        0x15 => "Digit4",
+        0x17 => "Digit5",
+        0x16 => "Digit6",
+        0x1A => "Digit7",
+        0x1C => "Digit8",
+        0x19 => "Digit9",
+        0x7B => "ArrowLeft",
+        0x7C => "ArrowRight",
+        0x7D => "ArrowDown",
+        0x7E => "ArrowUp",
+        0x52 => "Numpad0",
+        0x53 => "Numpad1",
+        0x54 => "Numpad2",
+        0x55 => "Numpad3",
+        0x56 => "Numpad4",
+        0x57 => "Numpad5",
+        0x58 => "Numpad6",
+        0x59 => "Numpad7",
+        0x5B => "Numpad8",
+        0x5C => "Numpad9",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 fn modifier_flag_mask(modifier: &str) -> u64 {
@@ -602,6 +726,8 @@ fn matches_binding(keycode: u16, flags: u64, binding: &HotkeyBinding) -> bool {
 struct HookSharedState {
     config: Arc<RwLock<HotkeyRuntimeConfig>>,
     capture_mode: Arc<AtomicBool>,
+    capture_state: Mutex<HotkeyCaptureState>,
+    suppress_keycode_until_up: AtomicU32,
     toggle_active: Arc<AtomicBool>,
     event_tx: mpsc::Sender<HotkeyAction>,
     hold_held: AtomicBool,
@@ -613,6 +739,17 @@ struct HookSharedState {
 }
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
+
+pub fn reset_hotkey_capture_state() {
+    if let Some(shared) = HOOK_STATE.get() {
+        if let Ok(mut st) = shared.capture_state.lock() {
+            st.reset();
+        }
+        shared.suppress_keycode_until_up.store(0, Ordering::SeqCst);
+        shared.hold_held.store(false, Ordering::SeqCst);
+        shared.toggle_key_held.store(false, Ordering::SeqCst);
+    }
+}
 
 unsafe extern "C" fn cg_event_callback(
     _proxy: *mut c_void,
@@ -638,10 +775,6 @@ unsafe extern "C" fn cg_event_callback(
         return event;
     }
 
-    if shared.capture_mode.load(Ordering::Relaxed) {
-        return event;
-    }
-
     let keycode = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
     let flags = CGEventGetFlags(event);
 
@@ -655,6 +788,52 @@ unsafe extern "C" fn cg_event_callback(
         },
         _ => return event,
     };
+
+    if shared.capture_mode.load(Ordering::Relaxed) {
+        if let Some(key_name) = mac_keycode_to_key_name(keycode) {
+            if let Ok(mut st) = shared.capture_state.try_lock() {
+                match st.on_key_event(&key_name, is_down) {
+                    CaptureOutcome::Captured(binding) => {
+                        shared.capture_mode.store(false, Ordering::SeqCst);
+                        if !is_modifier_keycode(keycode) {
+                            shared
+                                .suppress_keycode_until_up
+                                .store(keycode as u32 + 1, Ordering::SeqCst);
+                        }
+                        let _ = shared.event_tx.send(HotkeyAction::Captured(binding));
+                    }
+                    CaptureOutcome::Cancelled => {
+                        shared.capture_mode.store(false, Ordering::SeqCst);
+                        shared
+                            .suppress_keycode_until_up
+                            .store(keycode as u32 + 1, Ordering::SeqCst);
+                        let _ = shared.event_tx.send(HotkeyAction::CaptureCancelled);
+                    }
+                    CaptureOutcome::Preview(mods) => {
+                        let _ = shared.event_tx.send(HotkeyAction::CapturePreview(mods));
+                    }
+                    CaptureOutcome::None => {}
+                }
+            }
+        }
+        if is_modifier_keycode(keycode) {
+            return event;
+        }
+        return ptr::null_mut();
+    }
+
+    let suppressed = shared.suppress_keycode_until_up.load(Ordering::Relaxed);
+    if suppressed != 0 && suppressed == (keycode as u32 + 1) {
+        if is_down {
+            return ptr::null_mut();
+        }
+        if is_up {
+            shared.suppress_keycode_until_up.store(0, Ordering::SeqCst);
+            if !is_modifier_keycode(keycode) {
+                return ptr::null_mut();
+            }
+        }
+    }
 
     let Ok(cfg) = shared.config.try_read() else {
         return event;
@@ -815,6 +994,8 @@ pub fn start_hotkey_hook(
     let _ = HOOK_STATE.set(HookSharedState {
         config,
         capture_mode,
+        capture_state: Mutex::new(HotkeyCaptureState::default()),
+        suppress_keycode_until_up: AtomicU32::new(0),
         toggle_active,
         event_tx,
         hold_held: AtomicBool::new(false),

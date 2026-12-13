@@ -3,14 +3,14 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use crate::state::HotkeyRuntimeConfig;
+use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::Duration;
 
 static CLIPBOARD_OP_GEN: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyAction {
     HoldDown,
     HoldUp,
@@ -20,6 +20,107 @@ pub enum HotkeyAction {
     ReviewToggle,
     MeetingOfflineToggle,
     MeetingOnlineToggle,
+    Captured(HotkeyBinding),
+    CapturePreview(Vec<String>),
+    CaptureCancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    None,
+    Preview(Vec<String>),
+    Captured(HotkeyBinding),
+    Cancelled,
+}
+
+pub fn modifier_key_to_group(key: &str) -> Option<&'static str> {
+    match key {
+        "LeftCtrl" | "RightCtrl" => Some("Ctrl"),
+        "LeftAlt" | "RightAlt" => Some("Alt"),
+        "LeftShift" | "RightShift" => Some("Shift"),
+        "LeftWin" | "RightWin" => Some("Win"),
+        _ => None,
+    }
+}
+
+fn canonical_modifier_groups(keys: &[String], exclude_group: Option<&str>) -> Vec<String> {
+    const ORDER: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
+    let mut out = Vec::new();
+    for group in ORDER {
+        if exclude_group == Some(group) {
+            continue;
+        }
+        if keys
+            .iter()
+            .any(|k| modifier_key_to_group(k.as_str()) == Some(group))
+        {
+            out.push(group.to_string());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+pub struct HotkeyCaptureState {
+    held_mod_keys: Vec<String>,
+    peak_mod_keys: Vec<String>,
+}
+
+impl HotkeyCaptureState {
+    pub fn reset(&mut self) {
+        self.held_mod_keys.clear();
+        self.peak_mod_keys.clear();
+    }
+
+    pub fn on_key_event(&mut self, key_name: &str, is_down: bool) -> CaptureOutcome {
+        if is_down {
+            if key_name == "Escape" {
+                self.reset();
+                return CaptureOutcome::Cancelled;
+            }
+            if modifier_key_to_group(key_name).is_some() {
+                if !self.held_mod_keys.iter().any(|k| k == key_name) {
+                    self.held_mod_keys.push(key_name.to_string());
+                }
+                if !self.peak_mod_keys.iter().any(|k| k == key_name) {
+                    self.peak_mod_keys.push(key_name.to_string());
+                }
+                return CaptureOutcome::Preview(canonical_modifier_groups(
+                    &self.held_mod_keys,
+                    None,
+                ));
+            }
+            let modifiers = canonical_modifier_groups(&self.held_mod_keys, None);
+            self.reset();
+            return CaptureOutcome::Captured(HotkeyBinding {
+                modifiers,
+                key: key_name.to_string(),
+            });
+        }
+
+        if modifier_key_to_group(key_name).is_some() {
+            self.held_mod_keys.retain(|k| k != key_name);
+            if self.peak_mod_keys.len() >= 2 {
+                if let Some(last_key) = self.peak_mod_keys.last().cloned() {
+                    let exclude = modifier_key_to_group(&last_key);
+                    let modifiers = canonical_modifier_groups(&self.peak_mod_keys, exclude);
+                    self.reset();
+                    return CaptureOutcome::Captured(HotkeyBinding {
+                        modifiers,
+                        key: last_key,
+                    });
+                }
+            } else if self.peak_mod_keys.len() == 1 && self.held_mod_keys.is_empty() {
+                let solo = self.peak_mod_keys[0].clone();
+                self.reset();
+                return CaptureOutcome::Captured(HotkeyBinding {
+                    modifiers: Vec::new(),
+                    key: solo,
+                });
+            }
+        }
+        CaptureOutcome::None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -319,6 +420,13 @@ pub fn is_hotkey_binding_currently_pressed(binding: &crate::state::HotkeyBinding
 pub fn arm_hold_hotkey_latched() {
     #[cfg(target_os = "windows")]
     windows::arm_hold_hotkey_latched();
+}
+
+pub fn reset_hotkey_capture_state() {
+    #[cfg(target_os = "windows")]
+    windows::reset_hotkey_capture_state();
+    #[cfg(target_os = "macos")]
+    macos::reset_hotkey_capture_state();
 }
 
 pub fn sync_startup_and_wake_daemon(auto_start_on_login: bool, wake_daemon_enabled: bool) {
@@ -709,5 +817,107 @@ mod tests {
         let long_title = "这是一个非常长的窗口标题用来测试四十八个字符的安全截断逻辑不会在多字节字符边界上崩溃并且保持输出简洁";
         let formatted = format_window_context_label(Some("WeChat.exe"), long_title).unwrap();
         assert!(formatted.chars().count() <= 48);
+    }
+
+    #[test]
+    fn hotkey_capture_state_handles_combos_multi_modifiers_and_solo_keys() {
+        let mut st = HotkeyCaptureState::default();
+
+        // 1. Ctrl + Shift + Space (with auto-repeat on modifiers)
+        assert_eq!(
+            st.on_key_event("LeftCtrl", true),
+            CaptureOutcome::Preview(vec!["Ctrl".to_string()])
+        );
+        assert_eq!(
+            st.on_key_event("LeftShift", true),
+            CaptureOutcome::Preview(vec!["Ctrl".to_string(), "Shift".to_string()])
+        );
+        assert_eq!(
+            st.on_key_event("LeftShift", true),
+            CaptureOutcome::Preview(vec!["Ctrl".to_string(), "Shift".to_string()])
+        );
+        assert_eq!(
+            st.on_key_event("Space", true),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec!["Ctrl".to_string(), "Shift".to_string()],
+                key: "Space".to_string(),
+            })
+        );
+
+        // 2. Ctrl + Space & Alt + Digit1
+        st.on_key_event("LeftCtrl", true);
+        assert_eq!(
+            st.on_key_event("Space", true),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec!["Ctrl".to_string()],
+                key: "Space".to_string(),
+            })
+        );
+
+        st.on_key_event("LeftAlt", true);
+        assert_eq!(
+            st.on_key_event("Digit1", true),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec!["Alt".to_string()],
+                key: "Digit1".to_string(),
+            })
+        );
+
+        // 3. Multi-modifier combos: Ctrl+Alt, Ctrl+Win, Alt+Shift
+        st.on_key_event("LeftCtrl", true);
+        st.on_key_event("LeftAlt", true);
+        assert_eq!(
+            st.on_key_event("LeftAlt", false),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec!["Ctrl".to_string()],
+                key: "LeftAlt".to_string(),
+            })
+        );
+        // Releasing remaining modifier afterwards emits None
+        assert_eq!(st.on_key_event("LeftCtrl", false), CaptureOutcome::None);
+
+        st.on_key_event("LeftCtrl", true);
+        st.on_key_event("LeftWin", true);
+        assert_eq!(
+            st.on_key_event("LeftCtrl", false),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec!["Ctrl".to_string()],
+                key: "LeftWin".to_string(),
+            })
+        );
+        assert_eq!(st.on_key_event("LeftWin", false), CaptureOutcome::None);
+
+        // 4. Solo RightAlt
+        assert_eq!(
+            st.on_key_event("RightAlt", true),
+            CaptureOutcome::Preview(vec!["Alt".to_string()])
+        );
+        assert_eq!(
+            st.on_key_event("RightAlt", false),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec![],
+                key: "RightAlt".to_string(),
+            })
+        );
+
+        // 5. Solo non-modifier F8
+        assert_eq!(
+            st.on_key_event("F8", true),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec![],
+                key: "F8".to_string(),
+            })
+        );
+
+        // 6. Escape cancels cleanly and resets held modifiers
+        st.on_key_event("LeftCtrl", true);
+        assert_eq!(st.on_key_event("Escape", true), CaptureOutcome::Cancelled);
+        assert_eq!(
+            st.on_key_event("KeyA", true),
+            CaptureOutcome::Captured(HotkeyBinding {
+                modifiers: vec![],
+                key: "KeyA".to_string(),
+            })
+        );
     }
 }
