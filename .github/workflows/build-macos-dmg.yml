@@ -36,6 +36,27 @@ jobs:
         with:
           workspaces: platforms/macos-arm64/src-tauri
 
+      - name: Cache sherpa-onnx static library
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-osx-arm64-static-lib
+          key: sherpa-onnx-v2.0.4-osx-arm64-static-lib
+
+      - name: Ensure sherpa-onnx static library
+        run: |
+          set -euo pipefail
+          BASE="${RUNNER_TEMP}/sherpa-onnx-prebuilt"
+          STEM="sherpa-onnx-v2.0.4-osx-arm64-static-lib"
+          LIB_DIR="${BASE}/${STEM}/lib"
+          if [ ! -f "${LIB_DIR}/libsherpa-onnx-c-api.a" ]; then
+            mkdir -p "${BASE}"
+            curl -fL --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/${STEM}.tar.bz2" -o "${BASE}/${STEM}.tar.bz2"
+            tar -xjf "${BASE}/${STEM}.tar.bz2" -C "${BASE}"
+            rm -f "${BASE}/${STEM}.tar.bz2"
+          fi
+          test -f "${LIB_DIR}/libsherpa-onnx-c-api.a"
+          echo "SHERPA_ONNX_LIB_DIR=${LIB_DIR}" >> "${GITHUB_ENV}"
+
       - name: Install npm dependencies
         run: npm ci
 

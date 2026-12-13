@@ -36,6 +36,34 @@ jobs:
         with:
           workspaces: platforms/windows-x64/src-tauri
 
+      - name: Cache sherpa-onnx static library
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-prebuilt/sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib
+          key: sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib
+
+      - name: Ensure sherpa-onnx static library
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = Join-Path $env:RUNNER_TEMP "sherpa-onnx-prebuilt"
+          $stem = "sherpa-onnx-v2.0.4-win-x64-static-MT-Release-lib"
+          $libDir = Join-Path (Join-Path $base $stem) "lib"
+          $sentinel = Join-Path $libDir "sherpa-onnx-c-api.lib"
+          if (-not (Test-Path $sentinel)) {
+            New-Item -ItemType Directory -Force -Path $base | Out-Null
+            $archivePath = Join-Path $base "$stem.tar.bz2"
+            curl.exe -fL --retry 3 "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/$stem.tar.bz2" -o $archivePath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            tar.exe -xjf $archivePath -C $base
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Force $archivePath
+          }
+          if (-not (Test-Path $sentinel)) {
+            throw "Expected sherpa-onnx static library missing: $sentinel"
+          }
+          "SHERPA_ONNX_LIB_DIR=$libDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Install npm dependencies
         run: npm ci
 
