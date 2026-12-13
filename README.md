@@ -8,173 +8,185 @@
   <strong>简体中文</strong> | <a href="./README.en.md">English</a>
 </p>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Version-v0.9.6-2563EB?style=flat-square" alt="Version v0.9.6">
+  <img src="https://img.shields.io/badge/Windows-x64%20%2F%20ARM64-0EA5E9?style=flat-square" alt="Windows x64 / ARM64">
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-475569?style=flat-square" alt="macOS Apple Silicon">
+  <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License">
+</p>
+
 <p align="center"><strong>把每天说出口的工作，沿时间轴沉淀成清晰的个人复盘。</strong></p>
 
 <p align="center">
   <a href="#核心定位">核心定位</a> ·
-  <a href="#时间轴工作复盘">时间轴工作复盘</a> ·
-  <a href="#本地与云端双引擎">本地与云端双引擎</a> ·
-  <a href="#多场景特色体验">多场景特色体验</a> ·
-  <a href="#工作架构与流程图">架构与流程</a> ·
-  <a href="#跨平台支持">跨平台支持</a>
+  <a href="#实际使用场景与界面详解">场景与界面详解</a> ·
+  <a href="#系统架构与核心流程">架构与流程</a> ·
+  <a href="#跨平台支持与下载">跨平台与下载</a>
 </p>
 
 ## 核心定位
 
-ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输入识别软件。它也是面向日常效率与沉淀的**个人工作复盘工具**。
+ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输入识别软件，也是面向日常效率与沉淀的**个人工作复盘工具**。
 
-日常开发口述需求、沟通同步、灵感记录乃至会议讨论，过去常常说完即散。ShionType 让你自然开口表达，同时在**历史记录**中自动留存脉络——**无论是纯离线本地大模型，还是云端大模型**，都能将每天的语音转写为清晰可读的文字内容，并**依据时间轴自动梳理出当天完成了哪些工作事项**。
+日常开发口述需求、沟通同步、灵感记录乃至会议讨论，过去常常说完即散。ShionType 让你在任意输入框自然开口表达的同时，自动在**历史记录**中留存完整脉络——**无论是纯离线本地大模型，还是云端大模型**，都能将每天的语音转写为清晰可读的文字内容，**沿时间轴按项目自动梳理出当天完成了哪些工作事项**，并在一次次使用与纠错中持续形成你的专属个人记忆。
 
-## 时间轴工作复盘
+---
 
-```mermaid
-flowchart LR
-    A["日常开口表达"] --> B["实时语音转写与文字沉淀（本地 / 云端双引擎）"]
-    B --> C["历史记录时间轴"]
-    C --> D["按项目梳理当日完成事项（强锚定原始时间戳）"]
-```
+## 实际使用场景与界面详解
 
-- **本地 / 云端大模型均可自动复盘**：无论你选择本机离线运行还是接入云端接口，系统都会把全天语音转写并整理为结构化记录，在空闲时段自动提炼当日核心成果。
-- **沿时间轴梳理当日完成事项**：历史记录以日期时间轴呈现每一天的工作轨迹——悬停节点即可一眼预览当日关键词与总览，点开即可按项目查看具体推进内容，并自动将日常闲聊、测试语或短口令归入零碎项，不干扰工作主线。
-- **强锚定原始时间戳，忠实不编造**：时间轴上的每一条工作结论都严格对应真实发言的 `[HH:MM:SS]` 时间点，随时可对照原始流水核查细节，杜绝脑补不存在的任务进度。
-- **一键导出复盘记录**：支持按日导出标准 Markdown 复盘档案，轻松衔接每日站会、周报总结与个人知识库沉淀。
+### 1. 历史时间轴与每日工作复盘
+
+写周报、站会同步或回顾本周推进进度时，不再需要翻找零散聊天记录。电脑空闲时，ShionType 会在后台把全天碎片化的口述语音按项目脉络聚类整理，挂在可视化的日期时间轴上。
 
 <p align="center">
   <img src="./docs/screenshots/zh/timeline-review.png" width="840" alt="ShionType 历史记录时间轴与每日项目工作复盘界面">
   <br>
-  <sub>历史记录时间轴：按日期回顾当天完成的事项与对应原始时间戳，支持本地与云端独立复盘</sub>
+  <sub>历史总结 · 时间轴复盘（v0.9.6）</sub>
 </p>
 
-## 本地与云端双引擎
+**界面看点与实际用法：**
+- **顶部双域切换与安全隔离标识**：左上角可随时切换「本地记录 / 云端记录」，状态栏明确提示本地记录严格离线，仅允许本机大模型读取与整理，绝不越界发送至云端。
+- **日期时间轴横向浏览**：中间的时间轴节点展示每日条目数与项目数；悬停节点即可预览当日关键词与总结，点击节点或滚动鼠标滚轮可快速切换不同日期。
+- **强锚定 `[HH:MM:SS]` 的项目卡片**：下方卡片按项目列出当天推进的具体动作，每一条都绑定右侧真实的语音时间点（`11:18:04`、`15:06:30` 等），既防止模型编造进度，也支持一键导出当日 Markdown 复盘档案。
 
-- **纯离线本地模式**：语音识别、文本整理与历史工作复盘可完全在本机独立完成，无网络也可顺畅使用，数据全程不出设备，并原生适配 NVIDIA GPU、Apple Silicon Metal 与骁龙 X NPU 等硬件加速。
-- **云端引擎灵活接入**：兼容 DeepSeek、OpenAI、Anthropic 等主流云端大模型接口，零本地算力门槛即可获得高速、高质量的转写整理与每日时间轴复盘体验。
-- **本地与云端物理隔离**：历史记录按引擎作用域严格分域存储与复盘——本地工作日志仅允许本地大模型读取与整理，云端模型绝不会触碰或回溯本地记录。
-- **隐私加密锁保护**：支持为历史日志、会议文字档案与会议录音音频设置 6 位加密锁，为个人工作记录提供全方位安全屏障。
+---
+
+### 2. 个人记忆与自主学习闭环
+
+同一个英文缩写、内部项目代号或标点习惯，不想每次说完都重新手改一遍。在历史记录中修改过一次识别结果，系统会自动提取你的纠错偏好与跨天高频词汇，并在不同软件与项目间自动切换语气。
+
+<p align="center">
+  <img src="./docs/screenshots/zh/personal-memory.png" width="840" alt="ShionType 个人记忆与自主学习界面">
+  <br>
+  <sub>历史总结 · 个人记忆与学习（v0.9.6）</sub>
+</p>
+
+**界面看点与实际用法：**
+- **改一次即学会的纠错规则**：比如手动把「石音输入法」改回 `ShionType` 或把 `fact guard` 修正为 `FactGuard` 后，系统会自动沉淀纠错规则并统计命中次数与所属应用上下文，之后说话自动替换生效。
+- **高频专有名词零手动自动入库**：无需逐词手动点“采纳”，后台会在分析历史记录后自动提炼跨日高频技术词汇与项目术语，默认折叠收纳为词数胶囊，不打扰日常界面阅读。
+- **分应用与分项目独立风格**：针对 `Cursor` 等编码工具自动保持技术精炼、保留代码标识与中英留白；切换到 `WeChat` 等即时通讯工具时则自动切换为轻快口语、省略句末句号。
+
+---
+
+### 3. 自然口述即写与 Fact Guard 事实保护
+
+在 IDE、浏览器或聊天软件里写长段说明、报数或下达技术指令时，常见痛点是“ASR 明明听对了，大模型润色时却把数字、否定词或文件名改错了”。
+
+<p align="center">
+  <img src="./docs/screenshots/zh/voice-input.png" width="840" alt="ShionType 语音输入、全局热键与事实保护界面">
+  <br>
+  <sub>语音输入 · 热键工作流（v0.9.6）</sub>
+</p>
+
+**界面看点与实际用法：**
+- **即按即说的多模式热键**：首页直接展示当前生效的快捷组合键——单键按住（如 `右Alt`）适合随口短句，连按或切换键（`Ctrl + Shift + Space`）适合不限时长的连续口述，热键完全可在 OS 原生钩子中自由改键。
+- **Fact Guard 关键事实防改错**：独立保护并校验**金额、百分比、小数、日期时间、数量、否定词与限制条件（如“不要删除”）、文件名与代码标识符**；针对“定在周三，不对，改到下周五”这类口述自我纠偏也能准确保留最终结论。
+- **即说即写 + 常用语口令与算式直出**：支持先由流式引擎输出低延迟草稿，松手后通过二阶段精识别与大模型润色平滑上屏；算式计算与自定义口令可直接免推理毫秒级输出。
+
+---
+
+### 4. 本地离线与云端双引擎灵活配合
+
+在公司内网或离线笔记本上需要极致隐私，在日常联网写作或复杂长总结时又希望使用更强算力，可以在同一套工作流里自由选择后端引擎，并确保两套历史记录彻底隔离。
 
 <p align="center">
   <img src="./docs/screenshots/zh/dual-engine.png" width="840" alt="ShionType ASR 语音识别与本地/云端大模型双引擎配置界面">
   <br>
-  <sub>双引擎架构：本地离线识别配合本地大模型或云端 API，兼顾离线隐私与云端高质量整理</sub>
+  <sub>模型引擎 · 本地离线与云端 API 配置（v0.9.6）</sub>
 </p>
 
-## 多场景特色体验
+**界面看点与实际用法：**
+- **第 1 步 · 进程内语音识别引擎**：在 `sherpa-onnx` 进程内直接运行 Silero VAD + `Qwen3-ASR` / `SenseVoice` / `Whisper`，内置国内镜像源一键拉取，说话即触发原生热词偏置。
+- **第 2 步 · 本地推理与云端 API 双轨切换**：本地端支持按显卡/NPU/内存选择 `Qwen3.5`（2B / 4B / 9B）并随软件自动启停 `llama-server`（Windows ARM64 支持骁龙 GenieX NPU）；云端端兼容 DeepSeek、OpenAI、Anthropic 格式，填写的 API Key 会通过系统凭据库（DPAPI / macOS Keychain）加密保存。
+- **隐私授权可控**：开启云端引擎前会明确确认隔离边界，默认不同步本地专有热词库至云端，需要时才可手动勾选授权。
 
-| 场景特色 | 形象与状态 | 核心体验 |
-| :---: | :---: | --- |
-| **每日工作复盘** | <img src="./src/assets/shion/poses/10-think.png" width="76" alt="时音思考复盘"> | 历史时间轴按日聚合关键词、项目进展与具体行动项，随时回看每天完成了什么。 |
-| **自然口述，秒变书面稿** | <img src="./src/assets/shion/poses/15-vibe-code.png" width="76" alt="时音口述整理"> | 实时去除口头禅、纠正同音错字、处理中英混排并自动分段，支持专有热词与常用语口令。 |
-| **会议多说话人纪要** | <img src="./src/assets/shion/poses/03-write-a.png" width="76" alt="时音记录会议"> | 自动区分不同参会人，沉淀带时间戳的逐字稿与结构化会议纪要，直接汇入个人工作档案。 |
-| **时音（Shion）桌面轻陪伴** | <img src="./src/assets/shion/poses/12-success.png" width="76" alt="时音桌面陪伴"> | 提供灵动角色与极简字幕气泡两种桌面外观，边说边看实时识别文字与声纹波动，专注不被打断。 |
+---
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="./docs/screenshots/zh/voice-input.png" alt="语音输入界面展示"><br>
-      <sub><b>语音输入</b> · 即说即写与自动语境润色</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="./docs/screenshots/zh/meeting-minutes.png" alt="会议模式界面展示"><br>
-      <sub><b>会议模式</b> · 自动区分发言人与结构化纪要</sub>
-    </td>
-  </tr>
-</table>
+### 5. 多说话人会议纪要与录音流式加密
+
+线下小组讨论或线上语音会议结束后，自动整理出分发言人的完整逐字稿与结构化行动项，且本地录音与文本全部纳入隐私保护范围。
 
 <p align="center">
-  <img src="./docs/screenshots/zh/appearance-overlay.png" width="760" alt="ShionType 桌面悬浮陪伴与实时字幕预览">
+  <img src="./docs/screenshots/zh/meeting-minutes.png" width="840" alt="ShionType 会议模式多说话人声纹分离与结构化纪要界面">
   <br>
-  <sub><b>桌面悬浮陪伴</b> · 时音动态形象与极简实时识别字幕气泡自由切换</sub>
+  <sub>会议模式 · 声纹逐字稿与长纪要（v0.9.6）</sub>
 </p>
 
-## 工作架构与流程图
+**界面看点与实际用法：**
+- **双模式会议录制**：上方一键区分「线下会议（单麦 · `Alt+1`）」与「线上会议（双轨内录 · `Alt+2`）」，同时与主历史一样按「本地会议 / 云端会议」分域隔离存储。
+- **说话人批量一键改名**：自动完成声纹分离后，点击发言人胶囊（如「参会人 1」）即可把整篇逐字稿中的所有同名段落批量改为真实姓名。
+- **`.shionwav` 会议录音加密**：开启右上角 6 位隐私加密锁后，新录制与历史遗留的会议音频都会自动转存为加密 `.shionwav` 文件，即使直接打开硬盘文件夹也无法读取或播放原始内容。
 
-ShionType 采用 **Tauri v2（Rust 核心 + React 19 / TypeScript 前端）** 驱动桌面端，将低延迟本机音频/语音识别（ASR）嵌入 Rust 进程内部，将大模型（LLM）通过 Sidecar / 云端接口进行推理隔离，并由空闲后台调度器自动完成每日时间轴工作复盘。
+---
+
+### 6. 时音（Shion）桌面轻陪伴与实时字幕
+
+说话时不想盯着主窗口切来切去，桌面边缘会出现小巧的无焦点悬浮条，在不抢占当前输入法焦点的前提下，直观给出录音状态与实时文字反馈。
+
+<p align="center">
+  <img src="./docs/screenshots/zh/appearance-overlay.png" width="840" alt="ShionType 外观设置与时音悬浮窗实时预览">
+  <br>
+  <sub>外观设置 · 时音动态陪伴与实时识别字幕预览（v0.9.6）</sub>
+</p>
+
+**界面看点与实际用法：**
+- **双外观随时切换**：支持「Shion（时音）· 动态看板娘」陪伴风格与极简冰蓝字幕气泡；上方预览栏可直接点击「倾听 / 记录 / 整理 / 完成 / 隐私守护」查看不同阶段动画。
+- **实时文字与高辨识声纹波纹**：气泡左侧声纹条随麦克风音量实时跃动，右侧实时展示当前识别出的文字片段，不再单调卡在固定提示词上。
+- **逐字直打 + 剪贴板保护粘贴**：长段多行整理内容自动通过保护粘贴上屏并在短延迟后恢复剪贴板原内容，不破坏用户原本复制的文本。
+
+<p align="center">
+  <img src="./src/assets/shion/poses/02-listen.png" width="64" alt="倾听">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./src/assets/shion/poses/15-vibe-code.png" width="64" alt="实时记录">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./src/assets/shion/poses/10-think.png" width="64" alt="思考复盘">&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="./src/assets/shion/poses/12-success.png" width="64" alt="整理完成">
+  <br>
+  <sub>时音（Shion）陪伴状态示例：倾听采集 · 实时记录 · 复盘整理 · 输出完成</sub>
+</p>
+
+---
+
+## 系统架构与核心流程
+
+ShionType 采用 **Tauri v2（Rust 核心 + React 19 / TypeScript 前端）** 构建，将低延迟音频采集与 ASR 识别留在 Rust 进程内，通过 Sidecar 隔离本机大模型推理，并由可抢占的后台调度器与 Fact Guard 守护数据准确性与隐私边界。
 
 ### 系统总体架构
 
-```mermaid
-flowchart TB
-    subgraph UI_LAYER["交互界面层 (React 19 + TypeScript)"]
-        UI1["主工作台 · 语音输入 / 会议纪要 / 历史时间轴 / 引擎管理"]
-        UI2["无焦点悬浮窗 · 时音动态陪伴 / 极简实时识别字幕"]
-    end
+<p align="center">
+  <img src="./docs/diagrams/architecture-zh.svg" width="100%" alt="ShionType 系统总体架构图">
+</p>
 
-    subgraph CORE_LAYER["Rust 核心与平台适配层 (Tauri v2)"]
-        CORE["状态机与调度中心 · Tauri IPC 命令与事件流"]
-        PLAT["跨平台薄适配 · Win32 底层钩子 / macOS CGEventTap / 剪贴板保护粘贴"]
-        AUDIO["音频引擎 · 16kHz PCM 采集与线上会议双轨内录"]
-        WORKER["空闲后台复盘调度器 · 前台抢占让路与失败退避"]
-    end
+### 端到端核心工作流程
 
-    subgraph AI_LAYER["双阶段推理引擎层"]
-        ASR["进程内本地 ASR · sherpa-onnx (Silero VAD + Paraformer / SenseVoice / Qwen3-ASR / Whisper)"]
-        LOCAL_LLM["本地大模型 · llama-server Sidecar / 骁龙 X GenieX NPU (Qwen3.5)"]
-        CLOUD_LLM["云端大模型 · DeepSeek / OpenAI / Anthropic 兼容接口"]
-    end
-
-    subgraph STORE_LAYER["物理隔离与加密存储层"]
-        VAULT_L["本地记录库 · logs/local (.shionlog / 本地会议)"]
-        VAULT_C["云端记录库 · logs/cloud (.shionlog / 云端会议)"]
-    end
-
-    UI1 <-->|"IPC 实时状态推送"| CORE
-    UI2 <-->|"实时转写草稿与声纹波纹"| CORE
-    CORE <--> PLAT
-    CORE -->|"16kHz 单声道帧"| AUDIO
-    AUDIO -->|"实时音频流"| ASR
-    ASR -->|"流式草稿 + 精识别文本"| CORE
-    CORE <-->|"本地日志仅走本机推理"| LOCAL_LLM
-    CORE <-->|"云端会话与云端复盘"| CLOUD_LLM
-    CORE <-->|"本地作用域加密落盘"| VAULT_L
-    CORE <-->|"云端作用域独立落盘"| VAULT_C
-    WORKER -->|"按作用域读取未整理日期"| VAULT_L
-    WORKER -->|"按作用域读取未整理日期"| VAULT_C
-    WORKER -->|"空闲时段调用对应模型"| LOCAL_LLM
-    WORKER -->|"空闲时段调用对应模型"| CLOUD_LLM
-```
-
-### 核心工作流程图
-
-```mermaid
-flowchart LR
-    subgraph FG["前台实时链路 · 听写与会议"]
-        F1["全局快捷键 / 会议触发"] --> F2["音频采集 + Silero VAD 断句"]
-        F2 --> F3["Streaming Paraformer 实时草稿上屏"]
-        F2 --> F4["二阶段精识别 (SenseVoice / Qwen3-ASR / Whisper)"]
-        F4 --> F5["专有热词纠偏 & 口令/算式直出"]
-        F5 --> F6["本地 LLM 或云端 API 语境润色"]
-        F6 --> F7["写入光标 / 会议纪要 + 按作用域落盘 [HH:MM:SS]"]
-    end
-
-    subgraph BG["后台复盘链路 · 时间轴梳理"]
-        B1["空闲检测 (前台语音/会议触发即刻让路)"] --> B2["读取当日带时间戳日志"]
-        B2 --> B3["严格路由对应引擎 (本地日志→本地模型 / 云端日志→云端模型)"]
-        B3 --> B4["强约束 JSON 解析 + 畸形修复 + 时间戳防伪核验"]
-        B4 --> B5["生成历史时间轴项目卡片 & 一键导出 Markdown"]
-    end
-
-    F7 -.->|"触发指纹变更"| B2
-```
+<p align="center">
+  <img src="./docs/diagrams/workflow-zh.svg" width="100%" alt="ShionType 端到端核心工作流程图">
+</p>
 
 ### 关键架构设计
 
-| 架构设计 | 核心优势 |
+| 架构模块 | 核心设计亮点 |
 | :--- | :--- |
-| **进程内 ASR + Sidecar LLM 隔离** | `sherpa-onnx` 直接零序列化消费 16kHz PCM 音频帧；`llama-server` 作为独立子进程隔离显存管理与异常重启，互不拖垮。 |
-| **二阶段语音识别** | 说话瞬间先由流式引擎输出低延迟草稿与声纹波纹反馈，松手后交由高精度离线识别引擎进行终审复核。 |
-| **低延迟推理优化** | 显式关闭推理思考开销（`enable_thinking=false`）并开启前缀 KV Cache 复用，日常短句亚秒级完成整理；算式与口令规则直出免推理。 |
-| **前台优先抢占式复盘** | 后台历史整理仅在用户空闲时段静默执行；一旦按下听写或会议键立即发出取消信号让路，并支持失败指数退避。 |
-| **双作用域隔离与隐私锁** | 本地与云端日志物理分库存储并严格禁止越界访问，支持 6 位混合密码锁对历史记录与会议纪要进行本地加密存储。 |
+| **进程内 ASR + Sidecar LLM 隔离** | `sherpa-onnx` 直接消费 16kHz PCM 音频帧避免序列化开销；`llama-server` 独立子进程运行并支持 CUDA / Metal / Vulkan / GenieX NPU 加速，显存或推理异常不拖垮主程序。 |
+| **二阶段识别 + Fact Guard 防改错** | 说话时先用流式 Paraformer 输出低延迟草稿与声纹波纹，松手后交给高精度二阶段识别终审；`FactGuard` 独立守护金额、日期、否定词、代码标识符与口述自纠。 |
+| **个人记忆闭环进化** | 在历史界面修正单条结果即自动沉淀纠错规则；跨日高频专业术语零手动自动入库，并按前台应用与重点项目自动适配排版及语气。 |
+| **前台优先可抢占空闲复盘** | 后台历史总结仅在电脑空闲期运行，一旦触发快捷键听写或会议录音立即取消让路，配合严格 JSON 修复、时间戳真实性校验与指数退避重试。 |
+| **双域隔离与全链路加密** | 本地与云端日志物理分库（`logs/local` 与 `logs/cloud`）；API Key 采用系统凭据库（DPAPI / Keychain）+ AES-GCM 加密，隐私锁开启后历史文本（`.shionlog`）与会议录音（`.shionwav`）全量加密落盘。 |
 
-## 跨平台支持
+---
 
-前往 [Releases](https://github.com/Acupoficedtea2019/ShionType/releases) 下载对应平台安装包（或查看 [GitHub Actions](https://github.com/Acupoficedtea2019/ShionType/actions) 构建产物）。
+## 跨平台支持与下载
 
-| 平台 | 硬件与推理特色 |
-| --- | --- |
-| [Windows 10 / 11 x64](./platforms/windows-x64/) | 支持 NVIDIA CUDA、Vulkan 与 CPU 推理 |
-| [macOS 12+ · Apple Silicon](./platforms/macos-arm64/) | 原生支持 Apple Silicon Metal 加速 |
-| [Windows 11 ARM64](./platforms/windows-arm64/) | 支持 OpenCL、Vulkan、CPU 及骁龙 X 系列 NPU |
+前往 [Releases](https://github.com/Acupoficedtea2019/ShionType/releases) 下载对应平台安装包（或查看 [GitHub Actions](https://github.com/Acupoficedtea2019/ShionType/actions) 构建产物）。三平台功能完整度保持一致：
+
+| 平台 | 硬件加速与系统特色 | 安装包 / 构建说明 |
+| :--- | :--- | :--- |
+| [Windows 10 / 11 x64](./platforms/windows-x64/) | 支持 NVIDIA CUDA、Vulkan 与 CPU 推理；Win32 底层全局热键与无焦点悬浮窗 | `.exe` 安装向导（NSIS） |
+| [macOS 12+ · Apple Silicon](./platforms/macos-arm64/) | 原生支持 Apple Silicon Metal 加速；`CGEventTap` 全局组合热键与 Accessibility 锚点 | `.dmg`（附严格深度重签脚本） |
+| [Windows 11 ARM64](./platforms/windows-arm64/) | 支持 OpenCL、Vulkan、CPU 及骁龙 X 系列 GenieX NPU 加速 | ARM64 原生 `.exe` 安装包 |
+
+> **macOS 社区构建首次打开提示**：开源社区自动构建使用严格深度 Ad-hoc 签名（不含付费 Apple 公证证书）。将 `ShionType.app` 拖入「应用程序」后，如遇系统提示“已损坏 / 无法验证开发者”，在「终端 Terminal」执行一次以下命令即可正常打开：
+> ```bash
+> xattr -cr /Applications/ShionType.app
+> ```
 
 ---
 

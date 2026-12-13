@@ -1,0 +1,161 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="ShionType End-to-End Core Workflow">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#EDF4FF"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1E3A8A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3B82F6"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6366F1"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 20px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #475569; }
+      .track-title { font-size: 12px; font-weight: 700; fill: #1E3A8A; }
+      .track-badge { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .loop-label { font-size: 11px; font-weight: 600; fill: #1E40AF; }
+      .loop-label-amber { font-size: 11px; font-weight: 600; fill: #B45309; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="1116" height="556" rx="20" fill="url(#bgGrad)" stroke="#D4E4FA" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="sans title">ShionType End-to-End Core Workflow</text>
+  <text x="32" y="58" class="sans subtitle">Low-Latency Foreground Dictation · Preemptive Idle Timeline Review · Self-Learning Personal Memory Loop</text>
+
+  <!-- ==================== TRACK BACKGROUNDS FIRST ==================== -->
+  <rect x="28" y="76" width="1064" height="178" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <rect x="330" y="84" width="460" height="22" rx="11" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <circle cx="348" cy="95" r="4" fill="#2563EB"/>
+  <text x="568" y="99" text-anchor="middle" class="sans track-title">Foreground Real-Time Path · Dictation &amp; Meetings (Left → Right)</text>
+
+  <rect x="28" y="332" width="1064" height="202" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <rect x="318" y="340" width="484" height="22" rx="11" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <circle cx="336" cy="351" r="4" fill="#6366F1"/>
+  <text x="568" y="355" text-anchor="middle" class="sans track-title">Background Review &amp; Memory Loop · Silent on Idle (Right → Left)</text>
+
+  <!-- ==================== CLOSED-LOOP CONNECTORS ==================== -->
+  <path d="M 953 236 L 953 367" fill="none" stroke="#6366F1" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowIndigo)"/>
+  <rect x="822" y="282" width="262" height="24" rx="12" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.1"/>
+  <text x="953" y="298" text-anchor="middle" class="sans loop-label">Fingerprint change wakes idle review</text>
+
+  <path d="M 167 370 L 167 294 L 560 294 L 560 239" fill="none" stroke="#D97706" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowAmber)"/>
+  <rect x="202" y="282" width="312" height="24" rx="12" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.1"/>
+  <text x="358" y="298" text-anchor="middle" class="sans loop-label-amber">Feeds learned corrections, terms &amp; style back</text>
+
+  <!-- ==================== TOP TRACK CARDS & ARROWS ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="56" y="125" width="28" height="18" rx="9" fill="#2563EB"/>
+    <text x="70" y="138" text-anchor="middle" class="sans track-badge">01</text>
+    <text x="92" y="139" class="sans card-title">Trigger &amp; Audio</text>
+    <text x="56" y="166" class="sans card-sub">Combo hotkey or meeting mode</text>
+    <text x="56" y="186" class="sans card-sub">16kHz PCM mic &amp; system audio</text>
+    <text x="56" y="206" class="sans card-sub">Silero VAD smart speech split</text>
+  </g>
+  <line x1="236" y1="175" x2="251" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="254" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+    <rect x="266" y="125" width="28" height="18" rx="9" fill="#0EA5E9"/>
+    <text x="280" y="138" text-anchor="middle" class="sans track-badge">02</text>
+    <text x="302" y="139" class="sans card-title">Two-Pass ASR</text>
+    <text x="266" y="166" class="sans card-sub">Streaming Paraformer drafts</text>
+    <text x="266" y="186" class="sans card-sub">High-accuracy pass-2 decode</text>
+    <text x="266" y="206" class="sans card-sub">Qwen3 / SenseVoice / Whisper</text>
+  </g>
+  <line x1="446" y1="175" x2="461" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="464" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.2"/>
+    <rect x="476" y="125" width="28" height="18" rx="9" fill="#D97706"/>
+    <text x="490" y="138" text-anchor="middle" class="sans track-badge">03</text>
+    <text x="512" y="139" class="sans card-title">Memory &amp; Guard</text>
+    <text x="476" y="166" class="sans card-sub">Hotwords &amp; app/project context</text>
+    <text x="476" y="186" class="sans card-sub">Locks numbers, dates &amp; code</text>
+    <text x="476" y="206" class="sans card-sub">Enforces spoken self-edits</text>
+  </g>
+  <line x1="656" y1="175" x2="671" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="674" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="686" y="125" width="28" height="18" rx="9" fill="#6366F1"/>
+    <text x="700" y="138" text-anchor="middle" class="sans track-badge">04</text>
+    <text x="722" y="139" class="sans card-title">Dual LLM Polish</text>
+    <text x="686" y="166" class="sans card-sub">Snippets &amp; math bypass LLM</text>
+    <text x="686" y="186" class="sans card-sub">Local Sidecar or Cloud API</text>
+    <text x="686" y="206" class="sans card-sub">Fact Guard post-check repair</text>
+  </g>
+  <line x1="866" y1="175" x2="881" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="884" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="896" y="125" width="28" height="18" rx="9" fill="#10B981"/>
+    <text x="910" y="138" text-anchor="middle" class="sans track-badge">05</text>
+    <text x="932" y="139" class="sans card-title">Insert &amp; Log</text>
+    <text x="896" y="166" class="sans card-sub">Safe cursor paste &amp; typing</text>
+    <text x="896" y="186" class="sans card-sub">Diarized transcripts &amp; minutes</text>
+    <text x="896" y="206" class="sans card-sub">Scoped [HH:MM:SS] vault save</text>
+  </g>
+
+  <!-- ==================== BOTTOM TRACK CARDS & ARROWS ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.2"/>
+    <rect x="58" y="382" width="28" height="18" rx="9" fill="#D97706"/>
+    <text x="72" y="395" text-anchor="middle" class="sans track-badge">04</text>
+    <text x="94" y="396" class="sans card-title">Timeline &amp; Memory</text>
+    <text x="58" y="424" class="sans card-sub">Builds daily project cards &amp; tags</text>
+    <text x="58" y="445" class="sans card-sub">One-click Markdown day export</text>
+    <text x="58" y="466" class="sans card-sub">Learns from direct history edits</text>
+    <text x="58" y="487" class="sans card-sub">Auto-activates frequent terms</text>
+  </g>
+  <line x1="306" y1="441" x2="293" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="306" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="320" y="382" width="28" height="18" rx="9" fill="#10B981"/>
+    <text x="334" y="395" text-anchor="middle" class="sans track-badge">03</text>
+    <text x="356" y="396" class="sans card-title">Verified JSON</text>
+    <text x="320" y="424" class="sans card-sub">JSON mode + deterministic repair</text>
+    <text x="320" y="445" class="sans card-sub">Verifies every quoted timestamp</text>
+    <text x="320" y="466" class="sans card-sub">Separates casual/test utterances</text>
+    <text x="320" y="487" class="sans card-sub">Exponential backoff on API errors</text>
+  </g>
+  <line x1="568" y1="441" x2="555" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="568" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="582" y="382" width="28" height="18" rx="9" fill="#6366F1"/>
+    <text x="596" y="395" text-anchor="middle" class="sans track-badge">02</text>
+    <text x="618" y="396" class="sans card-title">Strict Scope Routing</text>
+    <text x="582" y="424" class="sans card-sub">Local logs → Local LLM only</text>
+    <text x="582" y="445" class="sans card-sub">Cloud logs → Cloud LLM only</text>
+    <text x="582" y="466" class="sans card-sub">Reads daily timestamped stream</text>
+    <text x="582" y="487" class="sans card-sub">Respects encrypted PIN vault lock</text>
+  </g>
+  <line x1="830" y1="441" x2="817" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="830" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="844" y="382" width="28" height="18" rx="9" fill="#2563EB"/>
+    <text x="858" y="395" text-anchor="middle" class="sans track-badge">01</text>
+    <text x="880" y="396" class="sans card-title">Idle Preemption</text>
+    <text x="844" y="424" class="sans card-sub">Starts only when machine is idle</text>
+    <text x="844" y="445" class="sans card-sub">Yields instantly on any hotkey</text>
+    <text x="844" y="466" class="sans card-sub">Zero GPU/CPU contention on input</text>
+    <text x="844" y="487" class="sans card-sub">Non-blocking background review</text>
+  </g>
+</svg>

@@ -1,0 +1,207 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 710" width="1120" height="710" role="img" aria-label="ShionType 系统总体架构">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#EDF4FF"/>
+    </linearGradient>
+    <linearGradient id="accentBlue" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1E3A8A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3B82F6"/>
+    </marker>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0EA5E9"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10B981"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6366F1"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .title { font-size: 20px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #475569; }
+      .pill-text { font-size: 11.5px; font-weight: 600; fill: #1D4ED8; }
+      .tier-label { font-size: 12px; font-weight: 700; fill: #1E3A8A; letter-spacing: 0.3px; }
+      .card-title { font-size: 13.5px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 11.5px; font-weight: 500; fill: #475569; }
+      .edge-label { font-size: 10.5px; font-weight: 600; fill: #334155; }
+      .legend-text { font-size: 11px; font-weight: 500; fill: #475569; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="2" y="2" width="1116" height="706" rx="20" fill="url(#bgGrad)" stroke="#D4E4FA" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="sans title">ShionType 系统总体架构</text>
+  <text x="32" y="58" class="sans subtitle">进程内低延迟语音识别 · 事实保护校验 · 个人记忆闭环 · 本地与云端物理隔离</text>
+  <rect x="854" y="24" width="234" height="30" rx="15" fill="#E0ECFF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="971" y="43" text-anchor="middle" class="sans pill-text">Tauri v2 · Rust Core · React 19</text>
+
+  <!-- ==================== TIER BACKGROUNDS FIRST (below connectors) ==================== -->
+  <rect x="28" y="76" width="1064" height="104" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <circle cx="46" cy="96" r="4.5" fill="#3B82F6"/>
+  <text x="58" y="100" class="sans tier-label">交互界面层 · React 19 + TypeScript</text>
+
+  <rect x="28" y="216" width="1064" height="124" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <circle cx="46" cy="236" r="4.5" fill="#0EA5E9"/>
+  <text x="58" y="240" class="sans tier-label">Rust 核心调度与原生平台层 · Tauri v2</text>
+
+  <rect x="28" y="374" width="1064" height="124" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <circle cx="46" cy="394" r="4.5" fill="#6366F1"/>
+  <text x="58" y="398" class="sans tier-label">双阶段推理与事实保护层</text>
+
+  <rect x="28" y="532" width="1064" height="124" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <circle cx="46" cy="552" r="4.5" fill="#10B981"/>
+  <text x="58" y="556" class="sans tier-label">物理隔离与端到端加密层</text>
+
+  <!-- ==================== CONNECTORS & EDGE LABELS ==================== -->
+  <!-- Tier 1 <-> Tier 2 -->
+  <path d="M 296 170 L 296 196 L 429 196 L 429 246" fill="none" stroke="#3B82F6" stroke-width="1.8" marker-start="url(#arrowBlue)" marker-end="url(#arrowBlue)"/>
+  <path d="M 824 170 L 824 196 L 429 196" fill="none" stroke="#3B82F6" stroke-width="1.8" marker-start="url(#arrowBlue)"/>
+  <rect x="488" y="186" width="146" height="20" rx="10" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <text x="561" y="199.5" text-anchor="middle" class="sans edge-label">IPC 状态推送 &amp; 实时草稿</text>
+
+  <!-- Tier 2 horizontal ties -->
+  <line x1="290" y1="289" x2="306" y2="289" stroke="#64748B" stroke-width="1.6"/>
+  <line x1="552" y1="289" x2="568" y2="289" stroke="#64748B" stroke-width="1.6"/>
+  <line x1="814" y1="289" x2="830" y2="289" stroke="#64748B" stroke-width="1.6"/>
+
+  <!-- Tier 2 -> Tier 3 -->
+  <path d="M 272 328 L 272 402" fill="none" stroke="#0EA5E9" stroke-width="1.8" marker-end="url(#arrowTeal)"/>
+  <rect x="197" y="346" width="150" height="20" rx="10" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1"/>
+  <text x="272" y="359.5" text-anchor="middle" class="sans edge-label">零序列化音频流直传</text>
+
+  <path d="M 386 328 L 386 356 L 366 356 L 366 402" fill="none" stroke="#3B82F6" stroke-width="1.7" marker-end="url(#arrowBlue)"/>
+  <path d="M 465 328 L 465 356 L 560 356 L 560 402" fill="none" stroke="#3B82F6" stroke-width="1.7" marker-end="url(#arrowBlue)"/>
+
+  <path d="M 953 331 L 953 402" fill="none" stroke="#6366F1" stroke-width="1.8" marker-start="url(#arrowIndigo)" marker-end="url(#arrowIndigo)"/>
+  <rect x="866" y="346" width="174" height="20" rx="10" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="953" y="359.5" text-anchor="middle" class="sans edge-label">分域路由调度 &amp; 规则注入</text>
+
+  <!-- Tier 3 horizontal arrows -->
+  <line x1="376" y1="446" x2="391" y2="446" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+  <line x1="726" y1="446" x2="741" y2="446" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <!-- Tier 3 -> Tier 4 -->
+  <path d="M 272 486 L 272 560" fill="none" stroke="#10B981" stroke-width="1.8" marker-end="url(#arrowEmerald)"/>
+  <rect x="190" y="505" width="164" height="20" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="272" y="518.5" text-anchor="middle" class="sans edge-label">本地记录仅走本机模型</text>
+
+  <path d="M 560 486 L 560 560" fill="none" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+  <rect x="478" y="505" width="164" height="20" rx="10" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <text x="560" y="518.5" text-anchor="middle" class="sans edge-label">云端记录物理分域存储</text>
+
+  <path d="M 910 489 L 910 560" fill="none" stroke="#10B981" stroke-width="1.8" marker-start="url(#arrowEmerald)" marker-end="url(#arrowEmerald)"/>
+  <rect x="828" y="505" width="164" height="20" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+  <text x="910" y="518.5" text-anchor="middle" class="sans edge-label">API 密钥 &amp; 录音加密</text>
+
+  <!-- ==================== CARDS ==================== -->
+  <!-- Tier 1 Cards -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="110" width="504" height="58" rx="10" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="44" y="110" width="5" height="58" rx="2.5" fill="url(#accentBlue)"/>
+    <text x="64" y="133" class="sans card-title">主工作台（Main Workbench）</text>
+    <text x="64" y="153" class="sans card-sub">语音输入 · 会议纪要 · 历史时间轴复盘 · 个人记忆库 · 模型引擎管理</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="572" y="110" width="504" height="58" rx="10" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="572" y="110" width="5" height="58" rx="2.5" fill="url(#accentBlue)"/>
+    <text x="592" y="133" class="sans card-title">无焦点桌面悬浮窗（Overlay Companion）</text>
+    <text x="592" y="153" class="sans card-sub">时音（Shion）动态形象 · 实时识别字幕气泡 · 动态声纹波纹反馈</text>
+  </g>
+
+  <!-- Tier 2 Cards -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="250" width="246" height="78" rx="10" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+    <rect x="44" y="250" width="5" height="78" rx="2.5" fill="#0EA5E9"/>
+    <text x="62" y="274" class="sans card-title">音频采集与双轨内录</text>
+    <text x="62" y="294" class="sans card-sub">16kHz 单声道实时 PCM 帧</text>
+    <text x="62" y="312" class="sans card-sub">线上系统内录 + 线下单麦录音</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="306" y="250" width="246" height="78" rx="10" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="306" y="250" width="5" height="78" rx="2.5" fill="#2563EB"/>
+    <text x="324" y="274" class="sans card-title">状态机与全局调度中心</text>
+    <text x="324" y="294" class="sans card-sub">听写 / 会议 / 算式与口令直出</text>
+    <text x="324" y="312" class="sans card-sub">编排 ASR、记忆注入与 LLM 链路</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="568" y="250" width="246" height="78" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+    <rect x="568" y="250" width="5" height="78" rx="2.5" fill="#475569"/>
+    <text x="586" y="274" class="sans card-title">跨平台原生薄适配层</text>
+    <text x="586" y="294" class="sans card-sub">Win32 钩子 / macOS CGEventTap</text>
+    <text x="586" y="312" class="sans card-sub">组合热键捕获 &amp; 无痕保护粘贴</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="830" y="250" width="246" height="78" rx="10" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="830" y="250" width="5" height="78" rx="2.5" fill="#6366F1"/>
+    <text x="848" y="274" class="sans card-title">后台复盘与个人记忆引擎</text>
+    <text x="848" y="294" class="sans card-sub">空闲抢占式复盘（前台秒级让路）</text>
+    <text x="848" y="312" class="sans card-sub">纠错学习 · 高频专有名词沉淀</text>
+  </g>
+
+  <!-- Tier 3 Cards -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="406" width="332" height="80" rx="10" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+    <rect x="44" y="406" width="5" height="80" rx="2.5" fill="#0EA5E9"/>
+    <text x="64" y="430" class="sans card-title">进程内本地 ASR（sherpa-onnx）</text>
+    <text x="64" y="450" class="sans card-sub">Silero VAD + Paraformer 实时草稿 + 声纹分离</text>
+    <text x="64" y="469" class="sans card-sub">二阶段精识别：Qwen3-ASR / SenseVoice / Whisper</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="394" y="406" width="332" height="80" rx="10" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.2"/>
+    <rect x="394" y="406" width="5" height="80" rx="2.5" fill="#D97706"/>
+    <text x="414" y="430" class="sans card-title">Fact Guard 事实保护与校验</text>
+    <text x="414" y="450" class="sans card-sub">独立校验金额 · 百分比 · 小数 · 日期时间 · 数量</text>
+    <text x="414" y="469" class="sans card-sub">守护否定词/限制条件 · 代码文件名 · 口述自我纠偏</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="744" y="406" width="332" height="80" rx="10" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="744" y="406" width="5" height="80" rx="2.5" fill="#6366F1"/>
+    <text x="764" y="430" class="sans card-title">本地离线 &amp; 云端双引擎大模型</text>
+    <text x="764" y="450" class="sans card-sub">本地 Sidecar：llama-server / 骁龙 GenieX NPU</text>
+    <text x="764" y="469" class="sans card-sub">云端兼容：DeepSeek / OpenAI / Anthropic 接口</text>
+  </g>
+
+  <!-- Tier 4 Cards -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="564" width="332" height="78" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="44" y="564" width="5" height="78" rx="2.5" fill="#10B981"/>
+    <text x="64" y="588" class="sans card-title">本地记录库（logs/local）</text>
+    <text x="64" y="608" class="sans card-sub">纯离线日志 · 本地时间轴总结 · 本地会议录音</text>
+    <text x="64" y="627" class="sans card-sub">云端 API 绝对不可读取或回溯本地作用域</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="394" y="564" width="332" height="78" rx="10" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="394" y="564" width="5" height="78" rx="2.5" fill="#6366F1"/>
+    <text x="414" y="588" class="sans card-title">云端记录库（logs/cloud）</text>
+    <text x="414" y="608" class="sans card-sub">云端听写记录 · 云端时间轴复盘 · 云端个人记忆</text>
+    <text x="414" y="627" class="sans card-sub">与本地数据按目录、内存与密钥三层严格隔离</text>
+  </g>
+  <g filter="url(#cardShadow)">
+    <rect x="744" y="564" width="332" height="78" rx="10" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="744" y="564" width="5" height="78" rx="2.5" fill="#059669"/>
+    <text x="764" y="588" class="sans card-title">隐私保险库 &amp; 凭据安全存储</text>
+    <text x="764" y="608" class="sans card-sub">6 位混合锁加密 .shionlog 日志与 .shionwav 音频</text>
+    <text x="764" y="627" class="sans card-sub">API Key：DPAPI / macOS Keychain + AES-GCM</text>
+  </g>
+
+  <!-- Footer Legend -->
+  <rect x="28" y="668" width="1064" height="28" rx="10" fill="#FFFFFF" fill-opacity="0.78" stroke="#DCE8F8" stroke-width="1"/>
+  <circle cx="52" cy="682" r="4" fill="#3B82F6"/>
+  <text x="64" y="686" class="sans legend-text">实时交互与调度通路</text>
+  <circle cx="222" cy="682" r="4" fill="#D97706"/>
+  <text x="234" y="686" class="sans legend-text">Fact Guard 防篡改防误纠</text>
+  <circle cx="422" cy="682" r="4" fill="#6366F1"/>
+  <text x="434" y="686" class="sans legend-text">空闲复盘与个人记忆闭环</text>
+  <circle cx="626" cy="682" r="4" fill="#10B981"/>
+  <text x="638" y="686" class="sans legend-text">物理隔离与端到端加密（.shionlog / .shionwav）</text>
+</svg>

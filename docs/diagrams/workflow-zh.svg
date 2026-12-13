@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" role="img" aria-label="ShionType 端到端工作流程">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F7FAFF"/>
+      <stop offset="100%" stop-color="#EDF4FF"/>
+    </linearGradient>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="118%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#1E3A8A" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3B82F6"/>
+    </marker>
+    <marker id="arrowIndigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6366F1"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+      .title { font-size: 20px; font-weight: 700; fill: #0F172A; }
+      .subtitle { font-size: 12px; font-weight: 500; fill: #475569; }
+      .track-title { font-size: 12px; font-weight: 700; fill: #1E3A8A; }
+      .track-badge { font-size: 10.5px; font-weight: 700; fill: #FFFFFF; }
+      .card-title { font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .card-sub { font-size: 11px; font-weight: 500; fill: #475569; }
+      .loop-label { font-size: 11px; font-weight: 600; fill: #1E40AF; }
+      .loop-label-amber { font-size: 11px; font-weight: 600; fill: #B45309; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="1116" height="556" rx="20" fill="url(#bgGrad)" stroke="#D4E4FA" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="38" class="sans title">ShionType 端到端核心工作流程</text>
+  <text x="32" y="58" class="sans subtitle">前台实时链路毫秒级响应 · 后台空闲链路静默复盘 · 个人记忆反哺识别精度（闭环无交叉）</text>
+
+  <!-- ==================== TRACK BACKGROUNDS FIRST ==================== -->
+  <rect x="28" y="76" width="1064" height="178" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <rect x="330" y="84" width="460" height="22" rx="11" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+  <circle cx="348" cy="95" r="4" fill="#2563EB"/>
+  <text x="568" y="99" text-anchor="middle" class="sans track-title">前台实时链路 · 语音听写与会议记录（从左向右）</text>
+
+  <rect x="28" y="332" width="1064" height="202" rx="14" fill="#FFFFFF" fill-opacity="0.72" stroke="#DCE8F8" stroke-width="1.2"/>
+  <rect x="318" y="340" width="484" height="22" rx="11" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1"/>
+  <circle cx="336" cy="351" r="4" fill="#6366F1"/>
+  <text x="568" y="355" text-anchor="middle" class="sans track-title">后台复盘与个人记忆闭环 · 空闲静默（从右向左）</text>
+
+  <!-- ==================== CLOSED-LOOP CONNECTORS ==================== -->
+  <!-- Right Hand-off: Top 05 (x=953) straight down into Bottom 01 (x=953) -->
+  <path d="M 953 236 L 953 367" fill="none" stroke="#6366F1" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowIndigo)"/>
+  <rect x="822" y="282" width="262" height="24" rx="12" fill="#EEF2FF" stroke="#C7D2FE" stroke-width="1.1"/>
+  <text x="953" y="298" text-anchor="middle" class="sans loop-label">日志 / 会议指纹更新，唤醒空闲复盘</text>
+
+  <!-- Left Feedback Loop: Bottom 04 (x=167) rises cleanly into Top 03 (x=560) -->
+  <path d="M 167 370 L 167 294 L 560 294 L 560 239" fill="none" stroke="#D97706" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrowAmber)"/>
+  <rect x="210" y="282" width="296" height="24" rx="12" fill="#FFFBEB" stroke="#FDE68A" stroke-width="1.1"/>
+  <text x="358" y="298" text-anchor="middle" class="sans loop-label-amber">自主沉淀高频专有名词、纠错规则与表达风格</text>
+
+  <!-- ==================== TOP TRACK CARDS & ARROWS ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="56" y="125" width="28" height="18" rx="9" fill="#2563EB"/>
+    <text x="70" y="138" text-anchor="middle" class="sans track-badge">01</text>
+    <text x="92" y="139" class="sans card-title">触发与采集</text>
+    <text x="56" y="166" class="sans card-sub">全局组合热键 / 会议按钮</text>
+    <text x="56" y="186" class="sans card-sub">16kHz 音频采集 / 双轨内录</text>
+    <text x="56" y="206" class="sans card-sub">Silero VAD 实时语音断句</text>
+  </g>
+  <line x1="236" y1="175" x2="251" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="254" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.2"/>
+    <rect x="266" y="125" width="28" height="18" rx="9" fill="#0EA5E9"/>
+    <text x="280" y="138" text-anchor="middle" class="sans track-badge">02</text>
+    <text x="302" y="139" class="sans card-title">二阶段 ASR</text>
+    <text x="266" y="166" class="sans card-sub">Paraformer 流式实时草稿</text>
+    <text x="266" y="186" class="sans card-sub">松手后精识别终审复核</text>
+    <text x="266" y="206" class="sans card-sub">Qwen3 / SenseVoice / Whisper</text>
+  </g>
+  <line x1="446" y1="175" x2="461" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="464" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.2"/>
+    <rect x="476" y="125" width="28" height="18" rx="9" fill="#D97706"/>
+    <text x="490" y="138" text-anchor="middle" class="sans track-badge">03</text>
+    <text x="512" y="139" class="sans card-title">记忆 + 事实锁</text>
+    <text x="476" y="166" class="sans card-sub">热词纠偏 &amp; 应用/项目上下文</text>
+    <text x="476" y="186" class="sans card-sub">抽取金额/日期/否定/代码约束</text>
+    <text x="476" y="206" class="sans card-sub">保留说话中主动自我纠正结果</text>
+  </g>
+  <line x1="656" y1="175" x2="671" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="674" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="686" y="125" width="28" height="18" rx="9" fill="#6366F1"/>
+    <text x="700" y="138" text-anchor="middle" class="sans track-badge">04</text>
+    <text x="722" y="139" class="sans card-title">双引擎润色</text>
+    <text x="686" y="166" class="sans card-sub">算式与口令零推理毫秒直出</text>
+    <text x="686" y="186" class="sans card-sub">本地 Sidecar 或云端 API 整理</text>
+    <text x="686" y="206" class="sans card-sub">Fact Guard 后置防改错修复</text>
+  </g>
+  <line x1="866" y1="175" x2="881" y2="175" stroke="#3B82F6" stroke-width="1.8" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="884" y="114" width="192" height="122" rx="11" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="896" y="125" width="28" height="18" rx="9" fill="#10B981"/>
+    <text x="910" y="138" text-anchor="middle" class="sans track-badge">05</text>
+    <text x="932" y="139" class="sans card-title">写入与落盘</text>
+    <text x="896" y="166" class="sans card-sub">保护剪贴板/逐字写入目标窗</text>
+    <text x="896" y="186" class="sans card-sub">会议生成声纹逐字稿与纪要</text>
+    <text x="896" y="206" class="sans card-sub">带 [HH:MM:SS] 按域加密存盘</text>
+  </g>
+
+  <!-- ==================== BOTTOM TRACK CARDS & ARROWS ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="44" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#FDE68A" stroke-width="1.2"/>
+    <rect x="58" y="382" width="28" height="18" rx="9" fill="#D97706"/>
+    <text x="72" y="395" text-anchor="middle" class="sans track-badge">04</text>
+    <text x="94" y="396" class="sans card-title">时间轴 &amp; 个人记忆</text>
+    <text x="58" y="424" class="sans card-sub">生成日期时间轴项目进度卡片</text>
+    <text x="58" y="445" class="sans card-sub">支持单日与全局一键导出 MD</text>
+    <text x="58" y="466" class="sans card-sub">历史记录直接修改即学习规则</text>
+    <text x="58" y="487" class="sans card-sub">跨日高频术语零手动自动入库</text>
+  </g>
+  <line x1="306" y1="441" x2="293" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="306" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <rect x="320" y="382" width="28" height="18" rx="9" fill="#10B981"/>
+    <text x="334" y="395" text-anchor="middle" class="sans track-badge">03</text>
+    <text x="356" y="396" class="sans card-title">强约束 JSON 核验</text>
+    <text x="320" y="424" class="sans card-sub">强制 JSON 输出 + 畸形自动修复</text>
+    <text x="320" y="445" class="sans card-sub">按日校验所有引用时间戳真实性</text>
+    <text x="320" y="466" class="sans card-sub">日常闲聊测试语自动归入零碎项</text>
+    <text x="320" y="487" class="sans card-sub">异常自动触发指数退避重试保护</text>
+  </g>
+  <line x1="568" y1="441" x2="555" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="568" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <rect x="582" y="382" width="28" height="18" rx="9" fill="#6366F1"/>
+    <text x="596" y="395" text-anchor="middle" class="sans track-badge">02</text>
+    <text x="618" y="396" class="sans card-title">严格分域路由</text>
+    <text x="582" y="424" class="sans card-sub">本地日记 → 仅允许本地模型梳理</text>
+    <text x="582" y="445" class="sans card-sub">云端日记 → 仅使用云端模型复盘</text>
+    <text x="582" y="466" class="sans card-sub">按日期读取原始语音记录与时间</text>
+    <text x="582" y="487" class="sans card-sub">隐私加锁期间锁定密文不越界访问</text>
+  </g>
+  <line x1="830" y1="441" x2="817" y2="441" stroke="#6366F1" stroke-width="1.8" marker-end="url(#arrowIndigo)"/>
+
+  <g filter="url(#cardShadow)">
+    <rect x="830" y="370" width="246" height="142" rx="11" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2"/>
+    <rect x="844" y="382" width="28" height="18" rx="9" fill="#2563EB"/>
+    <text x="858" y="395" text-anchor="middle" class="sans track-badge">01</text>
+    <text x="880" y="396" class="sans card-title">空闲抢占检测</text>
+    <text x="844" y="424" class="sans card-sub">仅在用户电脑空闲时段静默启动</text>
+    <text x="844" y="445" class="sans card-sub">检测到热键或会议立即取消让路</text>
+    <text x="844" y="466" class="sans card-sub">不与实时语音识别争抢 GPU/CPU</text>
+    <text x="844" y="487" class="sans card-sub">历史汇总全链路保持非阻塞体验</text>
+  </g>
+</svg>
