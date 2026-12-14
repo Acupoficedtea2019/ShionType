@@ -276,6 +276,8 @@ export function App() {
           systemLang={systemLang}
           initialMode={wizardInitialMode}
           canReturnToMain={!snapshot.setup_required}
+          cloudKeyEncrypted={snapshot.cloud_api_key_encrypted}
+          cloudKeyMasked={snapshot.cloud_api_key_masked}
           onCompleted={() => {
             setManualWizardOpen(false);
             setWizardInitialMode(undefined);

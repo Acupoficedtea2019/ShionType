@@ -111,7 +111,16 @@ export function OverlayBar() {
       setOverlayStyle(snap.config.overlay_style ?? "shion");
       setUiLangPref(snap.config.ui_language ?? "auto");
       if (snap.meeting) {
-        setMeeting(snap.meeting);
+        setMeeting((prev) => {
+          if (prev?.status === "recording" && snap.meeting.status === "recording") {
+            return {
+              ...snap.meeting,
+              elapsed_sec: snap.meeting.elapsed_sec || prev.elapsed_sec,
+              live_preview: snap.meeting.live_preview || prev.live_preview,
+            };
+          }
+          return snap.meeting;
+        });
       }
       if (snap.phase !== "listening") {
         setIsSpeaking(false);

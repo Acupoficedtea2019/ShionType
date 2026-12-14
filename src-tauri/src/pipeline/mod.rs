@@ -75,6 +75,7 @@ pub struct UtteranceCtx {
     pub snippet_used: bool,
     pub is_local_fallback: bool,
     pub bypass_fact_guard: bool,
+    pub quick_llm_deadline: Option<std::time::Instant>,
     pub local_fallback_notice: Option<String>,
     pub diag_notes: Vec<String>,
 }
@@ -127,6 +128,7 @@ impl UtteranceCtx {
             snippet_used: false,
             is_local_fallback: false,
             bypass_fact_guard: false,
+            quick_llm_deadline: None,
             local_fallback_notice: None,
             diag_notes: Vec::new(),
         }
@@ -331,6 +333,53 @@ mod tests {
                 assert!(cleaned_text.contains("ShionType") || !cleaned_text.is_empty());
             }
             other => panic!("expected local fallback completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_runs_post_llm_shortcuts_after_fact_guard_and_avoids_double_period_strip() {
+        let mut ellipsis = base_ctx(PipelineMode::QuickDictation, "我想想...");
+        ellipsis.punctuation_style = PunctuationStyle::CasualNoPeriod;
+        ellipsis.draft_text = llm::normalize_quick_clean_output(
+            "我想想...",
+            PolishTemplate::QuickClean,
+            PunctuationStyle::CasualNoPeriod,
+            None,
+            "我想想...",
+        );
+        ellipsis.model_used = "test-model".to_string();
+        let out = guard_punct::PunctuationFormatStage.process(&mut ellipsis);
+        match out {
+            StageFlow::ShortCircuit(PipelineOutcome::Completed { cleaned_text, .. }) => {
+                assert_eq!(cleaned_text, "我想想..");
+            }
+            _ => panic!("expected completed stage short-circuit"),
+        }
+
+        let mut guarded = base_ctx(PipelineMode::QuickDictation, "MainWorkbench.tsx");
+        guarded.snippets = vec![VoiceSnippet {
+            trigger: "MainWorkbench.tsx".to_string(),
+            content: "ok@shion.dev".to_string(),
+            enabled: true,
+        }];
+        guarded.raw_trimmed = "MainWorkbench.tsx".to_string();
+        guarded.pre_corrected = "MainWorkbench.tsx".to_string();
+        guarded.protected_facts = fact_guard::extract_protected_facts(&guarded.pre_corrected);
+        guarded.draft_text = "mainworkbench.tsx".to_string();
+        guarded.model_used = "test-model".to_string();
+        match guard_punct::FactGuardVerifyStage.process(&mut guarded).await {
+            StageFlow::ShortCircuit(PipelineOutcome::Completed {
+                cleaned_text,
+                snippet_used,
+                ..
+            }) => {
+                assert_eq!(cleaned_text, "ok@shion.dev");
+                assert!(snippet_used);
+            }
+            other => panic!(
+                "expected repaired identifier to match post-LLM snippet shortcut, got continue={}",
+                matches!(other, StageFlow::Continue)
+            ),
         }
     }
 }

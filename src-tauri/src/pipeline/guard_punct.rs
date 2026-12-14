@@ -19,26 +19,61 @@ impl FactGuardVerifyStage {
         if !ctx.protected_facts.is_empty() {
             let report = fact_guard::verify_output(&ctx.protected_facts, &ctx.draft_text);
             if !report.is_ok() {
-                let mut repaired_accepted = false;
-                if let Ok((rep_text, rep_ms)) = llm::request_fact_guard_repair(
-                    &ctx.endpoint,
-                    &ctx.pre_corrected,
-                    &ctx.draft_text,
-                    &report.format_violations(),
-                    ctx.effective_template,
-                    ctx.punctuation_style,
-                    ctx.prev_context.as_deref(),
-                )
-                .await
-                {
-                    ctx.duration_ms = Some(ctx.duration_ms.unwrap_or(0).saturating_add(rep_ms));
-                    let normalized_rep = fact_guard::try_deterministic_identifier_repair(
-                        &ctx.protected_facts,
-                        &rep_text,
+                let repair_outcome = {
+                    let violations = report.format_violations();
+                    let repair_fut = llm::request_fact_guard_repair(
+                        &ctx.endpoint,
+                        &ctx.pre_corrected,
+                        &ctx.draft_text,
+                        &violations,
+                        ctx.effective_template,
+                        ctx.punctuation_style,
+                        ctx.prev_context.as_deref(),
                     );
-                    if fact_guard::verify_output(&ctx.protected_facts, &normalized_rep).is_ok() {
-                        ctx.draft_text = normalized_rep;
-                        repaired_accepted = true;
+                    if let Some(deadline) = ctx.quick_llm_deadline {
+                        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            Err(())
+                        } else {
+                            tokio::time::timeout(rem, repair_fut).await.map_err(|_| ())
+                        }
+                    } else {
+                        Ok(repair_fut.await)
+                    }
+                };
+
+                let mut repaired_accepted = false;
+                match repair_outcome {
+                    Ok(Ok((rep_text, rep_ms))) => {
+                        ctx.duration_ms =
+                            Some(ctx.duration_ms.unwrap_or(0).saturating_add(rep_ms));
+                        let normalized_rep = fact_guard::try_deterministic_identifier_repair(
+                            &ctx.protected_facts,
+                            &rep_text,
+                        );
+                        if fact_guard::verify_output(&ctx.protected_facts, &normalized_rep).is_ok()
+                        {
+                            ctx.draft_text = normalized_rep;
+                            repaired_accepted = true;
+                        }
+                    }
+                    Ok(Err(_)) => {}
+                    Err(()) => {
+                        if !ctx.endpoint.is_cloud {
+                            super::llm_stage::activate_local_fallback(
+                                ctx,
+                                "本地模型响应超时 (8s)，已直接输出识别结果".to_string(),
+                                Some("[dictation] 4_llm_fallback outer_timeout=8s"),
+                            );
+                            return StageFlow::Continue;
+                        }
+                        return StageFlow::ShortCircuit(PipelineOutcome::Failed {
+                            error: "云端模型响应超时 (15s)".to_string(),
+                            model_attempted: ctx.endpoint.model.clone(),
+                            template_label: llm::punctuation_style_label(ctx.punctuation_style)
+                                .to_string(),
+                            diag_notes: std::mem::take(&mut ctx.diag_notes),
+                        });
                     }
                 }
 
@@ -52,6 +87,20 @@ impl FactGuardVerifyStage {
             }
         }
 
+        if ctx.mode == PipelineMode::QuickDictation
+            && !ctx.is_local_fallback
+            && !ctx.bypass_fact_guard
+        {
+            let verified = ctx.draft_text.clone();
+            let dur = ctx.duration_ms.unwrap_or(0);
+            let model = ctx.model_used.clone();
+            if let Some(short) =
+                super::llm_stage::check_post_llm_quick_shortcuts(ctx, &verified, dur, &model)
+            {
+                return StageFlow::ShortCircuit(short);
+            }
+        }
+
         StageFlow::Continue
     }
 }
@@ -61,7 +110,7 @@ pub struct PunctuationFormatStage;
 
 impl TextStage for PunctuationFormatStage {
     fn process(&self, ctx: &mut UtteranceCtx) -> StageFlow {
-        if ctx.is_local_fallback || ctx.effective_template == PolishTemplate::QuickClean {
+        if ctx.is_local_fallback {
             ctx.draft_text = match ctx.punctuation_style {
                 PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&ctx.draft_text),
                 PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&ctx.draft_text),
@@ -69,6 +118,10 @@ impl TextStage for PunctuationFormatStage {
                     std::mem::take(&mut ctx.draft_text)
                 }
             };
+        } else if ctx.effective_template == PolishTemplate::QuickClean
+            && ctx.punctuation_style == PunctuationStyle::RawNoPunct
+        {
+            ctx.draft_text = llm::strip_all_punctuation(&ctx.draft_text);
         }
 
         if ctx.template_label.is_empty() {

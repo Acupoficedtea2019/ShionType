@@ -122,11 +122,24 @@ fn load_meta(vault_root_dir: &Path) -> Result<VaultMeta, String> {
     serde_json::from_str::<VaultMeta>(&raw).map_err(|e| format!("解析隐私锁元数据失败: {e}"))
 }
 
+fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建存储目录失败: {e}"))?;
+    }
+    let tmp_path = dest.with_extension("tmp");
+    fs::write(&tmp_path, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&tmp_path, dest).map_err(|e| format!("提交存储文件失败: {e}"))
+}
+
 fn save_meta(vault_root_dir: &Path, meta: &VaultMeta) -> Result<(), String> {
     fs::create_dir_all(vault_root_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
     let json = serde_json::to_string_pretty(meta)
         .map_err(|e| format!("序列化隐私锁元数据失败: {e}"))?;
-    fs::write(meta_path(vault_root_dir), json).map_err(|e| format!("写入隐私锁元数据失败: {e}"))
+    atomic_write_bytes(&meta_path(vault_root_dir), json.as_bytes())
+        .map_err(|e| format!("写入隐私锁元数据失败: {e}"))
 }
 
 fn decrypt_private_key(meta: &VaultMeta, pin: &str) -> Result<[u8; 32], String> {
@@ -147,12 +160,17 @@ fn decrypt_private_key(meta: &VaultMeta, pin: &str) -> Result<[u8; 32], String> 
         .map_err(|e| format!("初始化密钥解封器失败: {e}"))?;
     kek.zeroize();
 
-    let plain = cipher
+    let mut plain = cipher
         .decrypt(Nonce::from_slice(&nonce_vec), enc_priv.as_ref())
         .map_err(|_| "解封私钥失败".to_string())?;
-    plain
-        .try_into()
-        .map_err(|_| "解封后私钥长度无效".to_string())
+    if plain.len() != 32 {
+        plain.zeroize();
+        return Err("解封后私钥长度无效".to_string());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&plain);
+    plain.zeroize();
+    Ok(key)
 }
 
 pub fn load_public_key_bytes(vault_root_dir: &Path) -> Result<[u8; 32], String> {
@@ -581,13 +599,13 @@ impl VaultKeyring {
         };
         save_meta(vault_root_dir, &meta)?;
 
-        migrate_all(public.as_bytes())?;
-
         self.lock();
         self.unlocked_secret = Some(secret_bytes);
         secret_bytes.zeroize();
         self.failed_attempts = 0;
         self.lockout_until = None;
+
+        migrate_all(public.as_bytes())?;
         Ok(self.status(vault_root_dir))
     }
 
@@ -766,20 +784,16 @@ impl<'a> SealedRepository<'a> {
         plain_bytes: &[u8],
     ) -> Result<bool, String> {
         if let Some(pk) = self.public_key()? {
-            if let Some(parent) = enc_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("创建加密存储目录失败: {e}"))?;
-            }
             let env = encrypt_envelope(&pk, plain_bytes)?;
-            fs::write(enc_path, env).map_err(|e| format!("写入加密数据失败: {e}"))?;
+            atomic_write_bytes(enc_path, env.as_bytes())
+                .map_err(|e| format!("写入加密数据失败: {e}"))?;
             if plain_path.is_file() {
                 let _ = fs::remove_file(plain_path);
             }
             return Ok(true);
         }
-        if let Some(parent) = plain_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建存储目录失败: {e}"))?;
-        }
-        fs::write(plain_path, plain_bytes).map_err(|e| format!("写入明文数据失败: {e}"))?;
+        atomic_write_bytes(plain_path, plain_bytes)
+            .map_err(|e| format!("写入明文数据失败: {e}"))?;
         Ok(false)
     }
 

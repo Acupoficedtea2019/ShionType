@@ -3,7 +3,7 @@ use crate::domain::{PolishTemplate, PunctuationStyle};
 use crate::{extensions, llm};
 use std::time::Duration;
 
-fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, diag: Option<&str>) {
+pub(super) fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, diag: Option<&str>) {
     if let Some(d) = diag {
         ctx.diag_notes.push(d.to_string());
     }
@@ -17,7 +17,7 @@ fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, diag: Option<
     ctx.local_fallback_notice = Some(reason);
 }
 
-fn check_post_llm_quick_shortcuts(
+pub(super) fn check_post_llm_quick_shortcuts(
     ctx: &mut UtteranceCtx,
     cleaned_text: &str,
     duration_ms: u64,
@@ -211,8 +211,10 @@ impl FastPathOrLlmStage {
 
         let draft_res = if ctx.mode == PipelineMode::QuickDictation {
             let outer_secs = if endpoint.is_cloud { 15 } else { 8 };
-            match tokio::time::timeout(
-                Duration::from_secs(outer_secs),
+            let deadline = std::time::Instant::now() + Duration::from_secs(outer_secs);
+            ctx.quick_llm_deadline = Some(deadline);
+            match tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
                 llm::request_polish_draft(
                     &endpoint,
                     effective_template,
@@ -265,16 +267,6 @@ impl FastPathOrLlmStage {
 
         match draft_res {
             Ok(res) => {
-                if ctx.mode == PipelineMode::QuickDictation {
-                    if let Some(short) = check_post_llm_quick_shortcuts(
-                        ctx,
-                        &res.cleaned_text,
-                        res.duration_ms,
-                        &res.model,
-                    ) {
-                        return StageFlow::ShortCircuit(short);
-                    }
-                }
                 ctx.draft_text = res.cleaned_text;
                 ctx.duration_ms = Some(res.duration_ms);
                 ctx.model_used = res.model;

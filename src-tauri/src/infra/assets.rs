@@ -324,10 +324,14 @@ where
             req = req.header("Range", format!("bytes={existing_bytes}-"));
         }
 
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
+        let resp = match tokio::time::timeout(Duration::from_secs(20), req.send()).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
                 last_err = format!("连接 {url} 失败: {e}");
+                continue;
+            }
+            Err(_) => {
+                last_err = format!("连接 {url} 超时 (20s)");
                 continue;
             }
         };
@@ -370,10 +374,25 @@ where
         let mut stream = resp;
         let mut stream_err: Option<String> = None;
 
-        while let Some(chunk_res) = stream.chunk().await.transpose() {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err("用户已取消安装".to_string());
-            }
+        'stream_loop: loop {
+            let chunk_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let chunk_res = loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("用户已取消安装".to_string());
+                }
+                let rem = chunk_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    stream_err = Some("下载数据流读取超时 (30s)".to_string());
+                    break 'stream_loop;
+                }
+                let step = rem.min(Duration::from_millis(400));
+                match tokio::time::timeout(step, stream.chunk()).await {
+                    Ok(Ok(Some(bytes))) => break Ok(bytes),
+                    Ok(Ok(None)) => break 'stream_loop,
+                    Ok(Err(e)) => break Err(e),
+                    Err(_) => continue,
+                }
+            };
             match chunk_res {
                 Ok(bytes) => {
                     file.write_all(&bytes)

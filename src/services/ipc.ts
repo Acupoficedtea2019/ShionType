@@ -30,6 +30,7 @@ import type {
   Qwen3AsrDownloadProgress,
   RecordScope,
   SetupProgressEvent,
+  SetupRequest,
   SystemHardwareInfo,
   SystemPromptConfig,
   TimelineDayNode,
@@ -83,11 +84,11 @@ export const ipc = {
   getRecentStartupLog: () => invoke<string>("get_recent_startup_log"),
 
   // Config, Prompts & Hotkey Capture
-  updateConfig: (config: AppConfig) => invoke<void>("update_config", { config }),
+  updateConfig: (config: AppConfig) => invoke<AppSnapshot>("update_config", { config }),
   getDefaultSystemPrompts: () => invoke<SystemPromptConfig>("get_default_system_prompts"),
   setHotkeyCaptureMode: (enabled: boolean) =>
     invoke<void>("set_hotkey_capture_mode", { enabled }),
-  clearContext: () => invoke<void>("clear_context"),
+  clearContext: () => invoke<AppSnapshot>("clear_context"),
 
   // Voice, Audio & macOS Permissions
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
@@ -108,8 +109,8 @@ export const ipc = {
   resetVaultAndWipe: () => invoke<VaultStatus>("reset_vault_and_wipe"),
 
   // Meeting
-  startMeeting: (mode: MeetingMode) => invoke<void>("start_meeting", { mode }),
-  stopMeeting: () => invoke<void>("stop_meeting"),
+  startMeeting: (mode: MeetingMode) => invoke<MeetingLiveState>("start_meeting", { mode }),
+  stopMeeting: () => invoke<MeetingLiveState>("stop_meeting"),
   listMeetingRecords: (scope: RecordScope) =>
     invoke<MeetingRecordSummary[]>("list_meeting_records", { scope }),
   loadMeetingRecord: (id: string, scope: RecordScope) =>
@@ -123,7 +124,7 @@ export const ipc = {
     speakerId: string,
     newLabel: string,
     scope: RecordScope,
-  ) => invoke<void>("rename_meeting_speaker", { id, speakerId, newLabel, scope }),
+  ) => invoke<MeetingRecord>("rename_meeting_speaker", { id, speakerId, newLabel, scope }),
 
   // History & Personal Memory
   getHistoryTimeline: (scope: RecordScope) =>
@@ -218,16 +219,16 @@ export const ipc = {
   checkLlmHealth: () => invoke<LlmHealthStatus>("check_llm_health"),
   checkAsrStatus: () => invoke<AsrModelStatus>("check_asr_status"),
   checkWhisperStatus: () => invoke<WhisperStatus>("check_whisper_status"),
-  reloadAsrEngine: () => invoke<void>("reload_asr_engine"),
+  reloadAsrEngine: () => invoke<AppSnapshot>("reload_asr_engine"),
   installWhisperTurbo: () => invoke<void>("install_whisper_turbo"),
   cancelWhisperInstall: () => invoke<void>("cancel_whisper_install"),
-  startWhisperServer: () => invoke<void>("start_whisper_server"),
-  stopWhisperServer: () => invoke<void>("stop_whisper_server"),
+  startWhisperServer: () => invoke<AppSnapshot>("start_whisper_server"),
+  stopWhisperServer: () => invoke<AppSnapshot>("stop_whisper_server"),
   installQwen3Asr: (variant: "0.6b" | "1.7b") =>
     invoke<void>("install_qwen3_asr", { variant }),
   cancelQwen3AsrInstall: () => invoke<void>("cancel_qwen3_asr_install"),
-  startLlmServer: () => invoke<void>("start_llm_server"),
-  stopLlmServer: () => invoke<void>("stop_llm_server"),
+  startLlmServer: () => invoke<AppSnapshot>("start_llm_server"),
+  stopLlmServer: () => invoke<AppSnapshot>("stop_llm_server"),
   detectCloudApiConfig: (params: {
     apiKey: string;
     baseUrl: string;
@@ -238,7 +239,7 @@ export const ipc = {
     invoke<LlmHealthStatus>("test_cloud_api_connection", { cloudApi }),
   clearCloudApiKey: () => invoke<AppSnapshot>("clear_cloud_api_key"),
   detectSystemHardware: () => invoke<SystemHardwareInfo>("detect_system_hardware"),
-  startSetupInstall: (request: Record<string, unknown>) =>
+  startSetupInstall: (request: SetupRequest) =>
     invoke<void>("start_setup_install", { request }),
   cancelSetupInstall: () => invoke<void>("cancel_setup_install"),
 };

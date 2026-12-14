@@ -179,9 +179,9 @@ Download installers from [Releases](https://github.com/Acupoficedtea2019/ShionTy
 
 | Platform | Acceleration & Runtime Highlights | Packaging |
 | :--- | :--- | :--- |
-| [Windows 10 / 11 x64](./platforms/windows-x64/) | NVIDIA CUDA, Vulkan, and CPU inference; Win32 low-level hotkey hooks & non-activating overlay | NSIS `.exe` Installer |
-| [macOS 12+ · Apple Silicon](./platforms/macos-arm64/) | Native Apple Silicon Metal acceleration; `CGEventTap` combo hotkeys & Accessibility caret anchoring | `.dmg` (strict deep-signed) |
-| [Windows 11 ARM64](./platforms/windows-arm64/) | OpenCL, Vulkan, CPU, and Snapdragon X series GenieX NPU acceleration | Native ARM64 `.exe` Installer |
+| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA, Vulkan, and CPU inference; Win32 low-level hotkey hooks & non-activating overlay | NSIS `.exe` Installer |
+| [macOS 12+ · Apple Silicon](./scripts/build-macos-dmg.sh) | Native Apple Silicon Metal acceleration; `CGEventTap` combo hotkeys & Accessibility caret anchoring | `.dmg` (strict deep-signed) |
+| [Windows 11 ARM64](./scripts/build-windows-arm64.ps1) | OpenCL, Vulkan, CPU, and Snapdragon X series GenieX NPU acceleration | Native ARM64 `.exe` Installer |
 
 > **First-Launch Note for macOS Community Builds**: Automated open-source builds use strict deep Ad-hoc signing (without paid Apple Developer notarization). After dragging `ShionType.app` into **Applications**, if macOS Gatekeeper reports the app as damaged or unverified, run this command once in Terminal:
 > ```bash
@@ -191,7 +191,7 @@ Download installers from [Releases](https://github.com/Acupoficedtea2019/ShionTy
 ---
 
 <p align="center">
-  <a href="./platforms/README.md">Platforms</a> ·
+  <a href="./.github/workflows/">CI Workflows</a> ·
   <a href="./docs/ARCHITECTURE.md">Architecture</a> ·
   <a href="./docs/PRD.md">PRD</a> ·
   <a href="./LICENSE">MIT License</a> © 2026 Acupoficedtea

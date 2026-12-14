@@ -270,7 +270,13 @@ export function MeetingTab() {
                     onClick={async () => {
                       setBusyResummarize(true);
                       try {
-                        await ipc.resummarizeMeeting(activeMeetingRec.id, meetingScope);
+                        const updated = await ipc.resummarizeMeeting(
+                          activeMeetingRec.id,
+                          meetingScope,
+                        );
+                        setMeetingState((prev) =>
+                          prev ? { ...prev, current_record: updated } : prev,
+                        );
                         await refreshMeetingHistory(meetingScope);
                         showToast(wt.toasts.resummarized);
                       } catch (err) {
@@ -289,6 +295,11 @@ export function MeetingTab() {
                       void ipc
                         .deleteMeetingRecord(activeMeetingRec.id, meetingScope)
                         .then(() => {
+                          setMeetingState((prev) =>
+                            prev && prev.current_record?.id === activeMeetingRec.id
+                              ? { ...prev, current_record: null }
+                              : prev,
+                          );
                           void refreshMeetingHistory(meetingScope);
                           showToast(wt.toasts.meetingDeleted);
                         })
@@ -320,12 +331,16 @@ export function MeetingTab() {
                             return;
                           }
                           try {
-                            await ipc.renameMeetingSpeaker(
+                            const updated = await ipc.renameMeetingSpeaker(
                               activeMeetingRec.id,
                               spkId,
                               nextName.trim(),
                               meetingScope,
                             );
+                            setMeetingState((prev) =>
+                              prev ? { ...prev, current_record: updated } : prev,
+                            );
+                            void refreshMeetingHistory(meetingScope);
                             showToast(wt.toasts.speakerRenamed(nextName.trim()));
                           } catch (err) {
                             showToast(wt.toasts.meetingOpFailed(String(err)));

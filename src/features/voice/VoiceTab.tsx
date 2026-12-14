@@ -29,13 +29,12 @@ export function VoiceTab() {
     setRecordingTarget,
     recordingPreview,
     clearHotkey,
-    setTab,
+    navigateToTab,
     setSnapshot,
     setPinModalMode,
     showToast,
     refreshDevices,
     refreshMacPerm,
-    openLogsWithVaultGuard,
     persistConfigPatch,
   } = useAppStore();
 
@@ -684,10 +683,7 @@ export function VoiceTab() {
         <button
           type="button"
           className="wx-link-btn"
-          onClick={() => {
-            setTab("logs");
-            void openLogsWithVaultGuard();
-          }}
+          onClick={() => navigateToTab("logs")}
         >
           <span>{wt.voice.viewAllBtn}</span>
           <AppIcon name="next" size={14} />

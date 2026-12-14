@@ -204,6 +204,15 @@ export function PinVaultModal({
   }, [open, mode, vaultStatus?.locked_out_sec]);
 
   useEffect(() => {
+    return () => {
+      if (errorPoseTimerRef.current !== null) {
+        window.clearTimeout(errorPoseTimerRef.current);
+        errorPoseTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open || cooldownSec <= 0) return;
     const t = window.setInterval(() => {
       setCooldownSec((prev) => (prev <= 1 ? 0 : prev - 1));
@@ -304,7 +313,7 @@ export function PinVaultModal({
 
   const handleChangeStep = useCallback(
     async (codeOverride?: string) => {
-      if (busy) return;
+      if (busy || cooldownSec > 0) return;
       if (step === 1) {
         const oldCode = codeOverride ?? cellsOld.join("");
         if (!validateClientPin(oldCode)) return;
@@ -340,11 +349,30 @@ export function PinVaultModal({
           setStep(1);
         }
         triggerError(msg);
+        void ipc
+          .getVaultStatus()
+          .then((st) => {
+            if (st.locked_out_sec > 0) {
+              setCooldownSec(st.locked_out_sec);
+            }
+          })
+          .catch(() => {});
       } finally {
         setBusy(false);
       }
     },
-    [busy, cellsA, cellsB, cellsOld, copy.pinMismatch, onSuccess, step, triggerError, validateClientPin],
+    [
+      busy,
+      cellsA,
+      cellsB,
+      cellsOld,
+      cooldownSec,
+      copy.pinMismatch,
+      onSuccess,
+      step,
+      triggerError,
+      validateClientPin,
+    ],
   );
 
   const handleWipeReset = async () => {
@@ -484,7 +512,7 @@ export function PinVaultModal({
             masked={masked}
             hasError={shakeTick > 0 && Boolean(errorMsg)}
             autoFocusFirst
-            disabled={busy}
+            disabled={busy || cooldownSec > 0}
             onChange={(next) => {
               setErrorMsg("");
               setCellsOld(next);
@@ -500,7 +528,7 @@ export function PinVaultModal({
             masked={masked}
             hasError={shakeTick > 0 && Boolean(errorMsg)}
             autoFocusFirst
-            disabled={busy}
+            disabled={busy || cooldownSec > 0}
             onChange={(next) => {
               setErrorMsg("");
               setCellsA(next);
@@ -612,7 +640,7 @@ export function PinVaultModal({
               <button
                 type="button"
                 className="wx-btn primary"
-                disabled={busy}
+                disabled={busy || cooldownSec > 0}
                 onClick={() => void handleChangeStep()}
               >
                 {step < 3 ? copy.nextStepBtn : copy.confirmChangeBtn}

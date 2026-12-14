@@ -56,7 +56,11 @@ pub fn clear_cloud_api_key(
 }
 
 #[tauri::command]
-pub fn hide_main_window(app: AppHandle) {
+pub fn hide_main_window(app: AppHandle, state: State<'_, AppState>) {
+    state.bus.set_hotkey_capture_mode(false);
+    let _ = state
+        .repo
+        .lock_vault_and_clear_sensitive_runtime(&app, &state.bus, false);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.hide();
     }

@@ -2,10 +2,12 @@ use super::bus::{AppEventBus, AppSnapshot};
 use crate::audio::{AudioRecorder, AudioStopResult};
 use crate::domain::{
     AppPhase, AsrEngineMode, ConversionLogEntry, DraftSegment, EngineSource, InputMode,
-    MeetingMode, PolishTemplate, PunctuationStyle, RecordScope, TriggerMode, WorkerFinish,
+    PolishTemplate, PunctuationStyle, RecordScope, TriggerMode, WorkerFinish,
 };
 use crate::llm::PolishResult;
 use crate::pipeline::{PipelineMode, PipelineOutcome, TextPipeline, UtteranceCtx};
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use crate::domain::MeetingMode;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::platform::HotkeyAction;
 use crate::{asr, llm, platform, storage, whisper_server};
@@ -133,12 +135,16 @@ impl DictationService {
         String::new()
     }
 
-    pub fn clear_context(&self, app: &AppHandle, bus: &AppEventBus) -> Result<AppSnapshot, String> {
+    pub fn clear_transient_context(&self) {
         if let Ok(mut guard) = self.recent_context.lock() {
             guard.0.clear();
             guard.1 = None;
             guard.2 = 0;
         }
+    }
+
+    pub fn clear_context(&self, app: &AppHandle, bus: &AppEventBus) -> Result<AppSnapshot, String> {
+        self.clear_transient_context();
         let snap = bus.write_runtime(|rt| {
             rt.context_preview.clear();
             rt.snapshot()

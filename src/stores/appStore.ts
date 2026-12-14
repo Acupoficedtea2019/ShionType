@@ -137,7 +137,10 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     }, 3000);
   }, []);
 
+  const lastSyncedConfigJsonRef = useRef<string>("");
+
   const syncConfigInputs = useCallback((cfg: AppConfig) => {
+    lastSyncedConfigJsonRef.current = JSON.stringify(cfg);
     setDraftUrl(cfg.llm_base_url);
     setDraftModel(cfg.llm_model);
     setDraftLlmBin(cfg.llm_binary_path);
@@ -157,6 +160,16 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       setDraftPrompts({ ...DEFAULT_SYSTEM_PROMPTS_FALLBACK, ...cfg.system_prompts });
     }
   }, []);
+
+  const syncConfigInputsIfChanged = useCallback(
+    (cfg: AppConfig, force = false) => {
+      const sig = JSON.stringify(cfg);
+      if (!force && sig === lastSyncedConfigJsonRef.current) return;
+      lastSyncedConfigJsonRef.current = sig;
+      syncConfigInputs(cfg);
+    },
+    [syncConfigInputs],
+  );
 
   const refreshDevices = useCallback(async () => {
     const devs = await ipc.listAudioDevices().catch(() => []);
@@ -297,13 +310,15 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       if (!snapshot) return;
       const next: AppConfig = { ...snapshot.config, ...patch };
       try {
-        await ipc.updateConfig(next);
+        const updated = await ipc.updateConfig(next);
+        setSnapshot(updated);
+        syncConfigInputsIfChanged(updated.config, true);
         if (toastMsg) showToast(toastMsg);
       } catch (err) {
         showToast(wt.toasts.saveFailed(String(err)));
       }
     },
-    [snapshot, showToast, wt.toasts],
+    [snapshot, showToast, syncConfigInputsIfChanged, wt.toasts],
   );
 
   const persistConfigPatchRef = useRef(persistConfigPatch);
@@ -314,20 +329,45 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
   toastsRef.current = wt.toasts;
   const resolvedLangRef = useRef(resolvedLang);
   resolvedLangRef.current = resolvedLang;
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const selectedDateRef = useRef(selectedDate);
+  selectedDateRef.current = selectedDate;
+  const historyScopeRef = useRef(historyScope);
+  historyScopeRef.current = historyScope;
+  const meetingScopeRef = useRef(meetingScope);
+  meetingScopeRef.current = meetingScope;
+  const vaultStatusRef = useRef(vaultStatus);
+  vaultStatusRef.current = vaultStatus;
+  const prevPhaseRef = useRef<AppSnapshot["phase"] | null>(snapshot?.phase ?? null);
+  const refreshEnginesRef = useRef(refreshEngines);
+  refreshEnginesRef.current = refreshEngines;
+  const refreshHistoryTimelineRef = useRef(refreshHistoryTimeline);
+  refreshHistoryTimelineRef.current = refreshHistoryTimeline;
+  const refreshMeetingHistoryRef = useRef(refreshMeetingHistory);
+  refreshMeetingHistoryRef.current = refreshMeetingHistory;
+  const refreshPersonalMemoryRef = useRef(refreshPersonalMemory);
+  refreshPersonalMemoryRef.current = refreshPersonalMemory;
+  const refreshMacPermRef = useRef(refreshMacPerm);
+  refreshMacPermRef.current = refreshMacPerm;
+  const syncConfigInputsIfChangedRef = useRef(syncConfigInputsIfChanged);
+  syncConfigInputsIfChangedRef.current = syncConfigInputsIfChanged;
 
   useEffect(() => {
     void ipc.getSnapshot().then((snap) => {
+      prevPhaseRef.current = snap.phase;
       setSnapshot(snap);
-      syncConfigInputs(snap.config);
+      syncConfigInputsIfChangedRef.current(snap.config, true);
       if (snap.meeting) setMeetingState(snap.meeting);
     });
-    void refreshEngines();
+    void refreshEnginesRef.current();
     void ipc
       .getVaultStatus()
       .then((st) => {
         setVaultStatus(st);
-        if (st.unlocked) {
-          void refreshMeetingHistory(meetingScope);
+        if (!st.initialized || st.unlocked) {
+          void refreshMeetingHistoryRef.current(meetingScopeRef.current);
+          void refreshHistoryTimelineRef.current(null, historyScopeRef.current);
         } else {
           setMeetingHistory([]);
         }
@@ -342,26 +382,62 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       .then((defs) => setDefaultPrompts(defs))
       .catch(() => {});
     if (IS_MAC) {
-      void refreshMacPerm();
+      void refreshMacPermRef.current();
     }
 
     const unlistenSnap = listenEvent("state-changed", (payload) => {
+      const wasPolishing = prevPhaseRef.current === "polishing";
+      prevPhaseRef.current = payload.phase;
       setSnapshot(payload);
-      syncConfigInputs(payload.config);
+      syncConfigInputsIfChangedRef.current(payload.config, false);
       if (payload.meeting) {
-        setMeetingState(payload.meeting);
+        setMeetingState((prev) => {
+          if (prev?.status === "recording" && payload.meeting.status === "recording") {
+            return {
+              ...payload.meeting,
+              elapsed_sec: payload.meeting.elapsed_sec || prev.elapsed_sec,
+              live_preview: payload.meeting.live_preview || prev.live_preview,
+            };
+          }
+          return payload.meeting;
+        });
+      }
+      if (wasPolishing && payload.phase === "idle") {
+        const vst = vaultStatusRef.current;
+        if (!vst || !vst.initialized || vst.unlocked) {
+          void refreshHistoryTimelineRef.current(
+            selectedDateRef.current,
+            historyScopeRef.current,
+          );
+        }
       }
     });
     const unlistenMeeting = listenEvent("meeting-updated", (payload) => {
-      setMeetingState(payload);
+      setMeetingState((prev) => {
+        if (prev?.status === "recording" && payload.status === "recording") {
+          return {
+            ...payload,
+            elapsed_sec: payload.elapsed_sec || prev.elapsed_sec,
+            live_preview: payload.live_preview || prev.live_preview,
+          };
+        }
+        return payload;
+      });
       if (payload.status === "completed") {
+        const curSnap = snapshotRef.current;
         const targetScope: RecordScope =
-          snapshot?.config.engine_source === "cloud" &&
-          snapshot?.config.cloud_privacy_acknowledged &&
-          snapshot?.config.cloud_api?.api_key?.trim()
+          curSnap?.config.engine_source === "cloud" &&
+          curSnap?.config.cloud_privacy_acknowledged &&
+          curSnap?.config.cloud_api?.api_key?.trim()
             ? "cloud"
             : "local";
-        void refreshMeetingHistory(targetScope);
+        const vst = vaultStatusRef.current;
+        if (
+          (!vst || !vst.initialized || vst.unlocked) &&
+          meetingScopeRef.current === targetScope
+        ) {
+          void refreshMeetingHistoryRef.current(targetScope);
+        }
       }
     });
     const unlistenMeetingTick = listenEvent("meeting-tick", (payload) => {
@@ -383,8 +459,9 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
     });
     const unlistenMemoryUpdated = listenEvent("personal-memory-updated", (payload) => {
-      if (payload === historyScope) {
-        void refreshPersonalMemory(historyScope);
+      const curScope = historyScopeRef.current;
+      if (payload === curScope) {
+        void refreshPersonalMemoryRef.current(curScope);
       }
     });
     const unlistenHistoryUpdated = listenEvent("history-projects-updated", (payload) => {
@@ -392,8 +469,11 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
         .getVaultStatus()
         .then((st) => {
           setVaultStatus(st);
-          if (st.unlocked) {
-            void refreshHistoryTimeline(payload || selectedDate);
+          if (!st.initialized || st.unlocked) {
+            void refreshHistoryTimelineRef.current(
+              selectedDateRef.current || payload,
+              historyScopeRef.current,
+            );
           }
         })
         .catch(() => {});
@@ -405,22 +485,26 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       setWhisperProgress(prog);
       if (prog.finished) {
         setWhisperInstalling(false);
-        void refreshEngines();
-        showToast(wt.toasts.whisperInstalled);
+        void refreshEnginesRef.current();
+        showToastRef.current(toastsRef.current.whisperInstalled);
       } else if (prog.failed) {
         setWhisperInstalling(false);
-        showToast(wt.toasts.whisperInstallFailed(prog.error_message || prog.detail));
+        showToastRef.current(
+          toastsRef.current.whisperInstallFailed(prog.error_message || prog.detail),
+        );
       }
     });
     const unlistenQwen3Progress = listenEvent("qwen3-asr-download-progress", (prog) => {
       setQwen3Progress(prog);
       if (prog.finished) {
         setQwen3InstallingVariant(null);
-        void refreshEngines();
-        showToast(wt.toasts.qwen3Installed(prog.variant));
+        void refreshEnginesRef.current();
+        showToastRef.current(toastsRef.current.qwen3Installed(prog.variant));
       } else if (prog.failed) {
         setQwen3InstallingVariant(null);
-        showToast(wt.toasts.qwen3InstallFailed(prog.error_message || prog.detail));
+        showToastRef.current(
+          toastsRef.current.qwen3InstallFailed(prog.error_message || prog.detail),
+        );
       }
     });
 
@@ -439,16 +523,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
         window.clearTimeout(noticeTimerRef.current);
       }
     };
-  }, [
-    refreshEngines,
-    refreshHistoryTimeline,
-    refreshMacPerm,
-    refreshMeetingHistory,
-    refreshPersonalMemory,
-    selectedDate,
-    syncConfigInputs,
-    historyScope,
-  ]);
+  }, []);
 
   const macPermIncomplete =
     IS_MAC &&
@@ -499,10 +574,11 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       (snapshot?.config.cloud_api?.api_key?.trim() &&
         snapshot.config.cloud_api.api_key.trim() !== MASKED_KEY_SENTINEL),
   );
+  const cloudPrivacyAck = Boolean(snapshot?.config.cloud_privacy_acknowledged);
   const effectiveCloudApiKey =
     draftCloudApi.api_key.trim() || (cloudKeyEncrypted ? MASKED_KEY_SENTINEL : "");
   const llmOnline = isCloudEngine
-    ? cloudHasKey
+    ? cloudHasKey && cloudPrivacyAck
     : Boolean(llmHealth?.reachable || snapshot?.llm_ready);
   const asrEngineMode: AsrEngineMode = snapshot?.config.asr_engine_mode ?? "sense_voice";
   const whisperOnline = Boolean(whisperStatus?.server_reachable || snapshot?.whisper_ready);
@@ -702,11 +778,16 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       }
     };
 
+    const onWindowBlur = () => {
+      finishRecording(null);
+    };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onWindowBlur);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onWindowBlur);
       void unlistenCaptured.then((fn) => fn()).catch(() => {});
       void unlistenPreview.then((fn) => fn()).catch(() => {});
       void unlistenCancelled.then((fn) => fn()).catch(() => {});
@@ -735,6 +816,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
 
   const navigateToTab = useCallback(
     (nextTab: NavTab) => {
+      setRecordingTarget(null);
       setTab(nextTab);
       if (nextTab === "logs") void openLogsWithVaultGuard();
       if (nextTab === "meeting") {
@@ -761,7 +843,10 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       .then((st) => {
         setVaultStatus(st);
         setTimeline([]);
+        setSelectedDate(null);
         setDayDetail(null);
+        setRecentEntries([]);
+        setPersonalMemory(null);
         setMeetingHistory([]);
         setMeetingState((prev) => (prev ? { ...prev, current_record: null } : prev));
       })

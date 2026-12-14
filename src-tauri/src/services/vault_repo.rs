@@ -38,6 +38,7 @@ pub struct ConfigUpdatePlan {
     pub weather_changed: bool,
     pub startup_sync_changed: bool,
     pub asr_mode_changed: bool,
+    pub engine_source_changed: bool,
     pub new_asr_mode: AsrEngineMode,
     pub cfg_snapshot: AppConfig,
 }
@@ -310,6 +311,7 @@ impl VaultRepositoryService {
         let startup_meetings_dir = self.meetings_dir.clone();
         std::thread::spawn(move || {
             if let Ok(Some(pk)) = vault::load_public_key_if_initialized(&startup_logs_dir) {
+                let _ = vault::migrate_all_plaintext_logs(&startup_logs_dir, &pk);
                 let _ = meeting::migrate_plaintext_meetings_to_vault(&startup_meetings_dir, &pk);
             }
         });
@@ -920,6 +922,7 @@ impl VaultRepositoryService {
                 != config.auto_start_on_login
                 || guard.config.hotkey_wake_daemon_enabled != config.hotkey_wake_daemon_enabled;
             let asr_mode_changed = guard.config.asr_engine_mode != config.asr_engine_mode;
+            let engine_source_changed = guard.config.engine_source != config.engine_source;
             let new_asr_mode = config.asr_engine_mode;
             let asr_dir = config.asr_model_dir.clone();
             let asr_lang = config.asr_language.clone();
@@ -940,6 +943,7 @@ impl VaultRepositoryService {
                 weather_changed,
                 startup_sync_changed,
                 asr_mode_changed,
+                engine_source_changed,
                 new_asr_mode,
                 cfg_snapshot: guard.config.clone(),
             }
@@ -951,6 +955,9 @@ impl VaultRepositoryService {
         plan: ConfigUpdatePlan,
     ) -> AppSnapshot {
         let st = app.state::<super::AppState>();
+        if plan.engine_source_changed {
+            st.dictation.clear_transient_context();
+        }
         if plan.startup_sync_changed {
             let auto_start = plan.cfg_snapshot.auto_start_on_login;
             let wake_daemon = plan.cfg_snapshot.hotkey_wake_daemon_enabled;

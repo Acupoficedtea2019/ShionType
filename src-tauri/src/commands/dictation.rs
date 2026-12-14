@@ -26,15 +26,7 @@ pub async fn start_listening(app: AppHandle) -> Result<AppSnapshot, String> {
                 InputMode::Quick => TriggerMode::Hold,
                 InputMode::Review => TriggerMode::Review,
             })?;
-        match state.dictation.begin_listening(&app_clone, trigger) {
-            Ok(snap) => Ok(snap),
-            Err(err) => {
-                state
-                    .dictation
-                    .report_listening_start_error(&app_clone, &state.bus, err.clone());
-                Err(err)
-            }
-        }
+        state.dictation.begin_listening(&app_clone, trigger)
     })
     .await
     .map_err(|e| format!("start listening task failed: {e}"))?

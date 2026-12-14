@@ -253,10 +253,12 @@ impl EngineSupervisor {
             .llm_server
             .ensure_running_with(|| llm_server::spawn_llm_sidecar(&bin, &model, &url, backend))?;
         if !spawned {
-            return bus.write_runtime(|rt| {
+            let snap = bus.write_runtime(|rt| {
                 rt.llm_server_running = true;
                 rt.snapshot()
-            });
+            })?;
+            bus.emit_snapshot(app);
+            return Ok(snap);
         }
 
         let snap = bus.write_runtime(|rt| {
@@ -461,7 +463,13 @@ impl EngineSupervisor {
     ) -> Result<AppSnapshot, String> {
         let cfg = bus.read_runtime(|rt| rt.config.clone())?;
         let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
-        let use_gpu = cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
+        let has_cuda_dll = bin_path
+            .parent()
+            .is_some_and(|d| d.join("ggml-cuda.dll").is_file());
+        let use_gpu = cfg!(target_os = "macos")
+            || (cfg!(target_os = "windows")
+                && std::env::consts::ARCH == "x86_64"
+                && (cfg.llm_backend == LlmBackend::Cuda || has_cuda_dll));
 
         let spawned = self.whisper_server.ensure_running_with(|| {
             whisper_server::spawn_whisper_sidecar(
@@ -472,10 +480,12 @@ impl EngineSupervisor {
             )
         })?;
         if !spawned {
-            return bus.write_runtime(|rt| {
+            let snap = bus.write_runtime(|rt| {
                 rt.whisper_server_running = true;
                 rt.snapshot()
-            });
+            })?;
+            bus.emit_snapshot(app);
+            return Ok(snap);
         }
 
         let snap = bus.write_runtime(|rt| {
@@ -578,8 +588,13 @@ impl EngineSupervisor {
                         });
                         st.bus.emit_snapshot(&app);
                     } else {
-                        let use_gpu = warmup_cfg.llm_backend == LlmBackend::Cuda
-                            || cfg!(target_os = "macos");
+                        let has_cuda_dll = w_bin
+                            .parent()
+                            .is_some_and(|d| d.join("ggml-cuda.dll").is_file());
+                        let use_gpu = cfg!(target_os = "macos")
+                            || (cfg!(target_os = "windows")
+                                && std::env::consts::ARCH == "x86_64"
+                                && (warmup_cfg.llm_backend == LlmBackend::Cuda || has_cuda_dll));
                         if let Ok(true) = st.engines.whisper_server.ensure_running_with(|| {
                             whisper_server::spawn_whisper_sidecar(
                                 &w_bin,

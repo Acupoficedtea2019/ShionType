@@ -617,7 +617,7 @@ export function EngineTab({
           type="button"
           className={`wx-engine-mode-card ${isCloudEngine ? "selected" : ""}`}
           onClick={() => {
-            if (!isCloudEngine) {
+            if (!isCloudEngine || !cfg.cloud_privacy_acknowledged) {
               requestCloudActivation((privacyPatch) =>
                 persistConfigPatch(
                   { ...privacyPatch, engine_source: "cloud" },
@@ -931,7 +931,12 @@ export function EngineTab({
                   fallback_to_local: !draftCloudApi.fallback_to_local,
                 };
                 setDraftCloudApi(next);
-                void persistConfigPatch({ cloud_api: next });
+                void persistConfigPatch({
+                  cloud_api: {
+                    ...next,
+                    api_key: effectiveCloudApiKey,
+                  },
+                });
               }}
             />
           </div>

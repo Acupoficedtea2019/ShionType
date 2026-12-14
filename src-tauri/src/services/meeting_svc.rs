@@ -5,6 +5,8 @@ use crate::domain::{
 };
 use crate::meeting::{self, MeetingRecorderHandle, MeetingRecordSummary};
 use crate::llm;
+#[cfg(target_os = "macos")]
+use crate::platform;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
@@ -576,12 +578,13 @@ impl MeetingService {
 
     pub fn load_meeting_record(
         &self,
+        bus: &AppEventBus,
         repo: &super::vault_repo::VaultRepositoryService,
         id: String,
         scope: Option<RecordScope>,
     ) -> Result<MeetingRecord, String> {
         let scope = scope.unwrap_or(RecordScope::Local);
-        repo.with_vault(|vault| {
+        let rec = repo.with_vault(|vault| {
             meeting::load_meeting_record_vault(
                 repo.meetings_dir(),
                 scope,
@@ -589,7 +592,14 @@ impl MeetingService {
                 vault,
                 &id,
             )
-        })?
+        })??;
+        let is_recording = self.recorder.lock().map(|g| g.is_some()).unwrap_or(false);
+        if !is_recording && !self.processing.load(Ordering::SeqCst) {
+            let _ = bus.write_runtime(|rt| {
+                rt.meeting.current_record = Some(rec.clone());
+            });
+        }
+        Ok(rec)
     }
 
     pub fn rename_meeting_speaker(
@@ -614,8 +624,13 @@ impl MeetingService {
                 &new_label,
             )
         })??;
+        let is_busy =
+            self.recorder.lock().map(|g| g.is_some()).unwrap_or(false)
+                || self.processing.load(Ordering::SeqCst);
         let _ = bus.write_runtime(|rt| {
-            if rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str()) {
+            let matches_open =
+                rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str());
+            if matches_open || (!is_busy && rt.meeting.current_record.is_none()) {
                 rt.meeting.current_record = Some(updated.clone());
             }
         });
@@ -689,8 +704,13 @@ impl MeetingService {
             repo.logs_dir(),
             &mut rec,
         )?;
+        let is_busy =
+            self.recorder.lock().map(|g| g.is_some()).unwrap_or(false)
+                || self.processing.load(Ordering::SeqCst);
         let _ = bus.write_runtime(|rt| {
-            if rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str()) {
+            let matches_open =
+                rt.meeting.current_record.as_ref().map(|r| r.id.as_str()) == Some(id.as_str());
+            if matches_open || (!is_busy && rt.meeting.current_record.is_none()) {
                 rt.meeting.current_record = Some(rec.clone());
             }
         });

@@ -32,7 +32,9 @@ pub fn load_meeting_record(
     id: String,
     scope: Option<RecordScope>,
 ) -> Result<MeetingRecord, String> {
-    state.meeting.load_meeting_record(&state.repo, id, scope)
+    state
+        .meeting
+        .load_meeting_record(&state.bus, &state.repo, id, scope)
 }
 
 #[tauri::command]

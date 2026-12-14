@@ -112,13 +112,17 @@ impl AssetInstallerService {
         let app_clone = app.clone();
 
         tauri::async_runtime::spawn(async move {
+            let hw = installer::detect_system_hardware(&cfg.models_root_dir);
+            let download_cuda_archive = cfg!(target_os = "windows")
+                && std::env::consts::ARCH == "x86_64"
+                && (cfg.llm_backend == LlmBackend::Cuda || hw.has_nvidia);
+            let launch_use_gpu = download_cuda_archive || cfg!(target_os = "macos");
+
             let root = whisper_server::resolve_whisper_root(&cfg);
-            let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
-            let bin_dir = bin_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| root.join("bin").join("whisper-server"));
-            let use_cuda = cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
+            let bin_dir = root.join("bin").join("whisper-server");
+            let bin_path = bin_dir.join(installer::whisper_binary_name());
+            let model_dir = root.join("asr").join("whisper");
+            let model_path = model_dir.join(installer::WHISPER_TURBO_MODEL_FILENAME);
 
             let tmp_dir = root.join("tmp");
             let mirror_cfg = crate::infra::assets::MirrorConfig::new(
@@ -127,7 +131,7 @@ impl AssetInstallerService {
             );
             if let Err(e) = crate::infra::assets::AssetManager::ensure_whisper_turbo_bundle(
                 &mirror_cfg,
-                use_cuda,
+                download_cuda_archive,
                 &bin_path,
                 &bin_dir,
                 &model_path,
@@ -186,7 +190,7 @@ impl AssetInstallerService {
 
             match st
                 .engines
-                .restart_whisper_sidecar(&bin_path, &model_path, &whisper_url, use_cuda)
+                .restart_whisper_sidecar(&bin_path, &model_path, &whisper_url, launch_use_gpu)
             {
                 Ok(()) => {
                     let _ = st.bus.write_runtime(|rt| {
@@ -792,13 +796,28 @@ async fn install_setup_runtime(
     }
 
     installer::ensure_macos_dylib_symlinks(llama_dir);
+    let dir_has_cudart_dll = |dir: &Path| -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                name.starts_with("cudart64_") && name.ends_with(".dll")
+            })
+    };
     let llama_backend_ready = if cfg!(target_os = "macos") {
         llama_exe.is_file()
             && (llama_dir.join("libllama-common.1.dylib").exists()
                 || llama_dir.join("libllama.1.dylib").exists())
     } else {
         match request.backend {
-            LlmBackend::Cuda => llama_exe.is_file() && llama_dir.join("ggml-cuda.dll").is_file(),
+            LlmBackend::Cuda => {
+                llama_exe.is_file()
+                    && llama_dir.join("ggml-cuda.dll").is_file()
+                    && dir_has_cudart_dll(llama_dir)
+            }
             LlmBackend::OpenCl => llama_exe.is_file() && llama_dir.join("ggml-opencl.dll").is_file(),
             LlmBackend::Vulkan => llama_exe.is_file() && llama_dir.join("ggml-vulkan.dll").is_file(),
             LlmBackend::Metal | LlmBackend::Cpu | LlmBackend::QnnNpu => llama_exe.is_file(),
@@ -1343,6 +1362,7 @@ async fn verify_setup_and_persist(
                 cloud_cfg.base_url = detected.base_url;
                 cloud_cfg.model = detected.model;
                 rt.config.engine_source = EngineSource::Cloud;
+                rt.config.cloud_privacy_acknowledged = true;
                 rt.config.cloud_api = cloud_cfg.clone();
                 rt.config.setup_completed = true;
                 rt.asr_loaded = false;

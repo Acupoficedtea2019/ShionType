@@ -3,6 +3,7 @@ import { ipc, listenEvent } from "../services/ipc";
 import { getMessages, resolveUiLanguage } from "../i18n";
 import { AppIcon, SHION_AVATAR, SHION_POSES } from "../components/AppIcon";
 import { ShionSprite } from "../components/ShionSprite";
+import { MASKED_KEY_SENTINEL } from "../components/WorkbenchControls";
 import pkg from "../../package.json";
 import type {
   AppConfig,
@@ -76,6 +77,8 @@ interface SetupWizardProps {
   systemLang: ResolvedLanguage;
   initialMode?: EngineSource;
   canReturnToMain: boolean;
+  cloudKeyEncrypted?: boolean;
+  cloudKeyMasked?: string;
   onCompleted: () => void;
   onCancelReturn?: () => void;
 }
@@ -85,6 +88,8 @@ export function SetupWizard({
   systemLang,
   initialMode,
   canReturnToMain,
+  cloudKeyEncrypted,
+  cloudKeyMasked,
   onCompleted,
   onCancelReturn,
 }: SetupWizardProps) {
@@ -99,8 +104,17 @@ export function SetupWizard({
     () => initialMode ?? (config?.setup_completed ? config.engine_source ?? "local" : "cloud"),
   );
   const [cloudApi, setCloudApi] = useState<CloudApiConfig>(() =>
-    config?.cloud_api ? { ...DEFAULT_CLOUD_API, ...config.cloud_api } : DEFAULT_CLOUD_API,
+    config?.cloud_api
+      ? {
+          ...DEFAULT_CLOUD_API,
+          ...config.cloud_api,
+          api_key:
+            config.cloud_api.api_key === MASKED_KEY_SENTINEL ? "" : config.cloud_api.api_key,
+        }
+      : DEFAULT_CLOUD_API,
   );
+  const effectiveSetupCloudKey =
+    cloudApi.api_key.trim() || (cloudKeyEncrypted ? MASKED_KEY_SENTINEL : "");
   const [showCloudKey, setShowCloudKey] = useState<boolean>(false);
   const [detectedCloud, setDetectedCloud] = useState<DetectedCloudEndpoint | null>(null);
   const [cloudTesting, setCloudTesting] = useState<boolean>(false);
@@ -177,7 +191,7 @@ export function SetupWizard({
     const timer = window.setTimeout(() => {
       void ipc
         .detectCloudApiConfig({
-          apiKey: cloudApi.api_key,
+          apiKey: effectiveSetupCloudKey,
           baseUrl: cloudApi.base_url,
           apiFormat: cloudApi.api_format,
           model: cloudApi.model,
@@ -186,7 +200,7 @@ export function SetupWizard({
         .catch(() => {});
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [cloudApi.api_key, cloudApi.base_url, cloudApi.api_format, cloudApi.model]);
+  }, [effectiveSetupCloudKey, cloudApi.base_url, cloudApi.api_format, cloudApi.model]);
 
   const isMac = hw?.os === "macos" || navigator.userAgent.includes("Mac");
   const isWinArm64 = hw?.os === "windows" && hw?.arch === "aarch64";
@@ -231,7 +245,7 @@ export function SetupWizard({
 
     let normalizedCloud: CloudApiConfig | undefined;
     if (activeEngine === "cloud") {
-      if (!cloudApi.api_key.trim()) {
+      if (!effectiveSetupCloudKey) {
         setStartError(t.cloudNeedKeyErr);
         return;
       }
@@ -239,7 +253,7 @@ export function SetupWizard({
         detectedCloud ??
         (await ipc
           .detectCloudApiConfig({
-            apiKey: cloudApi.api_key,
+            apiKey: effectiveSetupCloudKey,
             baseUrl: cloudApi.base_url,
             apiFormat: cloudApi.api_format,
             model: cloudApi.model,
@@ -248,11 +262,12 @@ export function SetupWizard({
       normalizedCloud = det
         ? {
             ...cloudApi,
+            api_key: effectiveSetupCloudKey,
             provider_name: det.provider_name,
             base_url: det.base_url,
             model: det.model,
           }
-        : cloudApi;
+        : { ...cloudApi, api_key: effectiveSetupCloudKey };
     }
 
     if (config && config.ui_language !== uiLangPref) {
@@ -573,14 +588,20 @@ export function SetupWizard({
                         <div className="wx-row-desc" style={{ marginBottom: 4 }}>
                           {t.cloudApiKeyLabel} ·{" "}
                           <span style={{ color: "#0f766e", fontWeight: 500 }}>
-                            OS-Encrypted Storage (DPAPI / Keychain)
+                            {cloudKeyEncrypted
+                              ? wtEngine.apiKeyEncryptedBadge(cloudKeyMasked || "••••")
+                              : "OS-Encrypted Storage (DPAPI / Keychain)"}
                           </span>
                         </div>
                         <div style={{ display: "flex", gap: 8 }}>
                           <input
                             type={showCloudKey ? "text" : "password"}
                             className="wx-input"
-                            placeholder={t.cloudApiKeyPlaceholder}
+                            placeholder={
+                              cloudKeyEncrypted
+                                ? wtEngine.apiKeyEncryptedPlaceholder
+                                : t.cloudApiKeyPlaceholder
+                            }
                             value={cloudApi.api_key}
                             onChange={(e) =>
                               setCloudApi((prev) => ({ ...prev, api_key: e.target.value }))
@@ -685,7 +706,10 @@ export function SetupWizard({
                             setCloudTesting(true);
                             setCloudTestResult(null);
                             try {
-                              const res = await ipc.testCloudApiConnection(cloudApi);
+                              const res = await ipc.testCloudApiConnection({
+                                ...cloudApi,
+                                api_key: effectiveSetupCloudKey,
+                              });
                               setCloudTestResult(res);
                             } catch (err) {
                               setCloudTestResult({

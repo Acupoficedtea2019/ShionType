@@ -257,15 +257,7 @@ impl VaultManager {
     {
         self.keyring
             .setup_pin_with_migration(logs_dir, pin, confirm_pin, |pk| {
-                migrate_plaintext_dir_to_vault(logs_dir, pk)?;
-                let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
-                if local_dir.is_dir() {
-                    migrate_plaintext_dir_to_vault(&local_dir, pk)?;
-                }
-                let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
-                if cloud_dir.is_dir() {
-                    migrate_plaintext_dir_to_vault(&cloud_dir, pk)?;
-                }
+                migrate_all_plaintext_logs(logs_dir, pk)?;
                 migrate_extra(pk)
             })
     }
@@ -540,6 +532,19 @@ fn collect_dates_from_dir(dir: &Path, dates: &mut BTreeSet<String>) {
             }
         }
     }
+}
+
+pub fn migrate_all_plaintext_logs(logs_dir: &Path, public_key: &[u8; 32]) -> Result<(), String> {
+    migrate_plaintext_dir_to_vault(logs_dir, public_key)?;
+    let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
+    if local_dir.is_dir() {
+        migrate_plaintext_dir_to_vault(&local_dir, public_key)?;
+    }
+    let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
+    if cloud_dir.is_dir() {
+        migrate_plaintext_dir_to_vault(&cloud_dir, public_key)?;
+    }
+    Ok(())
 }
 
 fn migrate_plaintext_dir_to_vault(logs_dir: &Path, public_key: &[u8; 32]) -> Result<(), String> {

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { AppIcon, type AppIconName } from "../../components/AppIcon";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
@@ -19,6 +20,12 @@ export function PromptsTab() {
     persistConfigPatch,
   } = useAppStore();
 
+  const [editingText, setEditingText] = useState<string | null>(null);
+
+  useEffect(() => {
+    setEditingText(null);
+  }, [activePromptKey]);
+
   if (!cfg) return null;
 
   const scenarioKeys: Array<{ key: PromptScenarioKey; icon: AppIconName }> = [
@@ -30,8 +37,13 @@ export function PromptsTab() {
   const scenarioMeta = wt.prompts.scenarios[activePromptKey];
   const currentCustom = draftPrompts[activePromptKey] ?? "";
   const currentDefault = defaultPrompts[activePromptKey] ?? "";
-  const isCustomized = currentCustom.trim().length > 0;
-  const displayedValue = isCustomized ? currentCustom : currentDefault;
+  const activeValue = editingText !== null ? editingText : currentCustom;
+  const isCustomized =
+    editingText !== null
+      ? activeValue.trim().length > 0 && activeValue.trim() !== currentDefault.trim()
+      : currentCustom.trim().length > 0;
+  const displayedValue =
+    editingText !== null ? editingText : isCustomized ? currentCustom : currentDefault;
   const availableVars =
     activePromptKey === "quick_clean"
       ? ["{{hotwords}}", "{{punctuation_rule}}"]
@@ -95,9 +107,10 @@ export function PromptsTab() {
           value={displayedValue}
           onChange={(e) => {
             const val = e.target.value;
+            setEditingText(val);
             setDraftPrompts((prev) => ({
               ...prev,
-              [activePromptKey]: val.trim() === currentDefault.trim() ? "" : val,
+              [activePromptKey]: val,
             }));
           }}
         />
@@ -116,6 +129,7 @@ export function PromptsTab() {
                   const nextVal = displayedValue.includes(v)
                     ? displayedValue
                     : `${displayedValue.trimEnd()}\n${v}`;
+                  setEditingText(nextVal);
                   setDraftPrompts((prev) => ({
                     ...prev,
                     [activePromptKey]: nextVal,
@@ -138,6 +152,7 @@ export function PromptsTab() {
               type="button"
               className="wx-btn"
               onClick={() => {
+                setEditingText(null);
                 const updated: SystemPromptConfig = {
                   ...draftPrompts,
                   [activePromptKey]: "",
@@ -155,6 +170,7 @@ export function PromptsTab() {
               type="button"
               className="wx-btn"
               onClick={() => {
+                setEditingText(null);
                 const cleared = { ...DEFAULT_SYSTEM_PROMPTS_FALLBACK };
                 setDraftPrompts(cleared);
                 void persistConfigPatch(
@@ -169,12 +185,22 @@ export function PromptsTab() {
           <button
             type="button"
             className="wx-btn primary"
-            onClick={() =>
+            onClick={() => {
+              const rawVal =
+                editingText !== null ? editingText : (draftPrompts[activePromptKey] ?? "");
+              const normalizedVal =
+                rawVal.trim() === "" || rawVal.trim() === currentDefault.trim() ? "" : rawVal;
+              const nextPrompts: SystemPromptConfig = {
+                ...draftPrompts,
+                [activePromptKey]: normalizedVal,
+              };
+              setDraftPrompts(nextPrompts);
+              setEditingText(null);
               void persistConfigPatch(
-                { system_prompts: draftPrompts },
+                { system_prompts: nextPrompts },
                 wt.toasts.promptSaved,
-              )
-            }
+              );
+            }}
           >
             {wt.prompts.saveBtn}
           </button>

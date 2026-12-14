@@ -157,6 +157,7 @@ pub fn setup_app(
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let st = app_for_close.state::<AppState>();
+                st.bus.set_hotkey_capture_mode(false);
                 let _ = st
                     .repo
                     .lock_vault_and_clear_sensitive_runtime(&app_for_close, &st.bus, false);
