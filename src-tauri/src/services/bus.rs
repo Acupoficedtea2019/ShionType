@@ -240,6 +240,7 @@ pub struct AppEventBus {
     idle_cancel_notify: Arc<tokio::sync::Notify>,
     ui_ready: Arc<AtomicBool>,
     overlay_seq: Arc<AtomicU64>,
+    overlay_owner_op_id: Arc<AtomicU64>,
 }
 
 impl AppEventBus {
@@ -259,6 +260,7 @@ impl AppEventBus {
             idle_cancel_notify: Arc::new(tokio::sync::Notify::new()),
             ui_ready: Arc::new(AtomicBool::new(false)),
             overlay_seq: Arc::new(AtomicU64::new(0)),
+            overlay_owner_op_id: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -389,6 +391,35 @@ impl AppEventBus {
         )
     }
 
+    pub fn show_overlay_for_op(&self, app: &AppHandle, reposition: bool, op_id: u64) -> u64 {
+        self.overlay_owner_op_id.store(op_id, Ordering::SeqCst);
+        self.show_overlay(app, reposition)
+    }
+
+    pub fn hide_overlay_for_op(&self, app: &AppHandle, op_id: u64) {
+        let cur = self.overlay_owner_op_id.load(Ordering::SeqCst);
+        if cur != 0 && cur != op_id {
+            return;
+        }
+        self.overlay_owner_op_id.store(0, Ordering::SeqCst);
+        self.hide_overlay(app);
+    }
+
+    pub fn schedule_overlay_toast_hide_for_op(
+        &self,
+        app: &AppHandle,
+        payload: serde_json::Value,
+        delay_ms: u64,
+        op_id: u64,
+    ) {
+        let cur = self.overlay_owner_op_id.load(Ordering::SeqCst);
+        if cur != 0 && cur != op_id {
+            return;
+        }
+        self.overlay_owner_op_id.store(0, Ordering::SeqCst);
+        self.schedule_overlay_toast_hide(app, payload, delay_ms);
+    }
+
     pub fn show_overlay(&self, app: &AppHandle, reposition: bool) -> u64 {
         let seq = self.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(target_os = "macos")]
@@ -410,6 +441,7 @@ impl AppEventBus {
     }
 
     pub fn hide_overlay(&self, app: &AppHandle) {
+        self.overlay_owner_op_id.store(0, Ordering::SeqCst);
         self.overlay_seq.fetch_add(1, Ordering::SeqCst);
         let keep_for_meeting = self
             .read_runtime(|rt| {

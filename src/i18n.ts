@@ -792,6 +792,12 @@ const ZH_MESSAGES = {
         `自动识别：${provider} · 协议 ${fmt} · 请求端点 ${preview}`,
       testCloudBtn: "测试连通性",
       saveCloudBtn: "保存并启用云端配置",
+      cloudDraftBadge: "待保存生效",
+      cloudUnsavedBadge: "尚未保存生效",
+      cloudUnsavedRiskTitle: "云端配置尚未保存生效 · 请确认云端处理风险",
+      cloudUnsavedRiskDesc:
+        "您已切换至云端模型配置（或正在编辑 API Key），在点击「保存并启用云端配置」前，直接说话仍不会通过云端模型处理。勾选下方确认风险后点击保存即可立即使用。",
+      cloudInlineAckLabel: "我已知晓上述云端数据处理与本地隔离规则（点击保存后立即启用云端模型）",
       fallbackLocalTitle: "云端失败时自动回退本地模型",
       fallbackLocalDesc: "断网、超时或配额不足时，自动切回已启动的本地服务兜底",
       cloudStatusReady: (provider: string, model: string) => `云端已就绪 · ${provider} (${model})`,
@@ -1566,6 +1572,13 @@ Built-in voice commands: date/time queries and weather insertion work automatica
         `Detected: ${provider} · ${fmt} · Endpoint ${preview}`,
       testCloudBtn: "Test Connection",
       saveCloudBtn: "Save & Activate Cloud",
+      cloudDraftBadge: "Unsaved Draft",
+      cloudUnsavedBadge: "Not Activated Yet",
+      cloudUnsavedRiskTitle: "Cloud Config Not Saved Yet · Confirm Privacy & Risk",
+      cloudUnsavedRiskDesc:
+        "Cloud model changes are still in draft; dictation will not use the Cloud API until saved. Confirm the isolation policy below and click 'Save & Activate Cloud' to start using it immediately.",
+      cloudInlineAckLabel:
+        "I understand Cloud text processing & local isolation rules (activate immediately on Save)",
       fallbackLocalTitle: "Auto-Fallback to Local on Cloud Failure",
       fallbackLocalDesc: "Automatically falls back to running local LLM if network/quota fails",
       cloudStatusReady: (provider: string, model: string) => `Cloud Ready · ${provider} (${model})`,

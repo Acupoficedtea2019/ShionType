@@ -169,14 +169,14 @@ export function OverlayBubbleView({
 
   if (overlayStyle === "minimal") {
     return (
-      <div className={`minimal-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`} title={text}>
+      <div className={`minimal-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`}>
         {bubbleContent}
       </div>
     );
   }
 
   return (
-    <div className={`shion-stage kind-${kind}`} title={text}>
+    <div className={`shion-stage kind-${kind}`}>
       <ShionSprite pose={pose} size={84} mirror={false} className="shion-sprite" />
       <div className={`shion-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`}>
         {bubbleContent}

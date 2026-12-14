@@ -18,53 +18,46 @@ pub fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
 #[tauri::command]
 pub async fn start_listening(app: AppHandle) -> Result<AppSnapshot, String> {
     let app_clone = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_clone.state::<AppState>();
-        let trigger = state
-            .bus
-            .read_runtime(|guard| match guard.config.mode {
-                InputMode::Quick => TriggerMode::Hold,
-                InputMode::Review => TriggerMode::Review,
-            })?;
-        state.dictation.begin_listening(&app_clone, trigger)
-    })
-    .await
-    .map_err(|e| format!("start listening task failed: {e}"))?
+    let trigger = app_clone.state::<AppState>().bus.read_runtime(|guard| match guard.config.mode {
+        InputMode::Quick => TriggerMode::Hold,
+        InputMode::Review => TriggerMode::Review,
+    })?;
+    app_clone
+        .state::<AppState>()
+        .dictation
+        .request_start_listening(app, trigger)
+        .await
 }
 
 #[tauri::command]
 pub async fn stop_listening(app: AppHandle) -> Result<AudioStopResult, String> {
     let app_clone = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_clone.state::<AppState>();
-        let auto_polish = state
-            .bus
-            .read_runtime(|guard| guard.config.mode == InputMode::Quick)
-            .unwrap_or(true);
-        state.dictation.finish_listening(&app_clone, auto_polish)
-    })
-    .await
-    .map_err(|e| format!("stop listening task failed: {e}"))?
+    let auto_polish = app_clone
+        .state::<AppState>()
+        .bus
+        .read_runtime(|guard| guard.config.mode == InputMode::Quick)
+        .unwrap_or(true);
+    app_clone
+        .state::<AppState>()
+        .dictation
+        .request_stop_listening(app, auto_polish)
+        .await
 }
 
 #[tauri::command]
 pub async fn toggle_manual_listening(app: AppHandle) -> Result<AppSnapshot, String> {
     app.state::<AppState>()
         .dictation
-        .toggle_manual_listening(app.clone())
+        .request_manual_toggle(app.clone())
         .await
 }
 
 #[tauri::command]
 pub async fn cancel_listening(app: AppHandle) -> Result<AppSnapshot, String> {
-    let app_clone = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let state = app_clone.state::<AppState>();
-        state.dictation.cancel_listening(&app_clone)?;
-        state.bus.snapshot()
-    })
-    .await
-    .map_err(|e| format!("cancel listening task failed: {e}"))?
+    app.state::<AppState>()
+        .dictation
+        .request_cancel_listening(app.clone())
+        .await
 }
 
 #[tauri::command]

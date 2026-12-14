@@ -1,10 +1,12 @@
 pub mod bus;
+pub mod coordinator;
 pub mod dictation;
 pub mod history_worker;
 pub mod installer_svc;
 pub mod meeting_svc;
 pub mod supervisor;
 pub mod vault_repo;
+pub mod voice_operation;
 
 use crate::domain::AppConfig;
 use std::path::PathBuf;

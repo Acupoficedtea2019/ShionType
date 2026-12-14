@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ipc, listenEvent } from "../services/ipc";
 import type { ShionPoseKey } from "../components/AppIcon";
 import {
@@ -377,7 +377,7 @@ export function OverlayBar() {
     displayText = "";
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
     }

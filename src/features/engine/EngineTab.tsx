@@ -73,8 +73,23 @@ export function EngineTab({
   const [showCloudKey, setShowCloudKey] = useState<boolean>(false);
   const [cloudTesting, setCloudTesting] = useState<boolean>(false);
   const [cloudTestResult, setCloudTestResult] = useState<LlmHealthStatus | null>(null);
+  const [cloudEditorOpen, setCloudEditorOpen] = useState<boolean>(false);
+  const [inlineCloudRiskAck, setInlineCloudRiskAck] = useState<boolean>(false);
 
   if (!cfg) return null;
+
+  const riskAlreadyAcked = Boolean(cfg.cloud_privacy_acknowledged);
+  const showCloudPanel = isCloudEngine || cloudEditorOpen;
+  const hasTypedNewKey = draftCloudApi.api_key.trim().length > 0;
+  const hasUnsavedCloudChanges =
+    hasTypedNewKey ||
+    !isCloudEngine ||
+    !riskAlreadyAcked ||
+    draftCloudApi.base_url.trim() !== (cfg.cloud_api?.base_url ?? "").trim() ||
+    draftCloudApi.model.trim() !== (cfg.cloud_api?.model ?? "").trim() ||
+    draftCloudApi.api_format !== (cfg.cloud_api?.api_format ?? "auto");
+  const showPreSaveRiskNotice =
+    showCloudPanel && (hasTypedNewKey || !cloudHasKey || !riskAlreadyAcked || !isCloudEngine);
 
   return (
     <>
@@ -583,8 +598,9 @@ export function EngineTab({
       <div className="wx-engine-pair-grid">
         <button
           type="button"
-          className={`wx-engine-mode-card ${!isCloudEngine ? "selected" : ""}`}
+          className={`wx-engine-mode-card ${!showCloudPanel ? "selected" : ""}`}
           onClick={() => {
+            setCloudEditorOpen(false);
             if (isCloudEngine) {
               void persistConfigPatch(
                 { engine_source: "local" },
@@ -615,15 +631,18 @@ export function EngineTab({
 
         <button
           type="button"
-          className={`wx-engine-mode-card ${isCloudEngine ? "selected" : ""}`}
+          className={`wx-engine-mode-card ${showCloudPanel ? "selected" : ""}`}
           onClick={() => {
-            if (!isCloudEngine || !cfg.cloud_privacy_acknowledged) {
-              requestCloudActivation((privacyPatch) =>
-                persistConfigPatch(
-                  { ...privacyPatch, engine_source: "cloud" },
+            if (cloudHasKey && riskAlreadyAcked) {
+              setCloudEditorOpen(false);
+              if (!isCloudEngine) {
+                void persistConfigPatch(
+                  { engine_source: "cloud" },
                   wt.toasts.cloudSwitched,
-                ),
-              );
+                );
+              }
+            } else {
+              setCloudEditorOpen(true);
             }
           }}
         >
@@ -632,7 +651,11 @@ export function EngineTab({
               <AppIcon name="spark" size={18} />
               <span className="wx-engine-mode-title">{wt.engine.cloudCardTitle}</span>
               <span className="wx-tier-badge">
-                {isCloudEngine ? wt.engine.activeBadge : wt.engine.recommendedBadge}
+                {isCloudEngine && cloudHasKey && riskAlreadyAcked
+                  ? wt.engine.activeBadge
+                  : showCloudPanel
+                    ? wt.engine.cloudDraftBadge
+                    : wt.engine.recommendedBadge}
               </span>
             </div>
             <div className="wx-engine-mode-desc">{wt.engine.cloudCardDesc}</div>
@@ -650,7 +673,7 @@ export function EngineTab({
         </button>
       </div>
 
-      {isCloudEngine ? (
+      {showCloudPanel ? (
         <div className="wx-card">
           <div className="wx-row">
             <div className="wx-row-left">
@@ -845,6 +868,65 @@ export function EngineTab({
                 </div>
               )}
 
+              {showPreSaveRiskNotice && (
+                <div
+                  className="wx-detect-banner"
+                  style={{
+                    flexDirection: "column",
+                    alignItems: "stretch",
+                    gap: 8,
+                    background: "#fffbeb",
+                    borderColor: "#fcd34d",
+                    color: "#78350f",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
+                      <AppIcon name="shield" size={15} />
+                      <span>{wt.engine.cloudUnsavedRiskTitle}</span>
+                    </div>
+                    {hasUnsavedCloudChanges && (
+                      <span
+                        className="wx-tier-badge"
+                        style={{ background: "#fef3c7", color: "#92400e", border: "1px solid #f59e0b" }}
+                      >
+                        {wt.engine.cloudUnsavedBadge}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, lineHeight: 1.55 }}>{wt.engine.cloudUnsavedRiskDesc}</div>
+                  <ul style={{ margin: "2px 0 2px 18px", padding: 0, fontSize: 12, lineHeight: 1.5, display: "flex", flexDirection: "column", gap: 3 }}>
+                    <li>{wt.cloudConsent.point1}</li>
+                    <li>{wt.cloudConsent.point2}</li>
+                    <li>{wt.cloudConsent.point3}</li>
+                  </ul>
+                  {!riskAlreadyAcked && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        marginTop: 2,
+                        padding: "6px 8px",
+                        borderRadius: 8,
+                        background: "rgba(255, 255, 255, 0.72)",
+                        border: "1px solid #f59e0b",
+                        cursor: "pointer",
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={inlineCloudRiskAck}
+                        onChange={(e) => setInlineCloudRiskAck(e.target.checked)}
+                      />
+                      <span>{wt.engine.cloudInlineAckLabel}</span>
+                    </label>
+                  )}
+                </div>
+              )}
+
               <div className="wx-row-actions">
                 <button
                   type="button"
@@ -901,8 +983,23 @@ export function EngineTab({
                           model: det.model,
                         }
                       : { ...draftCloudApi, api_key: effectiveCloudApiKey };
-                    setDraftCloudApi({ ...normalized, api_key: "" });
+                    if (riskAlreadyAcked || inlineCloudRiskAck) {
+                      setDraftCloudApi({ ...normalized, api_key: "" });
+                      setCloudEditorOpen(false);
+                      await persistConfigPatch(
+                        {
+                          cloud_privacy_acknowledged: true,
+                          engine_source: "cloud",
+                          cloud_api: normalized,
+                        },
+                        wt.toasts.cloudSaved,
+                      );
+                      void refreshEngines();
+                      return;
+                    }
                     requestCloudActivation(async (privacyPatch) => {
+                      setDraftCloudApi({ ...normalized, api_key: "" });
+                      setCloudEditorOpen(false);
                       await persistConfigPatch(
                         { ...privacyPatch, engine_source: "cloud", cloud_api: normalized },
                         wt.toasts.cloudSaved,

@@ -105,9 +105,9 @@ pub fn attach_linux_shortcuts(builder: tauri::Builder<tauri::Wry>) -> tauri::Bui
                     Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
                 let state = app.state::<AppState>();
                 if shortcut == &quick_sc {
-                    state.dictation.handle_quick_hotkey_toggle(app);
+                    state.dictation.dispatch_quick_hotkey_toggle(app);
                 } else if shortcut == &review_sc {
-                    state.dictation.handle_review_hotkey(app, &state.bus);
+                    state.dictation.dispatch_review_hotkey(app);
                 }
             })
             .build(),
@@ -148,6 +148,9 @@ pub fn setup_app(
     #[cfg(target_os = "windows")]
     let ui_ready_arc = state.bus.ui_ready_flag();
     app.manage(state);
+    app.state::<AppState>()
+        .dictation
+        .init_coordinator(app.handle().clone());
 
     let mut main_shown_at_boot = false;
     if let Some(main_win) = app.get_webview_window("main") {
@@ -279,13 +282,7 @@ fn setup_tray(app: &mut tauri::App, lang: &str) -> Result<(), Box<dyn std::error
             .show_menu_on_left_click(false)
             .on_menu_event(|app, event| match event.id.as_ref() {
                 "toggle_dictation" => {
-                    let app_tray = app.clone();
-                    tauri::async_runtime::spawn_blocking(move || {
-                        app_tray
-                            .state::<AppState>()
-                            .dictation
-                            .handle_tray_toggle_dictation(&app_tray);
-                    });
+                    app.state::<AppState>().dictation.dispatch_tray_toggle(app);
                 }
                 "toggle_hotkeys" => {
                     let state = app.state::<AppState>();
@@ -340,7 +337,7 @@ fn start_hotkey_listeners(
                 hk_app
                     .state::<AppState>()
                     .dictation
-                    .handle_hotkey_action(&hk_app, action);
+                    .dispatch_hotkey_action(&hk_app, action);
             }
         });
     }
@@ -367,17 +364,20 @@ fn spawn_initial_trigger(app: AppHandle, cfg: AppConfig, trigger: StartupTrigger
                     .is_some_and(platform::is_hotkey_binding_currently_pressed);
                 if still_pressed {
                     platform::arm_hold_hotkey_latched();
-                    let _ = st.dictation.begin_listening(&app, TriggerMode::Hold);
+                    st.dictation
+                        .dispatch_startup_trigger(&app, TriggerMode::Hold, true);
                 } else {
-                    let _ = st.dictation.begin_listening(&app, TriggerMode::Toggle);
+                    st.dictation
+                        .dispatch_startup_trigger(&app, TriggerMode::Toggle, false);
                 }
             }
             StartupTrigger::Toggle => {
-                let _ = st.dictation.begin_listening(&app, TriggerMode::Toggle);
+                st.dictation
+                    .dispatch_startup_trigger(&app, TriggerMode::Toggle, false);
             }
             StartupTrigger::Review => {
                 AppEventBus::show_main_window(&app);
-                st.dictation.handle_review_hotkey(&app, &st.bus);
+                st.dictation.dispatch_review_hotkey(&app);
             }
             StartupTrigger::MeetingOffline => {
                 st.meeting

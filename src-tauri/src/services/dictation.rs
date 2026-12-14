@@ -1,4 +1,6 @@
 use super::bus::{AppEventBus, AppSnapshot};
+use super::coordinator::{CoordinatorInput, TranscriptionCoordinator};
+use super::voice_operation::{run_cancellable, OnDrop, VoiceOperationToken, VoiceOperations};
 use crate::audio::{AudioRecorder, AudioStopResult};
 use crate::domain::{
     AppPhase, AsrEngineMode, ConversionLogEntry, DraftSegment, EngineSource, InputMode,
@@ -12,7 +14,7 @@ use crate::domain::MeetingMode;
 use crate::platform::HotkeyAction;
 use crate::{asr, llm, platform, storage, whisper_server};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -20,41 +22,13 @@ const CONTEXT_TTL_SECS: u64 = 45;
 const CONTEXT_MAX_CHARS: usize = 60;
 const CONTEXT_SKIP_RAW_CHARS: usize = 45;
 
-struct PolishingPhaseGuard {
-    app: AppHandle,
-}
-
-impl Drop for PolishingPhaseGuard {
-    fn drop(&mut self) {
-        let st = self.app.state::<super::AppState>();
-        let should_reset = st
-            .bus
-            .write_runtime(|rt| {
-                if rt.phase == AppPhase::Polishing {
-                    rt.phase = AppPhase::Idle;
-                    rt.active_trigger_mode = None;
-                    rt.partial_text.clear();
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if should_reset {
-            st.bus
-                .append_diag("[dictation] PolishingPhaseGuard forced reset to Idle");
-            st.bus.emit_snapshot(&self.app);
-            st.bus.hide_overlay(&self.app);
-        }
-    }
-}
-
 pub struct DictationService {
-    recorder: Mutex<Option<AudioRecorder>>,
-    asr_worker: Mutex<Option<std::thread::JoinHandle<WorkerFinish>>>,
+    recorder: Mutex<Option<(u64, AudioRecorder)>>,
+    asr_worker: Mutex<Option<(VoiceOperationToken, std::thread::JoinHandle<WorkerFinish>)>>,
     recent_context: Mutex<(String, Option<Instant>, isize)>,
     toggle_session_active: Arc<AtomicBool>,
-    cancel_listening: Arc<AtomicBool>,
+    operations: VoiceOperations,
+    coordinator: OnceLock<TranscriptionCoordinator>,
 }
 
 impl Default for DictationService {
@@ -70,15 +44,25 @@ impl DictationService {
             asr_worker: Mutex::new(None),
             recent_context: Mutex::new((String::new(), None, 0)),
             toggle_session_active: Arc::new(AtomicBool::new(false)),
-            cancel_listening: Arc::new(AtomicBool::new(false)),
+            operations: VoiceOperations::default(),
+            coordinator: OnceLock::new(),
         }
     }
 
-    pub fn is_listening(&self) -> bool {
-        self.recorder
-            .lock()
-            .ok()
-            .is_some_and(|g| g.is_some())
+    pub fn init_coordinator(&self, app: AppHandle) {
+        let _ = self.coordinator.set(TranscriptionCoordinator::new(app));
+    }
+
+    fn coordinator(&self) -> Result<&TranscriptionCoordinator, String> {
+        self.coordinator
+            .get()
+            .ok_or_else(|| "transcription coordinator not initialized".to_string())
+    }
+
+    fn notify_coordinator_finished(&self, op_id: u64) {
+        if let Some(coord) = self.coordinator.get() {
+            coord.notify_processing_finished(op_id);
+        }
     }
 
     pub fn toggle_active_flag(&self) -> Arc<AtomicBool> {
@@ -168,21 +152,85 @@ impl DictationService {
         );
     }
 
-    pub fn begin_listening(
+    pub(super) fn execute_start_operation(
         &self,
         app: &AppHandle,
         trigger_mode: TriggerMode,
-    ) -> Result<AppSnapshot, String> {
+        report_error_toast: bool,
+    ) -> Result<(u64, AppSnapshot), String> {
         let state = app.state::<super::AppState>();
         state.bus.mark_user_activity();
 
+        if let Some((_, prev_rec)) = self
+            .recorder
+            .lock()
+            .map_err(|_| "recorder lock poisoned".to_string())?
+            .take()
         {
-            let rec_guard = self
-                .recorder
-                .lock()
-                .map_err(|_| "recorder lock poisoned".to_string())?;
-            if rec_guard.is_some() {
-                return state.bus.snapshot();
+            let _ = prev_rec.stop();
+        }
+        if let Some((prev_tok, prev_worker)) = self
+            .asr_worker
+            .lock()
+            .map_err(|_| "asr worker lock poisoned".to_string())?
+            .take()
+        {
+            self.operations.cancel_if_current(&prev_tok, || {});
+            let _ = prev_worker.join();
+        }
+
+        let fail_start = |err: String| -> Result<(u64, AppSnapshot), String> {
+            self.toggle_session_active.store(false, Ordering::SeqCst);
+            if report_error_toast {
+                self.report_listening_start_error(app, &state.bus, err.clone());
+            } else {
+                let _ = state.bus.write_runtime(|rt| {
+                    rt.active_trigger_mode = None;
+                });
+            }
+            Err(err)
+        };
+
+        let (selected_mic, asr_dir, asr_lang, asr_engine_mode, whisper_ready, whisper_url, hotwords, inline_override) =
+            state.bus.read_runtime(|rt| {
+                (
+                    rt.config.selected_mic.clone(),
+                    rt.config.asr_model_dir.clone(),
+                    rt.config.asr_language.clone(),
+                    rt.config.asr_engine_mode,
+                    rt.whisper_ready,
+                    rt.config.whisper_server_url.clone(),
+                    rt.config.hotwords.clone(),
+                    rt.config.inline_override_experimental,
+                )
+            })?;
+
+        let asr_ready_on_disk = asr::check_asr_models_for_mode(&asr_dir, asr_engine_mode).ready
+            || state.engines.has_loaded_asr();
+        if !asr_ready_on_disk {
+            return fail_start(
+                "语音识别模型（ASR）未就绪，请先在「模型引擎」中下载或检查模型目录"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            match platform::microphone_permission_status() {
+                "not_determined" => {
+                    platform::request_microphone_permission();
+                    return fail_start(
+                        "已弹出 macOS 麦克风权限请求，请在系统弹窗中点击「允许」后再次尝试"
+                            .to_string(),
+                    );
+                }
+                "denied" | "restricted" => {
+                    return fail_start(
+                        "macOS 未授予 ShionType 麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 ShionType（覆盖更新后请先点「-」移除旧条目再重新添加）"
+                            .to_string(),
+                    );
+                }
+                _ => {}
             }
         }
 
@@ -191,46 +239,8 @@ impl DictationService {
             TriggerMode::Hold | TriggerMode::Toggle => InputMode::Quick,
         };
 
-        self.cancel_listening.store(false, Ordering::SeqCst);
-        self.toggle_session_active
-            .store(trigger_mode == TriggerMode::Toggle, Ordering::SeqCst);
-
         let initial_hwnd = platform::get_foreground_hwnd();
         let initial_app_context = platform::get_foreground_window_context();
-        let (
-            selected_mic,
-            asr_dir,
-            asr_lang,
-            mode,
-            inline_override,
-            asr_engine_mode,
-            whisper_ready,
-            whisper_url,
-            hotwords,
-        ) = state.bus.write_runtime(|rt| {
-            rt.config.mode = forced_mode;
-            rt.active_trigger_mode = Some(trigger_mode);
-            rt.partial_text.clear();
-            rt.last_error = None;
-            if rt.active_session_id.is_none() || forced_mode == InputMode::Quick {
-                rt.active_session_id =
-                    Some(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
-                if forced_mode == InputMode::Quick {
-                    rt.segments.clear();
-                }
-            }
-            (
-                rt.config.selected_mic.clone(),
-                rt.config.asr_model_dir.clone(),
-                rt.config.asr_language.clone(),
-                forced_mode,
-                rt.config.inline_override_experimental,
-                rt.config.asr_engine_mode,
-                rt.whisper_ready,
-                rt.config.whisper_server_url.clone(),
-                rt.config.hotwords.clone(),
-            )
-        })?;
 
         let whisper_pass2 = if asr_engine_mode == AsrEngineMode::WhisperTurbo && whisper_ready {
             Some(asr::WhisperPass2Config {
@@ -245,72 +255,65 @@ impl DictationService {
             None
         };
 
-        let asr_ready_on_disk = asr::check_asr_models_for_mode(&asr_dir, asr_engine_mode).ready
-            || state.engines.has_loaded_asr();
-        if !asr_ready_on_disk {
-            self.toggle_session_active.store(false, Ordering::SeqCst);
-            let _ = state.bus.write_runtime(|rt| {
-                rt.active_trigger_mode = None;
-            });
-            return Err("语音识别模型（ASR）未就绪，请先在「模型引擎」中下载或检查模型目录".to_string());
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            match platform::microphone_permission_status() {
-                "not_determined" => {
-                    platform::request_microphone_permission();
-                    self.toggle_session_active.store(false, Ordering::SeqCst);
-                    let _ = state.bus.write_runtime(|rt| {
-                        rt.active_trigger_mode = None;
-                    });
-                    return Err(
-                        "已弹出 macOS 麦克风权限请求，请在系统弹窗中点击「允许」后再次尝试".to_string(),
-                    );
-                }
-                "denied" | "restricted" => {
-                    self.toggle_session_active.store(false, Ordering::SeqCst);
-                    let _ = state.bus.write_runtime(|rt| {
-                        rt.active_trigger_mode = None;
-                    });
-                    return Err(
-                        "macOS 未授予 ShionType 麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」中勾选 ShionType（覆盖更新后请先点「-」移除旧条目再重新添加）".to_string(),
-                    );
-                }
-                _ => {}
-            }
-        }
-
         let qwen3_hw_csv = asr::build_qwen3_hotwords_csv(&hotwords);
         let (tx, rx) = mpsc::channel::<Vec<f32>>();
 
         let recorder = match AudioRecorder::start(app.clone(), selected_mic, Some(tx)) {
             Ok(rec) => rec,
             Err(err) => {
-                self.toggle_session_active.store(false, Ordering::SeqCst);
-                let _ = state.bus.write_runtime(|rt| {
-                    rt.active_trigger_mode = None;
-                });
-                if cfg!(target_os = "macos") && !err.contains("麦克风") {
-                    return Err(format!(
+                let formatted = if cfg!(target_os = "macos") && !err.contains("麦克风") {
+                    format!(
                         "{err}（请检查 系统设置 → 隐私与安全性 → 麦克风 是否已放行 ShionType）"
-                    ));
-                }
-                return Err(err);
+                    )
+                } else {
+                    err
+                };
+                return fail_start(formatted);
             }
         };
+
+        let token = self.operations.begin();
+        let op_id = token.id();
+        self.toggle_session_active
+            .store(trigger_mode == TriggerMode::Toggle, Ordering::SeqCst);
+
+        let mut rt_err: Option<String> = None;
+        self.operations.update_if_active(&token, || {
+            if let Err(e) = state.bus.write_runtime(|rt| {
+                rt.config.mode = forced_mode;
+                rt.active_trigger_mode = Some(trigger_mode);
+                rt.partial_text.clear();
+                rt.last_error = None;
+                if rt.active_session_id.is_none() || forced_mode == InputMode::Quick {
+                    rt.active_session_id =
+                        Some(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+                    if forced_mode == InputMode::Quick {
+                        rt.segments.clear();
+                    }
+                }
+            }) {
+                rt_err = Some(e);
+            }
+        });
+        if let Some(err) = rt_err {
+            let _ = recorder.stop();
+            self.operations.cancel_if_current(&token, || {
+                self.toggle_session_active.store(false, Ordering::SeqCst);
+            });
+            return Err(err);
+        }
 
         {
             let mut rec_guard = self
                 .recorder
                 .lock()
                 .map_err(|_| "recorder lock poisoned".to_string())?;
-            *rec_guard = Some(recorder);
+            *rec_guard = Some((op_id, recorder));
         }
 
         let app_clone = app.clone();
-        let cancel_flag = Arc::clone(&self.cancel_listening);
-        let toggle_flag = Arc::clone(&self.toggle_session_active);
+        let token_for_asr = token.clone();
+        let mode = forced_mode;
         let worker = std::thread::spawn(move || {
             let st_eng = app_clone.state::<super::AppState>();
             let Some(asr_eng) = st_eng.engines.ensure_asr_loaded(
@@ -332,14 +335,36 @@ impl DictationService {
             if trigger_mode == TriggerMode::Toggle {
                 let (seg_tx, mut seg_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                 let consumer_app = app_clone.clone();
+                let token_for_async = token_for_asr.clone();
                 let toggle_app_ctx = initial_app_context.clone();
                 tauri::async_runtime::spawn(async move {
-                    let _toggle_guard = PolishingPhaseGuard {
-                        app: consumer_app.clone(),
-                    };
-                    while let Some(seg_text) = seg_rx.recv().await {
-                        let st_c = consumer_app.state::<super::AppState>();
-                        if st_c.dictation.cancel_listening.load(Ordering::SeqCst) {
+                    let drop_app = consumer_app.clone();
+                    let drop_token = token_for_async.clone();
+                    let _toggle_guard = OnDrop::new(move || {
+                        let st = drop_app.state::<super::AppState>();
+                        st.dictation.operations.cancel_if_current(&drop_token, || {
+                            st.dictation
+                                .toggle_session_active
+                                .store(false, Ordering::SeqCst);
+                            let _ = st.bus.write_runtime(|rt| {
+                                if rt.phase != AppPhase::Idle {
+                                    rt.phase = AppPhase::Idle;
+                                }
+                                rt.active_trigger_mode = None;
+                                rt.partial_text.clear();
+                            });
+                            st.bus.emit_snapshot(&drop_app);
+                            st.bus.hide_overlay_for_op(&drop_app, op_id);
+                        });
+                        st.dictation.notify_coordinator_finished(op_id);
+                    });
+
+                    while let Some(seg_text) =
+                        run_cancellable(token_for_async.cancel_receiver(), seg_rx.recv())
+                            .await
+                            .flatten()
+                    {
+                        if token_for_async.is_cancelled() {
                             break;
                         }
                         commit_quick_segment(
@@ -351,20 +376,24 @@ impl DictationService {
                             false,
                             "连续语音输入",
                             false,
+                            &token_for_async,
                         )
                         .await;
                     }
+
                     let st = consumer_app.state::<super::AppState>();
-                    st.dictation
-                        .toggle_session_active
-                        .store(false, Ordering::SeqCst);
-                    let _ = st.bus.write_runtime(|rt| {
-                        rt.phase = AppPhase::Idle;
-                        rt.active_trigger_mode = None;
-                        rt.partial_text.clear();
+                    st.dictation.operations.finish(&token_for_async, || {
+                        st.dictation
+                            .toggle_session_active
+                            .store(false, Ordering::SeqCst);
+                        let _ = st.bus.write_runtime(|rt| {
+                            rt.phase = AppPhase::Idle;
+                            rt.active_trigger_mode = None;
+                            rt.partial_text.clear();
+                        });
+                        st.bus.emit_snapshot(&consumer_app);
+                        st.bus.hide_overlay_for_op(&consumer_app, op_id);
                     });
-                    st.bus.emit_snapshot(&consumer_app);
-                    st.bus.hide_overlay(&consumer_app);
                 });
 
                 let mut session = asr_eng.create_continuous_session_with_options(
@@ -373,7 +402,7 @@ impl DictationService {
                 );
                 let mut last_emitted = String::new();
                 while let Ok(chunk) = rx.recv() {
-                    if cancel_flag.load(Ordering::SeqCst) {
+                    if token_for_asr.is_cancelled() {
                         break;
                     }
                     let step = session.accept_samples(&chunk);
@@ -383,28 +412,32 @@ impl DictationService {
                     if step.live_draft != last_emitted {
                         last_emitted = step.live_draft.clone();
                         let st = app_clone.state::<super::AppState>();
-                        let _ = st.bus.write_runtime(|rt| {
-                            rt.partial_text = step.live_draft;
+                        st.dictation.operations.update_if_active(&token_for_asr, || {
+                            let _ = st.bus.write_runtime(|rt| {
+                                rt.partial_text = step.live_draft;
+                            });
+                            st.bus.emit_snapshot(&app_clone);
                         });
-                        st.bus.emit_snapshot(&app_clone);
                     }
                 }
 
-                let cancelled = cancel_flag.load(Ordering::SeqCst);
-                if !cancelled {
+                if !token_for_asr.is_cancelled() {
                     let st = app_clone.state::<super::AppState>();
-                    let _ = st.bus.write_runtime(|rt| {
-                        rt.phase = AppPhase::Polishing;
+                    st.dictation.operations.update_if_active(&token_for_asr, || {
+                        let _ = st.bus.write_runtime(|rt| {
+                            rt.phase = AppPhase::Polishing;
+                        });
+                        st.bus.emit_snapshot(&app_clone);
                     });
-                    st.bus.emit_snapshot(&app_clone);
                     st.bus.append_diag("[dictation] toggle_finish_tail_start");
-                    if let Some(tail) = session.finish_tail() {
-                        let _ = seg_tx.send(tail);
+                    if !token_for_asr.is_cancelled() {
+                        if let Some(tail) = session.finish_tail() {
+                            let _ = seg_tx.send(tail);
+                        }
                     }
                     st.bus.append_diag("[dictation] toggle_finish_tail_done");
                 }
                 drop(seg_tx);
-                let _ = toggle_flag;
 
                 return WorkerFinish {
                     final_raw_text: String::new(),
@@ -423,7 +456,7 @@ impl DictationService {
                 let mut typed_in_dialog = String::new();
 
                 while let Ok(chunk) = rx.recv() {
-                    if cancel_flag.load(Ordering::SeqCst) {
+                    if token_for_asr.is_cancelled() {
                         break;
                     }
                     let draft = session.accept_samples(&chunk);
@@ -433,6 +466,7 @@ impl DictationService {
                         if can_inline_stream
                             && !draft.is_empty()
                             && !platform::is_cursor_disturbed()
+                            && !token_for_asr.is_cancelled()
                         {
                             let draft_flat = draft.replace(['\r', '\n'], " ");
                             if let Some(delta) = draft_flat.strip_prefix(&typed_in_dialog) {
@@ -448,27 +482,31 @@ impl DictationService {
                         }
 
                         let st = app_clone.state::<super::AppState>();
-                        let _ = st.bus.write_runtime(|rt| {
-                            rt.partial_text = draft;
+                        st.dictation.operations.update_if_active(&token_for_asr, || {
+                            let _ = st.bus.write_runtime(|rt| {
+                                rt.partial_text = draft;
+                            });
+                            st.bus.emit_snapshot(&app_clone);
                         });
-                        st.bus.emit_snapshot(&app_clone);
                     }
                 }
 
-                let cancelled = cancel_flag.load(Ordering::SeqCst);
+                let cancelled = token_for_asr.is_cancelled();
                 let final_raw_text = if cancelled {
                     String::new()
                 } else {
                     session.finish_pass2()
                 };
-                if !cancelled {
+                if !cancelled && !token_for_asr.is_cancelled() {
                     let st = app_clone.state::<super::AppState>();
-                    let _ = st.bus.write_runtime(|rt| {
-                        if !final_raw_text.is_empty() {
-                            rt.partial_text = final_raw_text.clone();
-                        }
+                    st.dictation.operations.update_if_active(&token_for_asr, || {
+                        let _ = st.bus.write_runtime(|rt| {
+                            if !final_raw_text.is_empty() {
+                                rt.partial_text = final_raw_text.clone();
+                            }
+                        });
+                        st.bus.emit_snapshot(&app_clone);
                     });
-                    st.bus.emit_snapshot(&app_clone);
                 }
 
                 return WorkerFinish {
@@ -486,6 +524,9 @@ impl DictationService {
             let mut utterance_start_ms: u64 = 0;
 
             while let Ok(chunk) = rx.recv() {
+                if token_for_asr.is_cancelled() {
+                    break;
+                }
                 total_samples += chunk.len() as u64;
                 let current_ms = (total_samples * 1000) / 16_000;
                 let step = session.accept_samples(&chunk);
@@ -493,24 +534,26 @@ impl DictationService {
                 if let Some(sentence) = step.committed {
                     committed_list.push(sentence.clone());
                     let st = app_clone.state::<super::AppState>();
-                    if let Ok((sid, seg)) = st.bus.write_runtime(|rt| {
-                        let session_id = rt
-                            .active_session_id
-                            .get_or_insert_with(|| {
-                                chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
-                            })
-                            .clone();
-                        let seg = DraftSegment {
-                            seq: rt.segments.len() + 1,
-                            start_ms: utterance_start_ms,
-                            end_ms: current_ms.max(utterance_start_ms + 100),
-                            raw_text: sentence,
-                        };
-                        rt.segments.push(seg.clone());
-                        (session_id, seg)
-                    }) {
-                        let _ = storage::append_draft_segment(st.bus.data_dir(), &sid, &seg);
-                    }
+                    st.dictation.operations.update_if_active(&token_for_asr, || {
+                        if let Ok((sid, seg)) = st.bus.write_runtime(|rt| {
+                            let session_id = rt
+                                .active_session_id
+                                .get_or_insert_with(|| {
+                                    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+                                })
+                                .clone();
+                            let seg = DraftSegment {
+                                seq: rt.segments.len() + 1,
+                                start_ms: utterance_start_ms,
+                                end_ms: current_ms.max(utterance_start_ms + 100),
+                                raw_text: sentence,
+                            };
+                            rt.segments.push(seg.clone());
+                            (session_id, seg)
+                        }) {
+                            let _ = storage::append_draft_segment(st.bus.data_dir(), &sid, &seg);
+                        }
+                    });
                     utterance_start_ms = current_ms;
                 }
 
@@ -518,44 +561,52 @@ impl DictationService {
                 if display != last_emitted {
                     last_emitted = display.clone();
                     let st = app_clone.state::<super::AppState>();
-                    let _ = st.bus.write_runtime(|rt| {
-                        rt.partial_text = display;
+                    st.dictation.operations.update_if_active(&token_for_asr, || {
+                        let _ = st.bus.write_runtime(|rt| {
+                            rt.partial_text = display;
+                        });
+                        st.bus.emit_snapshot(&app_clone);
                     });
-                    st.bus.emit_snapshot(&app_clone);
                 }
             }
 
-            let tail_text = session.finish().unwrap_or_default();
-            if !tail_text.is_empty() {
-                committed_list.push(tail_text.clone());
-                let st = app_clone.state::<super::AppState>();
-                let current_ms = (total_samples * 1000) / 16_000;
-                if let Ok((sid, seg)) = st.bus.write_runtime(|rt| {
-                    let session_id = rt
-                        .active_session_id
-                        .get_or_insert_with(|| {
-                            chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
-                        })
-                        .clone();
-                    let seg = DraftSegment {
-                        seq: rt.segments.len() + 1,
-                        start_ms: utterance_start_ms,
-                        end_ms: current_ms.max(utterance_start_ms + 100),
-                        raw_text: tail_text,
-                    };
-                    rt.segments.push(seg.clone());
-                    (session_id, seg)
-                }) {
-                    let _ = storage::append_draft_segment(st.bus.data_dir(), &sid, &seg);
+            if !token_for_asr.is_cancelled() {
+                let tail_text = session.finish().unwrap_or_default();
+                if !tail_text.is_empty() && !token_for_asr.is_cancelled() {
+                    committed_list.push(tail_text.clone());
+                    let st = app_clone.state::<super::AppState>();
+                    let current_ms = (total_samples * 1000) / 16_000;
+                    st.dictation.operations.update_if_active(&token_for_asr, || {
+                        if let Ok((sid, seg)) = st.bus.write_runtime(|rt| {
+                            let session_id = rt
+                                .active_session_id
+                                .get_or_insert_with(|| {
+                                    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+                                })
+                                .clone();
+                            let seg = DraftSegment {
+                                seq: rt.segments.len() + 1,
+                                start_ms: utterance_start_ms,
+                                end_ms: current_ms.max(utterance_start_ms + 100),
+                                raw_text: tail_text,
+                            };
+                            rt.segments.push(seg.clone());
+                            (session_id, seg)
+                        }) {
+                            let _ = storage::append_draft_segment(st.bus.data_dir(), &sid, &seg);
+                        }
+                    });
                 }
             }
 
             let full_text = committed_list.join("");
             let st = app_clone.state::<super::AppState>();
-            let _ = st.bus.write_runtime(|rt| {
-                rt.partial_text = full_text.clone();
+            st.dictation.operations.update_if_active(&token_for_asr, || {
+                let _ = st.bus.write_runtime(|rt| {
+                    rt.partial_text = full_text.clone();
+                });
+                st.bus.emit_snapshot(&app_clone);
             });
-            st.bus.emit_snapshot(&app_clone);
 
             WorkerFinish {
                 final_raw_text: full_text,
@@ -566,25 +617,34 @@ impl DictationService {
         });
 
         if let Ok(mut worker_guard) = self.asr_worker.lock() {
-            *worker_guard = Some(worker);
+            *worker_guard = Some((token.clone(), worker));
         }
 
-        let snapshot = state.bus.write_runtime(|rt| {
-            rt.phase = AppPhase::Listening;
-            rt.snapshot()
-        })?;
+        let mut snapshot: Option<AppSnapshot> = None;
+        self.operations.update_if_active(&token, || {
+            if let Ok(snap) = state.bus.write_runtime(|rt| {
+                rt.phase = AppPhase::Listening;
+                rt.snapshot()
+            }) {
+                snapshot = Some(snap);
+            }
+        });
+        let snapshot = snapshot.unwrap_or(state.bus.snapshot()?);
 
         if mode == InputMode::Quick {
-            state.bus.show_overlay(app, true);
+            state.bus.show_overlay_for_op(app, true, op_id);
         }
         let _ = app.emit("state-changed", &snapshot);
-        Ok(snapshot)
+        Ok((op_id, snapshot))
     }
 
-    pub fn cancel_listening(&self, app: &AppHandle) -> Result<AudioStopResult, String> {
+    pub(super) fn execute_cancel_operation(
+        &self,
+        app: &AppHandle,
+    ) -> Result<AudioStopResult, String> {
         let state = app.state::<super::AppState>();
-        self.cancel_listening.store(true, Ordering::SeqCst);
         self.toggle_session_active.store(false, Ordering::SeqCst);
+        let aborted_tok = self.operations.abort_current(|| {});
 
         let recorder = {
             let mut rec_guard = self
@@ -594,7 +654,7 @@ impl DictationService {
             rec_guard.take()
         };
         let result = match recorder {
-            Some(rec) => rec.stop(),
+            Some((_, rec)) => rec.stop(),
             None => AudioStopResult {
                 sample_count: 0,
                 duration_ms: 0,
@@ -610,7 +670,7 @@ impl DictationService {
             worker_guard.take()
         };
         let finish = worker
-            .and_then(|h| h.join().ok())
+            .and_then(|(_, h)| h.join().ok())
             .unwrap_or(WorkerFinish {
                 final_raw_text: String::new(),
                 typed_in_dialog: String::new(),
@@ -628,6 +688,7 @@ impl DictationService {
             });
         }
 
+        let _ = aborted_tok;
         let _ = state.bus.write_runtime(|rt| {
             rt.phase = AppPhase::Idle;
             rt.active_trigger_mode = None;
@@ -638,9 +699,10 @@ impl DictationService {
         Ok(result)
     }
 
-    pub fn finish_listening(
+    pub(super) fn execute_stop_operation(
         &self,
         app: &AppHandle,
+        expected_op_id: u64,
         auto_polish_and_paste: bool,
     ) -> Result<AudioStopResult, String> {
         let state = app.state::<super::AppState>();
@@ -651,7 +713,10 @@ impl DictationService {
                 .recorder
                 .lock()
                 .map_err(|_| "recorder lock poisoned".to_string())?;
-            rec_guard.take()
+            match rec_guard.as_ref() {
+                Some((id, _)) if *id == expected_op_id => rec_guard.take().map(|(_, r)| r),
+                _ => None,
+            }
         };
 
         let worker = {
@@ -659,10 +724,14 @@ impl DictationService {
                 .asr_worker
                 .lock()
                 .map_err(|_| "asr worker lock poisoned".to_string())?;
-            worker_guard.take()
+            match worker_guard.as_ref() {
+                Some((tok, _)) if tok.id() == expected_op_id => worker_guard.take(),
+                _ => None,
+            }
         };
 
         if recorder.is_none() && worker.is_none() {
+            self.notify_coordinator_finished(expected_op_id);
             return Ok(AudioStopResult {
                 sample_count: 0,
                 duration_ms: 0,
@@ -691,32 +760,107 @@ impl DictationService {
             },
         };
 
-        if auto_polish_and_paste
-            && mode == InputMode::Quick
-            && active_trigger != Some(TriggerMode::Toggle)
-        {
-            let should_mark_polishing = state
-                .bus
-                .write_runtime(|rt| {
-                    if rt.phase == AppPhase::Listening {
-                        rt.phase = AppPhase::Polishing;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if should_mark_polishing {
-                state.bus.emit_snapshot(app);
-            }
+        let Some((token, worker_handle)) = worker else {
+            self.notify_coordinator_finished(expected_op_id);
+            return Ok(result);
+        };
+
+        if token.is_cancelled() {
+            let _ = std::thread::spawn(move || {
+                let _ = worker_handle.join();
+            });
+            self.notify_coordinator_finished(expected_op_id);
+            return Ok(result);
+        }
+
+        if active_trigger == Some(TriggerMode::Toggle) && mode == InputMode::Quick {
+            // Toggle mode's consumer task owns finish/idle transition and notify_coordinator_finished;
+            // monitor the worker here only to invalidate hung ASR if finish_tail exceeds timeout.
+            let app_clone = app.clone();
+            let toggle_token = token.clone();
+            tauri::async_runtime::spawn(async move {
+                let asr_timeout_secs = match asr_mode {
+                    AsrEngineMode::SenseVoice => 6,
+                    _ => 12,
+                };
+                let joined = run_cancellable(
+                    toggle_token.cancel_receiver(),
+                    tokio::time::timeout(
+                        Duration::from_secs(asr_timeout_secs),
+                        tauri::async_runtime::spawn_blocking(move || worker_handle.join().ok()),
+                    ),
+                )
+                .await;
+                if let Some(Err(_)) = joined {
+                    let st_inner = app_clone.state::<super::AppState>();
+                    st_inner
+                        .bus
+                        .append_diag(&format!("[dictation] WARN toggle_asr_join_timeout ({asr_timeout_secs}s)"));
+                    st_inner.engines.invalidate_asr();
+                    st_inner.dictation.operations.cancel_if_current(&toggle_token, || {
+                        let _ = st_inner.bus.write_runtime(|rt| {
+                            rt.phase = AppPhase::Idle;
+                            rt.active_trigger_mode = None;
+                            rt.partial_text.clear();
+                        });
+                        st_inner.bus.emit_snapshot(&app_clone);
+                        st_inner.bus.hide_overlay_for_op(&app_clone, expected_op_id);
+                    });
+                    st_inner
+                        .dictation
+                        .notify_coordinator_finished(expected_op_id);
+                }
+            });
+            return Ok(result);
+        }
+
+        if auto_polish_and_paste && mode == InputMode::Quick {
+            self.operations.update_if_active(&token, || {
+                let should_mark_polishing = state
+                    .bus
+                    .write_runtime(|rt| {
+                        if rt.phase == AppPhase::Listening {
+                            rt.phase = AppPhase::Polishing;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if should_mark_polishing {
+                    state.bus.emit_snapshot(app);
+                }
+            });
         }
 
         if mode == InputMode::Quick && auto_polish_and_paste {
             let app_clone = app.clone();
+            let token_for_async = token.clone();
             tauri::async_runtime::spawn(async move {
-                let _phase_guard = PolishingPhaseGuard {
-                    app: app_clone.clone(),
-                };
+                let drop_app = app_clone.clone();
+                let drop_token = token_for_async.clone();
+                let _phase_guard = OnDrop::new(move || {
+                    let st = drop_app.state::<super::AppState>();
+                    st.dictation.operations.cancel_if_current(&drop_token, || {
+                        st.bus
+                            .append_diag("[dictation] OnDrop forced reset to Idle");
+                        let _ = st.bus.write_runtime(|rt| {
+                            if rt.phase == AppPhase::Polishing {
+                                rt.phase = AppPhase::Idle;
+                            }
+                            rt.active_trigger_mode = None;
+                            rt.partial_text.clear();
+                        });
+                        st.bus.emit_snapshot(&drop_app);
+                        st.bus.hide_overlay_for_op(&drop_app, expected_op_id);
+                    });
+                    st.dictation.notify_coordinator_finished(expected_op_id);
+                });
+
+                if token_for_async.is_cancelled() {
+                    return;
+                }
+
                 let st_inner = app_clone.state::<super::AppState>();
                 st_inner.bus.append_diag("[dictation] 1_asr_join_start");
                 let join_started = Instant::now();
@@ -724,43 +868,48 @@ impl DictationService {
                     AsrEngineMode::SenseVoice => 6,
                     _ => 12,
                 };
-                let finish = match worker {
-                    Some(h) => match tokio::time::timeout(
+                let join_res = run_cancellable(
+                    token_for_async.cancel_receiver(),
+                    tokio::time::timeout(
                         Duration::from_secs(asr_timeout_secs),
-                        tauri::async_runtime::spawn_blocking(move || h.join().ok()),
-                    )
-                    .await
-                    {
-                        Ok(joined) => joined.ok().flatten().unwrap_or(WorkerFinish {
-                            final_raw_text: String::new(),
-                            typed_in_dialog: String::new(),
-                            initial_hwnd: 0,
-                            initial_app_context: None,
-                        }),
-                        Err(_) => {
-                            let draft_chars = draft_backup.chars().count();
-                            st_inner.bus.append_diag(&format!(
-                                "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) fallback_draft_chars={draft_chars}"
-                            ));
-                            st_inner.engines.invalidate_asr();
-                            WorkerFinish {
-                                final_raw_text: draft_backup,
-                                typed_in_dialog: String::new(),
-                                initial_hwnd: 0,
-                                initial_app_context: None,
-                            }
-                        }
-                    },
-                    None => WorkerFinish {
+                        tauri::async_runtime::spawn_blocking(move || worker_handle.join().ok()),
+                    ),
+                )
+                .await;
+
+                let Some(timed_join) = join_res else {
+                    return;
+                };
+                if token_for_async.is_cancelled() {
+                    return;
+                }
+
+                let finish = match timed_join {
+                    Ok(joined) => joined.ok().flatten().unwrap_or(WorkerFinish {
                         final_raw_text: String::new(),
                         typed_in_dialog: String::new(),
                         initial_hwnd: 0,
                         initial_app_context: None,
-                    },
+                    }),
+                    Err(_) => {
+                        let draft_chars = draft_backup.chars().count();
+                        st_inner.bus.append_diag(&format!(
+                            "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) fallback_draft_chars={draft_chars}"
+                        ));
+                        st_inner.engines.invalidate_asr();
+                        WorkerFinish {
+                            final_raw_text: draft_backup,
+                            typed_in_dialog: String::new(),
+                            initial_hwnd: 0,
+                            initial_app_context: None,
+                        }
+                    }
                 };
                 let asr_join_ms = join_started.elapsed().as_millis();
 
-                if finish.typed_in_dialog == "__TOGGLE_HANDLED__" {
+                if token_for_async.is_cancelled()
+                    || finish.typed_in_dialog == "__TOGGLE_HANDLED__"
+                {
                     return;
                 }
 
@@ -777,11 +926,13 @@ impl DictationService {
                     && result.duration_ms >= 650
                     && (result.sample_count == 0 || result.max_peak <= 0.0001)
                 {
-                    st_inner.dictation.report_listening_start_error(
-                        &app_clone,
-                        &st_inner.bus,
-                        "麦克风未采集到有效声音信号，请检查 macOS 麦克风权限或在「语音输入 → 麦克风」中切换输入设备".to_string(),
-                    );
+                    st_inner.dictation.operations.finish(&token_for_async, || {
+                        st_inner.dictation.report_listening_start_error(
+                            &app_clone,
+                            &st_inner.bus,
+                            "麦克风未采集到有效声音信号，请检查 macOS 麦克风权限或在「语音输入 → 麦克风」中切换输入设备".to_string(),
+                        );
+                    });
                     return;
                 }
 
@@ -794,6 +945,7 @@ impl DictationService {
                     inline_override,
                     "按住说话",
                     true,
+                    &token_for_async,
                 )
                 .await;
             });
@@ -801,67 +953,82 @@ impl DictationService {
             return Ok(result);
         }
 
-        let finish = worker
-            .and_then(|h| h.join().ok())
-            .unwrap_or(WorkerFinish {
-                final_raw_text: String::new(),
-                typed_in_dialog: String::new(),
-                initial_hwnd: 0,
-                initial_app_context: None,
-            });
-
-        if finish.typed_in_dialog == "__TOGGLE_HANDLED__" {
-            return Ok(result);
-        }
-
-        let _ = state.bus.write_runtime(|rt| {
-            if !finish.final_raw_text.is_empty() {
-                rt.partial_text = finish.final_raw_text.clone();
-            }
-            rt.active_trigger_mode = None;
-            rt.phase = if mode == InputMode::Review {
-                AppPhase::Reviewing
-            } else {
-                AppPhase::Idle
-            };
+        let finish = worker_handle.join().ok().unwrap_or(WorkerFinish {
+            final_raw_text: String::new(),
+            typed_in_dialog: String::new(),
+            initial_hwnd: 0,
+            initial_app_context: None,
         });
-        state.bus.emit_snapshot(app);
-        state.bus.hide_overlay(app);
+
+        if finish.typed_in_dialog != "__TOGGLE_HANDLED__" {
+            self.operations.finish(&token, || {
+                let _ = state.bus.write_runtime(|rt| {
+                    if !finish.final_raw_text.is_empty() {
+                        rt.partial_text = finish.final_raw_text.clone();
+                    }
+                    rt.active_trigger_mode = None;
+                    rt.phase = if mode == InputMode::Review {
+                        AppPhase::Reviewing
+                    } else {
+                        AppPhase::Idle
+                    };
+                });
+                state.bus.emit_snapshot(app);
+                state.bus.hide_overlay_for_op(app, expected_op_id);
+            });
+        }
+        self.notify_coordinator_finished(expected_op_id);
         Ok(result)
     }
 
-    pub async fn toggle_manual_listening(&self, app: AppHandle) -> Result<AppSnapshot, String> {
-        let app_clone = app.clone();
+    pub async fn request_start_listening(
+        &self,
+        _app: AppHandle,
+        trigger: TriggerMode,
+    ) -> Result<AppSnapshot, String> {
+        let coord = self.coordinator()?.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            let state = app_clone.state::<super::AppState>();
-            if state.dictation.is_listening() {
-                let is_quick = state
-                    .bus
-                    .read_runtime(|rt| rt.config.mode == InputMode::Quick)
-                    .unwrap_or(true);
-                state.dictation.finish_listening(&app_clone, is_quick)?;
-                return state.bus.snapshot();
-            }
-            let is_polishing = state
-                .bus
-                .read_runtime(|rt| rt.phase == AppPhase::Polishing)
-                .unwrap_or(false);
-            if is_polishing {
-                state.dictation.cancel_listening(&app_clone)?;
-                return state.bus.snapshot();
-            }
-            match state.dictation.begin_listening(&app_clone, TriggerMode::Hold) {
-                Ok(snap) => Ok(snap),
-                Err(err) => {
-                    state
-                        .dictation
-                        .report_listening_start_error(&app_clone, &state.bus, err.clone());
-                    Err(err)
-                }
-            }
+            coord.send_for_snapshot(CoordinatorInput::ExplicitStart { trigger })
+        })
+        .await
+        .map_err(|e| format!("start listening task failed: {e}"))?
+    }
+
+    pub async fn request_stop_listening(
+        &self,
+        _app: AppHandle,
+        auto_polish: bool,
+    ) -> Result<AudioStopResult, String> {
+        let coord = self.coordinator()?.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            coord.send_for_stop(CoordinatorInput::ExplicitStop { auto_polish })
+        })
+        .await
+        .map_err(|e| format!("stop listening task failed: {e}"))?
+    }
+
+    pub async fn request_manual_toggle(&self, app: AppHandle) -> Result<AppSnapshot, String> {
+        let auto_polish_if_stop = {
+            let st = app.state::<super::AppState>();
+            st.bus
+                .read_runtime(|rt| rt.config.mode == InputMode::Quick)
+                .unwrap_or(true)
+        };
+        let coord = self.coordinator()?.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            coord.send_for_snapshot(CoordinatorInput::ManualToggle {
+                auto_polish_if_stop,
+            })
         })
         .await
         .map_err(|e| format!("toggle manual listening task failed: {e}"))?
+    }
+
+    pub async fn request_cancel_listening(&self, _app: AppHandle) -> Result<AppSnapshot, String> {
+        let coord = self.coordinator()?.clone();
+        tauri::async_runtime::spawn_blocking(move || coord.send_for_snapshot(CoordinatorInput::Cancel))
+            .await
+            .map_err(|e| format!("cancel listening task failed: {e}"))?
     }
 
     pub fn append_draft_segment(
@@ -1042,62 +1209,96 @@ impl DictationService {
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    pub fn handle_quick_hotkey_toggle(&self, app: &AppHandle) {
-        if self.is_listening() {
-            let _ = self.finish_listening(app, true);
-        } else {
-            let _ = self.begin_listening(app, TriggerMode::Toggle);
+    pub fn dispatch_quick_hotkey_toggle(&self, _app: &AppHandle) {
+        if let Ok(coord) = self.coordinator() {
+            coord.send_input(CoordinatorInput::TogglePress {
+                received_at: Instant::now(),
+                external: false,
+            });
         }
     }
 
-    pub fn handle_tray_toggle_dictation(&self, app: &AppHandle) {
+    pub fn dispatch_review_hotkey(&self, _app: &AppHandle) {
+        if let Ok(coord) = self.coordinator() {
+            coord.send_input(CoordinatorInput::ReviewToggle);
+        }
+    }
+
+    pub fn dispatch_tray_toggle(&self, app: &AppHandle) {
         let state = app.state::<super::AppState>();
-        if self.is_listening() {
-            let is_quick = state
-                .bus
-                .read_runtime(|rt| rt.config.mode == InputMode::Quick)
-                .unwrap_or(true);
-            let _ = self.finish_listening(app, is_quick);
-        } else if state
+        let auto_polish_if_stop = state
             .bus
-            .read_runtime(|rt| rt.phase == AppPhase::Polishing)
-            .unwrap_or(false)
-        {
-            let _ = self.cancel_listening(app);
-        } else if let Err(err) = self.begin_listening(app, TriggerMode::Hold) {
-            self.report_listening_start_error(app, &state.bus, err);
+            .read_runtime(|rt| rt.config.mode == InputMode::Quick)
+            .unwrap_or(true);
+        if let Ok(coord) = self.coordinator() {
+            coord.send_input(CoordinatorInput::ManualToggle {
+                auto_polish_if_stop,
+            });
+        }
+    }
+
+    pub fn dispatch_startup_trigger(&self, _app: &AppHandle, trigger: TriggerMode, hold_latched: bool) {
+        if let Ok(coord) = self.coordinator() {
+            let now = Instant::now();
+            match trigger {
+                TriggerMode::Hold if hold_latched => coord.send_input(CoordinatorInput::HoldDown {
+                    received_at: now,
+                    external: false,
+                }),
+                TriggerMode::Hold => coord.send_input(CoordinatorInput::ExplicitStart {
+                    trigger: TriggerMode::Hold,
+                }),
+                TriggerMode::Toggle => coord.send_input(CoordinatorInput::TogglePress {
+                    received_at: now,
+                    external: false,
+                }),
+                TriggerMode::Review => coord.send_input(CoordinatorInput::ExplicitStart {
+                    trigger: TriggerMode::Review,
+                }),
+            }
         }
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub fn handle_hotkey_action(&self, app: &AppHandle, action: HotkeyAction) {
+    pub fn dispatch_hotkey_action(&self, app: &AppHandle, action: HotkeyAction) {
         let st = app.state::<super::AppState>();
+        let now = Instant::now();
         match action {
             HotkeyAction::HoldDown => {
-                if let Err(err) = self.begin_listening(app, TriggerMode::Hold) {
-                    self.report_listening_start_error(app, &st.bus, err);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::HoldDown {
+                        received_at: now,
+                        external: true,
+                    });
                 }
             }
             HotkeyAction::HoldUp => {
-                let _ = self.finish_listening(app, true);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::HoldUp { received_at: now });
+                }
             }
             HotkeyAction::ToggleTrigger => {
-                if self.toggle_session_active.swap(false, Ordering::SeqCst) {
-                    let _ = self.finish_listening(app, true);
-                } else if let Err(err) = self.begin_listening(app, TriggerMode::Toggle) {
-                    self.report_listening_start_error(app, &st.bus, err);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::TogglePress {
+                        received_at: now,
+                        external: true,
+                    });
                 }
             }
             HotkeyAction::ToggleConfirmEnd => {
-                if self.toggle_session_active.swap(false, Ordering::SeqCst) {
-                    let _ = self.finish_listening(app, true);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::ToggleConfirmEnd);
                 }
             }
             HotkeyAction::CancelListening => {
-                let _ = self.cancel_listening(app);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::Cancel);
+                }
             }
             HotkeyAction::ReviewToggle => {
-                self.handle_review_hotkey(app, &st.bus);
+                if let Ok(coord) = self.coordinator() {
+                    coord.send_input(CoordinatorInput::ReviewToggle);
+                }
             }
             HotkeyAction::MeetingOfflineToggle => {
                 st.meeting.handle_meeting_hotkey(app, MeetingMode::OfflineMic);
@@ -1128,43 +1329,93 @@ async fn commit_quick_segment(
     inline_override: bool,
     mode_label: &str,
     finish_session: bool,
+    token: &VoiceOperationToken,
 ) {
+    if token.is_cancelled() {
+        return;
+    }
+
+    let op_id = token.id();
     let raw_trimmed = raw_text.trim().to_string();
     let state = app.state::<super::AppState>();
 
     if raw_trimmed.is_empty() || llm::is_pure_filler(&raw_trimmed) {
-        if inline_override && !typed_in_dialog.is_empty() {
+        if inline_override && !typed_in_dialog.is_empty() && !token.is_cancelled() {
             let typed = typed_in_dialog.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                if (initial_hwnd == 0 || platform::get_foreground_hwnd() == initial_hwnd)
-                    && !platform::is_cursor_disturbed()
-                {
-                    let count = typed.chars().count();
-                    if !platform::is_foreground_terminal()
-                        && platform::select_left_chars(count).is_ok()
-                    {
-                        std::thread::sleep(Duration::from_millis(20));
-                        let _ = platform::send_backspaces(1);
-                    } else {
-                        let _ = platform::send_backspaces(count);
+            let tok_for_bs = token.clone();
+            let _ = run_cancellable(
+                token.cancel_receiver(),
+                tauri::async_runtime::spawn_blocking(move || {
+                    if tok_for_bs.is_cancelled() {
+                        return;
                     }
-                }
-            })
+                    if (initial_hwnd == 0 || platform::get_foreground_hwnd() == initial_hwnd)
+                        && !platform::is_cursor_disturbed()
+                    {
+                        let count = typed.chars().count();
+                        if !platform::is_foreground_terminal()
+                            && platform::select_left_chars(count).is_ok()
+                        {
+                            std::thread::sleep(Duration::from_millis(20));
+                            let _ = platform::send_backspaces(1);
+                        } else {
+                            let _ = platform::send_backspaces(count);
+                        }
+                    }
+                }),
+            )
             .await;
         }
         if finish_session {
-            let _ = state.bus.write_runtime(|rt| {
-                rt.phase = AppPhase::Idle;
-                rt.active_trigger_mode = None;
-                rt.partial_text.clear();
+            state.dictation.operations.finish(token, || {
+                let _ = state.bus.write_runtime(|rt| {
+                    rt.phase = AppPhase::Idle;
+                    rt.active_trigger_mode = None;
+                    rt.partial_text.clear();
+                });
+                state.bus.emit_snapshot(&app);
+                state.bus.hide_overlay_for_op(&app, op_id);
             });
-            state.bus.emit_snapshot(&app);
-            state.bus.hide_overlay(&app);
         }
         return;
     }
 
-    let Ok((
+    let mut prep_opt = None;
+    let still_active = state.dictation.operations.update_if_active(token, || {
+        prep_opt = state
+            .bus
+            .write_runtime(|rt| {
+                if finish_session {
+                    rt.phase = AppPhase::Polishing;
+                    rt.partial_text = raw_trimmed.clone();
+                }
+                let ep = llm::resolve_active_endpoint(&rt.config);
+                let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
+                (
+                    ep,
+                    rt.config.system_prompts.clone(),
+                    llm_hw,
+                    rt.config.snippets.clone(),
+                    rt.config.punctuation_style,
+                    rt.config.polish_template,
+                    rt.config.smart_calc_enabled,
+                    rt.config.smart_voice_commands_enabled,
+                    rt.config.weather_enabled,
+                    rt.config.use_unicode_typing,
+                    rt.config.paste_restore_delay_ms,
+                    state
+                        .dictation
+                        .read_valid_context(initial_hwnd, raw_trimmed.chars().count()),
+                )
+            })
+            .ok();
+    });
+
+    if !still_active {
+        return;
+    }
+
+    let Some((
         endpoint,
         system_prompts,
         hotwords,
@@ -1177,33 +1428,12 @@ async fn commit_quick_segment(
         use_unicode,
         delay_ms,
         prev_ctx_str,
-    )) = state.bus.write_runtime(|rt| {
-        if finish_session {
-            rt.phase = AppPhase::Polishing;
-            rt.partial_text = raw_trimmed.clone();
-        }
-        let ep = llm::resolve_active_endpoint(&rt.config);
-        let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
-        (
-            ep,
-            rt.config.system_prompts.clone(),
-            llm_hw,
-            rt.config.snippets.clone(),
-            rt.config.punctuation_style,
-            rt.config.polish_template,
-            rt.config.smart_calc_enabled,
-            rt.config.smart_voice_commands_enabled,
-            rt.config.weather_enabled,
-            rt.config.use_unicode_typing,
-            rt.config.paste_restore_delay_ms,
-            state
-                .dictation
-                .read_valid_context(initial_hwnd, raw_trimmed.chars().count()),
-        )
-    })
+    )) = prep_opt
     else {
         if finish_session {
-            state.bus.hide_overlay(&app);
+            state.dictation.operations.finish(token, || {
+                state.bus.hide_overlay_for_op(&app, op_id);
+            });
         }
         return;
     };
@@ -1218,7 +1448,9 @@ async fn commit_quick_segment(
     let mem_store_snap = state.repo.snapshot_personal_memory(log_scope);
     let weather_snap = state.repo.weather_snapshot();
     if finish_session {
-        state.bus.emit_snapshot(&app);
+        state.dictation.operations.update_if_active(token, || {
+            state.bus.emit_snapshot(&app);
+        });
     }
 
     let commit_started = Instant::now();
@@ -1246,16 +1478,29 @@ async fn commit_quick_segment(
         mem_store_snap,
     );
 
-    match TextPipeline::run(&mut ctx).await {
+    let Some(outcome) = run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut ctx)).await
+    else {
+        state.bus.append_diag(&format!(
+            "[dictation] op={op_id} cancelled during TextPipeline"
+        ));
+        return;
+    };
+    if token.is_cancelled() {
+        return;
+    }
+
+    match outcome {
         PipelineOutcome::EmptyOrFiller => {
             if finish_session {
-                let _ = state.bus.write_runtime(|rt| {
-                    rt.phase = AppPhase::Idle;
-                    rt.active_trigger_mode = None;
-                    rt.partial_text.clear();
+                state.dictation.operations.finish(token, || {
+                    let _ = state.bus.write_runtime(|rt| {
+                        rt.phase = AppPhase::Idle;
+                        rt.active_trigger_mode = None;
+                        rt.partial_text.clear();
+                    });
+                    state.bus.emit_snapshot(&app);
+                    state.bus.hide_overlay_for_op(&app, op_id);
                 });
-                state.bus.emit_snapshot(&app);
-                state.bus.hide_overlay(&app);
             }
         }
         PipelineOutcome::Completed {
@@ -1279,46 +1524,66 @@ async fn commit_quick_segment(
                 let text_to_commit = cleaned_text.clone();
                 let typed_draft = typed_in_dialog.clone();
                 let sleep_ms = if finish_session { 35 } else { 15 };
-                match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    tauri::async_runtime::spawn_blocking(
-                        move || -> Result<(&'static str, bool), String> {
-                            std::thread::sleep(Duration::from_millis(sleep_ms));
-                            if inline_override && !typed_draft.is_empty() {
-                                match platform::replace_inline_draft_with_final(
-                                    &typed_draft,
-                                    &text_to_commit,
-                                    initial_hwnd,
-                                    use_unicode,
-                                    delay_ms,
-                                ) {
-                                    Ok(method) => Ok((method, false)),
-                                    Err(_) => {
-                                        platform::copy_text_to_clipboard(&text_to_commit)?;
-                                        Ok(("光标变动 · 已复制到剪贴板", true))
+                let tok_for_inject = token.clone();
+                let Some(inject_res) = run_cancellable(
+                    token.cancel_receiver(),
+                    tokio::time::timeout(
+                        Duration::from_secs(8),
+                        tauri::async_runtime::spawn_blocking(
+                            move || -> Result<(&'static str, bool), String> {
+                                std::thread::sleep(Duration::from_millis(sleep_ms));
+                                if tok_for_inject.is_cancelled() {
+                                    return Err("operation cancelled".to_string());
+                                }
+                                if inline_override && !typed_draft.is_empty() {
+                                    match platform::replace_inline_draft_with_final(
+                                        &typed_draft,
+                                        &text_to_commit,
+                                        initial_hwnd,
+                                        use_unicode,
+                                        delay_ms,
+                                    ) {
+                                        Ok(method) => Ok((method, false)),
+                                        Err(_) => {
+                                            if tok_for_inject.is_cancelled() {
+                                                return Err("operation cancelled".to_string());
+                                            }
+                                            platform::copy_text_to_clipboard(&text_to_commit)?;
+                                            Ok(("光标变动 · 已复制到剪贴板", true))
+                                        }
+                                    }
+                                } else if !platform::has_editable_focus() {
+                                    platform::copy_text_to_clipboard(&text_to_commit)?;
+                                    Ok(("无输入框 · 已复制到剪贴板", true))
+                                } else {
+                                    match platform::inject_text_streaming(
+                                        &text_to_commit,
+                                        use_unicode,
+                                        delay_ms,
+                                    ) {
+                                        Ok(method) => Ok((method, false)),
+                                        Err(_) => {
+                                            if tok_for_inject.is_cancelled() {
+                                                return Err("operation cancelled".to_string());
+                                            }
+                                            platform::copy_text_to_clipboard(&text_to_commit)?;
+                                            Ok(("上屏受阻 · 已复制到剪贴板", true))
+                                        }
                                     }
                                 }
-                            } else if !platform::has_editable_focus() {
-                                platform::copy_text_to_clipboard(&text_to_commit)?;
-                                Ok(("无输入框 · 已复制到剪贴板", true))
-                            } else {
-                                match platform::inject_text_streaming(
-                                    &text_to_commit,
-                                    use_unicode,
-                                    delay_ms,
-                                ) {
-                                    Ok(method) => Ok((method, false)),
-                                    Err(_) => {
-                                        platform::copy_text_to_clipboard(&text_to_commit)?;
-                                        Ok(("上屏受阻 · 已复制到剪贴板", true))
-                                    }
-                                }
-                            }
-                        },
+                            },
+                        ),
                     ),
                 )
                 .await
-                {
+                else {
+                    state.bus.append_diag(&format!(
+                        "[dictation] op={op_id} cancelled before text delivery"
+                    ));
+                    return;
+                };
+
+                match inject_res {
                     Ok(Ok(Ok((method, is_fallback)))) => {
                         copied_fallback = is_fallback;
                         if snippet_used {
@@ -1333,9 +1598,10 @@ async fn commit_quick_segment(
                 }
             };
 
-            let updated_ctx = state
-                .dictation
-                .push_valid_context(&cleaned_text, initial_hwnd);
+            if token.is_cancelled() {
+                return;
+            }
+
             let cleaned_chars = cleaned_text.chars().count();
             let delivery_for_log = delivery.clone();
             let log_entry = ConversionLogEntry {
@@ -1353,48 +1619,65 @@ async fn commit_quick_segment(
                 .append_conversion_log(&app, log_scope, &log_entry, true)
                 .map(|(p, _)| p);
 
-            state.bus.append_diag(&format!(
-                "commit_quick_segment ok: total_ms={} llm_ms={:?} cleaned_chars={} delivery={}",
-                commit_started.elapsed().as_millis(),
-                duration_ms,
-                cleaned_chars,
-                delivery_for_log,
-            ));
+            let apply_completed = || {
+                let updated_ctx = state
+                    .dictation
+                    .push_valid_context(&cleaned_text, initial_hwnd);
 
-            let _ = state.bus.write_runtime(|rt| {
-                rt.polished_text = cleaned_text;
-                rt.last_duration_ms = duration_ms;
-                rt.last_error = local_fallback_notice;
-                rt.context_preview = updated_ctx;
-                if finish_session {
-                    rt.phase = AppPhase::Idle;
-                    rt.active_trigger_mode = None;
-                    rt.partial_text.clear();
-                }
-                if let Some(p) = log_path {
-                    rt.today_log_path = p;
-                }
-            });
+                state.bus.append_diag(&format!(
+                    "commit_quick_segment ok: total_ms={} llm_ms={:?} cleaned_chars={} delivery={}",
+                    commit_started.elapsed().as_millis(),
+                    duration_ms,
+                    cleaned_chars,
+                    delivery_for_log,
+                ));
 
-            if cleaned_was_empty && finish_session {
-                state.bus.emit_snapshot(&app);
-                state.bus.hide_overlay(&app);
-            } else if copied_fallback {
-                state.bus.schedule_overlay_toast_hide(
-                    &app,
-                    serde_json::json!({ "kind": "copied_to_clipboard" }),
-                    1800,
-                );
-                state.bus.emit_snapshot(&app);
-            } else if finish_session {
-                state.bus.schedule_overlay_toast_hide(
-                    &app,
-                    serde_json::json!({ "kind": "inserted_ok" }),
-                    950,
-                );
-                state.bus.emit_snapshot(&app);
+                let _ = state.bus.write_runtime(|rt| {
+                    rt.polished_text = cleaned_text;
+                    rt.last_duration_ms = duration_ms;
+                    rt.last_error = local_fallback_notice;
+                    rt.context_preview = updated_ctx;
+                    if finish_session {
+                        rt.phase = AppPhase::Idle;
+                        rt.active_trigger_mode = None;
+                        rt.partial_text.clear();
+                    }
+                    if let Some(p) = log_path {
+                        rt.today_log_path = p;
+                    }
+                });
+
+                if cleaned_was_empty && finish_session {
+                    state.bus.emit_snapshot(&app);
+                    state.bus.hide_overlay_for_op(&app, op_id);
+                } else if copied_fallback {
+                    state.bus.schedule_overlay_toast_hide_for_op(
+                        &app,
+                        serde_json::json!({ "kind": "copied_to_clipboard" }),
+                        1800,
+                        op_id,
+                    );
+                    state.bus.emit_snapshot(&app);
+                } else if finish_session {
+                    state.bus.schedule_overlay_toast_hide_for_op(
+                        &app,
+                        serde_json::json!({ "kind": "inserted_ok" }),
+                        950,
+                        op_id,
+                    );
+                    state.bus.emit_snapshot(&app);
+                } else {
+                    state.bus.emit_snapshot(&app);
+                }
+            };
+
+            if finish_session {
+                state.dictation.operations.finish(token, apply_completed);
             } else {
-                state.bus.emit_snapshot(&app);
+                state
+                    .dictation
+                    .operations
+                    .update_if_active(token, apply_completed);
             }
         }
         PipelineOutcome::Failed {
@@ -1403,6 +1686,9 @@ async fn commit_quick_segment(
             diag_notes,
             ..
         } => {
+            if token.is_cancelled() {
+                return;
+            }
             for note in diag_notes {
                 state.bus.append_diag(&note);
             }
@@ -1421,22 +1707,34 @@ async fn commit_quick_segment(
                 .repo
                 .append_conversion_log(&app, log_scope, &log_entry, false);
 
-            let _ = state.bus.write_runtime(|rt| {
-                rt.last_error = Some(error);
+            let apply_failed = || {
+                let _ = state.bus.write_runtime(|rt| {
+                    rt.last_error = Some(error);
+                    if finish_session {
+                        rt.phase = AppPhase::Idle;
+                        rt.active_trigger_mode = None;
+                        rt.partial_text.clear();
+                    }
+                });
                 if finish_session {
-                    rt.phase = AppPhase::Idle;
-                    rt.active_trigger_mode = None;
-                    rt.partial_text.clear();
+                    state.bus.schedule_overlay_toast_hide_for_op(
+                        &app,
+                        serde_json::json!({ "kind": "error", "message": err_for_toast }),
+                        1600,
+                        op_id,
+                    );
                 }
-            });
+                state.bus.emit_snapshot(&app);
+            };
+
             if finish_session {
-                state.bus.schedule_overlay_toast_hide(
-                    &app,
-                    serde_json::json!({ "kind": "error", "message": err_for_toast }),
-                    1600,
-                );
+                state.dictation.operations.finish(token, apply_failed);
+            } else {
+                state
+                    .dictation
+                    .operations
+                    .update_if_active(token, apply_failed);
             }
-            state.bus.emit_snapshot(&app);
         }
     }
 }
