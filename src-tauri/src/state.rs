@@ -113,8 +113,8 @@ impl RuntimeState {
 
 #[derive(Debug, Clone, Default)]
 pub struct TodayPlainBuffers {
-    pub local: (String, Vec<crate::vault::StoredLogEntry>),
-    pub cloud: (String, Vec<crate::vault::StoredLogEntry>),
+    pub local: (String, Vec<StoredLogEntry>),
+    pub cloud: (String, Vec<StoredLogEntry>),
 }
 
 pub struct AppState {
@@ -125,8 +125,8 @@ pub struct AppState {
     pub recorder: Mutex<Option<crate::audio::AudioRecorder>>,
     pub meeting_recorder: Mutex<Option<crate::meeting::MeetingRecorderHandle>>,
     pub meeting_processing: Arc<AtomicBool>,
-    pub llm_server: Mutex<Option<crate::llm_server::LlamaServerHandle>>,
-    pub whisper_server: Mutex<Option<crate::whisper_server::WhisperServerHandle>>,
+    pub llm_server: crate::infra::sidecar::SidecarSupervisor,
+    pub whisper_server: crate::infra::sidecar::SidecarSupervisor,
     pub asr_engine: Mutex<Option<Arc<crate::asr::StreamingAsrEngine>>>,
     pub asr_load_lock: Mutex<()>,
     pub asr_worker: Mutex<Option<std::thread::JoinHandle<WorkerFinish>>>,
@@ -172,8 +172,8 @@ impl AppState {
             recorder: Mutex::new(None),
             meeting_recorder: Mutex::new(None),
             meeting_processing: Arc::new(AtomicBool::new(false)),
-            llm_server: Mutex::new(None),
-            whisper_server: Mutex::new(None),
+            llm_server: crate::infra::sidecar::SidecarSupervisor::new(),
+            whisper_server: crate::infra::sidecar::SidecarSupervisor::new(),
             asr_engine: Mutex::new(None),
             asr_load_lock: Mutex::new(()),
             asr_worker: Mutex::new(None),
@@ -212,7 +212,7 @@ impl AppState {
         self.idle_cancel_notify.notify_waiters();
     }
 
-    pub fn record_today_entry(&self, scope: RecordScope, entry: crate::vault::StoredLogEntry) {
+    pub fn record_today_entry(&self, scope: RecordScope, entry: StoredLogEntry) {
         if let Ok(mut bufs) = self.today_plain_buffer.lock() {
             let slot = match scope {
                 RecordScope::Local => &mut bufs.local,
@@ -237,7 +237,7 @@ impl AppState {
         &self,
         scope: RecordScope,
         date: &str,
-    ) -> Vec<crate::vault::StoredLogEntry> {
+    ) -> Vec<StoredLogEntry> {
         self.today_plain_buffer
             .lock()
             .ok()

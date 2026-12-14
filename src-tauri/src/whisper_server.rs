@@ -1,16 +1,12 @@
 use crate::domain::{whisper_binary_name, AppConfig, WHISPER_TURBO_MODEL_FILENAME};
-use crate::infra::paths::{
-    ensure_executable_bit, ensure_macos_dylib_symlinks, resolve_workspace_or_exe_path,
-};
+pub use crate::infra::audio_capture::encode_wav_16k_mono_pcm16;
+use crate::infra::paths::resolve_workspace_or_exe_path;
+use crate::infra::sidecar::{resolve_bin_dir, SidecarLaunchSpec, SidecarProcess};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
 use std::time::Duration;
-
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WhisperStatus {
@@ -54,16 +50,7 @@ fn shared_whisper_client() -> Result<&'static reqwest::Client, String> {
 }
 
 pub fn parse_whisper_port(base_url: &str) -> u16 {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if let Some(after_scheme) = trimmed.split("://").nth(1) {
-        let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-        if let Some((_, port_str)) = host_port.rsplit_once(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                return port;
-            }
-        }
-    }
-    18082
+    crate::infra::sidecar::parse_port_from_url(base_url, 18082)
 }
 
 pub fn resolve_whisper_root(cfg: &AppConfig) -> PathBuf {
@@ -120,14 +107,6 @@ pub fn build_whisper_server_args(
         args.push("-fa".to_string());
     }
     args
-}
-
-fn log_indicates_unsupported_whisper_flag(log_text: &str) -> bool {
-    let lower = log_text.to_ascii_lowercase();
-    lower.contains("unknown argument")
-        || lower.contains("invalid argument")
-        || lower.contains("unrecognized")
-        || lower.contains("error: unknown")
 }
 
 fn strip_verbatim_prefix(p: &Path) -> PathBuf {
@@ -189,141 +168,57 @@ pub fn make_whisper_cli_model_arg(bin_dir: &Path, model_path: &Path) -> String {
     target.to_string_lossy().into_owned()
 }
 
-pub struct WhisperServerHandle {
-    child: Child,
-}
+#[allow(dead_code)]
+pub type WhisperServerHandle = SidecarProcess;
 
-impl WhisperServerHandle {
-    pub fn spawn(
-        binary_path: &Path,
-        model_path: &Path,
-        base_url: &str,
-        use_gpu: bool,
-    ) -> Result<Self, String> {
-        if !binary_path.is_file() {
-            return Err(format!(
-                "未找到 whisper-server 可执行文件: {}",
-                binary_path.display()
-            ));
-        }
-        if !model_path.is_file() {
-            return Err(format!(
-                "未找到 Whisper 模型文件: {}",
-                model_path.display()
-            ));
-        }
-
-        let bin_dir = binary_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        ensure_macos_dylib_symlinks(&bin_dir);
-        ensure_executable_bit(binary_path);
-
-        let model_arg = PathBuf::from(make_whisper_cli_model_arg(&bin_dir, model_path));
-        let port = parse_whisper_port(base_url);
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(6)
-            .clamp(4, 8);
-        let log_path = bin_dir.join("whisper-server.log");
-
-        let profiles = [true, false];
-        for (idx, &enable_fa) in profiles.iter().enumerate() {
-            let args = build_whisper_server_args(&model_arg, port, use_gpu, threads, enable_fa);
-            let stdout_file = std::fs::File::create(&log_path).ok();
-            let stderr_stdio = stdout_file
-                .as_ref()
-                .and_then(|f| f.try_clone().ok())
-                .map(Stdio::from)
-                .unwrap_or_else(Stdio::null);
-            let stdout_stdio = stdout_file.map(Stdio::from).unwrap_or_else(Stdio::null);
-
-            let mut cmd = Command::new(binary_path);
-            cmd.args(&args)
-                .current_dir(&bin_dir)
-                .stdin(Stdio::null())
-                .stdout(stdout_stdio)
-                .stderr(stderr_stdio);
-
-            #[cfg(target_os = "windows")]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-
-            let mut child = cmd.spawn().map_err(|e| {
-                format!("启动 whisper-server 失败 ({}): {e}", binary_path.display())
-            })?;
-
-            std::thread::sleep(Duration::from_millis(350));
-            if let Ok(Some(status)) = child.try_wait() {
-                let log_tail = std::fs::read_to_string(&log_path)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-                if idx + 1 < profiles.len()
-                    && log_tail
-                        .as_deref()
-                        .is_some_and(log_indicates_unsupported_whisper_flag)
-                {
-                    continue;
-                }
-                return Err(match log_tail {
-                    Some(tail) => format!("whisper-server 启动后立即退出 ({status}): {tail}"),
-                    None => format!("whisper-server 启动后立即退出 ({status})，请检查显卡驱动或模型文件"),
-                });
-            }
-
-            return Ok(Self { child });
-        }
-
-        Err("whisper-server 启动失败：所有启动参数组合均已退出".to_string())
+pub fn spawn_whisper_sidecar(
+    binary_path: &Path,
+    model_path: &Path,
+    base_url: &str,
+    use_gpu: bool,
+) -> Result<SidecarProcess, String> {
+    if !binary_path.is_file() {
+        return Err(format!(
+            "未找到 whisper-server 可执行文件: {}",
+            binary_path.display()
+        ));
+    }
+    if !model_path.is_file() {
+        return Err(format!(
+            "未找到 Whisper 模型文件: {}",
+            model_path.display()
+        ));
     }
 
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
+    let bin_dir = resolve_bin_dir(binary_path);
+    let model_arg = PathBuf::from(make_whisper_cli_model_arg(&bin_dir, model_path));
+    let port = parse_whisper_port(base_url);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(6)
+        .clamp(4, 8);
+    let log_path = bin_dir.join("whisper-server.log");
 
-    pub fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+    let specs: Vec<SidecarLaunchSpec> = [true, false]
+        .into_iter()
+        .map(|enable_fa| SidecarLaunchSpec {
+            label: "whisper-server".to_string(),
+            binary: binary_path.to_path_buf(),
+            working_dir: Some(bin_dir.clone()),
+            args: build_whisper_server_args(&model_arg, port, use_gpu, threads, enable_fa),
+            log_path: log_path.clone(),
+            merge_stdout_to_log: true,
+            startup_grace: Duration::from_millis(350),
+            fallback_log_patterns: Vec::new(),
+            macos_dyld_dir: Some(bin_dir.clone()),
+        })
+        .collect();
 
-impl Drop for WhisperServerHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// Encodes normalized mono 16kHz f32 audio into a standard 44-byte RIFF/WAVE PCM16 buffer.
-pub fn encode_wav_16k_mono_pcm16(samples: &[f32]) -> Vec<u8> {
-    let data_bytes = (samples.len() * 2) as u32;
-    let riff_size = 36u32.saturating_add(data_bytes);
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
-
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&riff_size.to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // AudioFormat = 1 (PCM)
-    out.extend_from_slice(&1u16.to_le_bytes()); // NumChannels = 1 (mono)
-    out.extend_from_slice(&16_000u32.to_le_bytes()); // SampleRate = 16000
-    out.extend_from_slice(&32_000u32.to_le_bytes()); // ByteRate = 16000 * 1 * 2
-    out.extend_from_slice(&2u16.to_le_bytes()); // BlockAlign = 2
-    out.extend_from_slice(&16u16.to_le_bytes()); // BitsPerSample = 16
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_bytes.to_le_bytes());
-
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        let q = (clamped * 32767.0).round() as i16;
-        out.extend_from_slice(&q.to_le_bytes());
-    }
-
-    out
+    SidecarProcess::spawn_profiles(
+        &specs,
+        "whisper-server 启动失败：所有启动参数组合均已退出",
+        Some("请检查显卡驱动或模型文件"),
+    )
 }
 
 pub fn map_whisper_language(asr_lang: &str) -> &'static str {

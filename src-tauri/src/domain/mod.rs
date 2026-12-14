@@ -559,6 +559,44 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ConversionLogEntry {
+    pub mode_label: String,
+    pub template_label: String,
+    pub model: String,
+    pub duration_ms: Option<u64>,
+    pub raw_text: String,
+    pub polished_text: String,
+    pub delivery_status: String,
+    pub app_context: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredLogEntry {
+    pub id: String,
+    pub date: String,
+    pub time: String,
+    pub mode_label: String,
+    pub template_label: String,
+    pub model: String,
+    pub duration_ms: Option<u64>,
+    pub raw_text: String,
+    pub polished_text: String,
+    pub delivery_status: String,
+    #[serde(default)]
+    pub app_context: String,
+    #[serde(default)]
+    pub edited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultStatus {
+    pub initialized: bool,
+    pub unlocked: bool,
+    pub locked_out_sec: u64,
+    pub failed_attempts: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DraftSegment {
     pub seq: usize,

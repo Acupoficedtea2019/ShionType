@@ -1,26 +1,11 @@
 use crate::domain::LlmBackend;
-use crate::infra::paths::{
-    ensure_executable_bit, ensure_macos_dylib_symlinks, find_geniex_binary,
-    resolve_workspace_or_exe_path,
-};
+use crate::infra::paths::{find_geniex_binary, resolve_workspace_or_exe_path};
+use crate::infra::sidecar::{resolve_bin_dir, SidecarLaunchSpec, SidecarProcess};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
 pub fn parse_port_from_url(base_url: &str) -> u16 {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if let Some(after_scheme) = trimmed.split("://").nth(1) {
-        let host_port = after_scheme.split('/').next().unwrap_or(after_scheme);
-        if let Some((_, port_str)) = host_port.rsplit_once(':') {
-            if let Ok(port) = port_str.parse::<u16>() {
-                return port;
-            }
-        }
-    }
-    18080
+    crate::infra::sidecar::parse_port_from_url(base_url, 18080)
 }
 
 pub fn build_llama_server_args(
@@ -103,202 +88,116 @@ pub fn build_llama_server_args(
     args
 }
 
-fn log_indicates_unsupported_flag(log_text: &str) -> bool {
-    let lower = log_text.to_ascii_lowercase();
-    lower.contains("invalid argument")
-        || lower.contains("unknown argument")
-        || lower.contains("unrecognized")
-        || lower.contains("error while handling argument")
-        || lower.contains("--spec-")
-        || lower.contains("--cache-reuse")
-        || lower.contains("--flash-attn")
+#[allow(dead_code)]
+pub type LlamaServerHandle = SidecarProcess;
+
+fn spawn_geniex_sidecar(binary_raw: &str) -> Result<SidecarProcess, String> {
+    let cand = resolve_workspace_or_exe_path(binary_raw);
+    let geniex_path = if cand.is_file() {
+        cand
+    } else if let Some(found) = find_geniex_binary() {
+        found
+    } else {
+        return Err(
+            "未找到高通 GenieX 可执行文件 (geniex.exe)，请在安装向导中重新安装或配置 GenieX"
+                .to_string(),
+        );
+    };
+
+    let log_dir = geniex_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let spec = SidecarLaunchSpec {
+        label: "GenieX NPU 服务".to_string(),
+        binary: geniex_path,
+        working_dir: None,
+        args: vec!["serve".to_string()],
+        log_path: log_dir.join("geniex-server.log"),
+        merge_stdout_to_log: false,
+        startup_grace: Duration::from_millis(300),
+        fallback_log_patterns: Vec::new(),
+        macos_dyld_dir: None,
+    };
+    SidecarProcess::spawn_profiles(
+        &[spec],
+        "GenieX NPU 服务启动失败",
+        Some("请检查是否已导入 Qwen3-4B QNN 模型"),
+    )
 }
 
-pub struct LlamaServerHandle {
-    child: Child,
-}
-
-impl LlamaServerHandle {
-    fn spawn_geniex(binary_raw: &str) -> Result<Self, String> {
-        let cand = resolve_workspace_or_exe_path(binary_raw);
-        let geniex_path = if cand.is_file() {
-            cand
-        } else if let Some(found) = find_geniex_binary() {
-            found
-        } else {
-            return Err("未找到高通 GenieX 可执行文件 (geniex.exe)，请在安装向导中重新安装或配置 GenieX".to_string());
-        };
-
-        let log_dir = geniex_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        let log_path = log_dir.join("geniex-server.log");
-        let stderr_stdio = std::fs::File::create(&log_path)
-            .map(Stdio::from)
-            .unwrap_or_else(|_| Stdio::null());
-
-        let mut cmd = Command::new(&geniex_path);
-        cmd.arg("serve")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr_stdio);
-
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("启动 GenieX NPU 服务失败 ({}): {e}", geniex_path.display()))?;
-
-        std::thread::sleep(Duration::from_millis(300));
-        if let Ok(Some(status)) = child.try_wait() {
-            let log_tail = std::fs::read_to_string(&log_path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            return Err(match log_tail {
-                Some(tail) => format!("GenieX NPU 服务启动后立即退出 ({status}): {tail}"),
-                None => format!("GenieX NPU 服务启动后立即退出 ({status})，请检查是否已导入 Qwen3-4B QNN 模型"),
-            });
-        }
-
-        Ok(Self { child })
+pub fn spawn_llm_sidecar(
+    binary_raw: &str,
+    model_raw: &str,
+    base_url: &str,
+    backend: LlmBackend,
+) -> Result<SidecarProcess, String> {
+    if backend == LlmBackend::QnnNpu {
+        return spawn_geniex_sidecar(binary_raw);
     }
 
-    pub fn spawn(
-        binary_raw: &str,
-        model_raw: &str,
-        base_url: &str,
-        backend: LlmBackend,
-    ) -> Result<Self, String> {
-        if backend == LlmBackend::QnnNpu {
-            return Self::spawn_geniex(binary_raw);
-        }
+    let binary_path = resolve_workspace_or_exe_path(binary_raw);
+    let model_path = resolve_workspace_or_exe_path(model_raw);
 
-        let binary_path = resolve_workspace_or_exe_path(binary_raw);
-        let model_path = resolve_workspace_or_exe_path(model_raw);
-
-        if !binary_path.is_file() {
-            return Err(format!(
-                "未找到 llama-server 可执行文件: {}",
-                binary_path.display()
-            ));
-        }
-        if !model_path.is_file() {
-            return Err(format!(
-                "未找到本地 GGUF 模型文件: {}",
-                model_path.display()
-            ));
-        }
-
-        let port = parse_port_from_url(base_url);
-        let bin_dir = binary_path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| std::path::PathBuf::from("."));
-
-        ensure_macos_dylib_symlinks(&bin_dir);
-        ensure_executable_bit(&binary_path);
-
-        let max_threads = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-            10
-        } else {
-            12
-        };
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(8)
-            .clamp(4, max_threads);
-
-        let log_path = bin_dir.join("llama-server.log");
-        let profiles = [(true, true), (false, true), (false, false)];
-
-        for (idx, &(enable_speculative, enable_advanced_kv)) in profiles.iter().enumerate() {
-            let args = build_llama_server_args(
-                &model_path,
-                port,
-                backend,
-                threads,
-                enable_speculative,
-                enable_advanced_kv,
-            );
-
-            let stderr_stdio = std::fs::File::create(&log_path)
-                .map(Stdio::from)
-                .unwrap_or_else(|_| Stdio::null());
-
-            let mut cmd = Command::new(&binary_path);
-            cmd.current_dir(&bin_dir)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(stderr_stdio);
-
-            #[cfg(target_os = "macos")]
-            {
-                cmd.env("DYLD_LIBRARY_PATH", &bin_dir);
-            }
-
-            #[cfg(target_os = "windows")]
-            {
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("启动 llama-server 失败 ({}): {e}", binary_path.display()))?;
-
-            // Catch immediate crash (e.g., unsupported flag, missing dylib, or CUDA DLL).
-            std::thread::sleep(Duration::from_millis(250));
-            let Some(status) = child.try_wait().ok().flatten() else {
-                return Ok(Self { child });
-            };
-
-            let raw_log = std::fs::read_to_string(&log_path).unwrap_or_default();
-            if idx + 1 < profiles.len() && log_indicates_unsupported_flag(&raw_log) {
-                continue;
-            }
-
-            let trimmed = raw_log.trim();
-            let chars: Vec<char> = trimmed.chars().collect();
-            let tail = if chars.len() > 400 {
-                chars[chars.len() - 400..].iter().collect::<String>()
-            } else {
-                trimmed.to_string()
-            };
-            return if tail.is_empty() {
-                Err(format!("llama-server 启动后立即退出，退出码: {status}"))
-            } else {
-                Err(format!(
-                    "llama-server 启动后立即退出，退出码: {status}\n详情: {tail}"
-                ))
-            };
-        }
-
-        Err("llama-server 启动失败".to_string())
+    if !binary_path.is_file() {
+        return Err(format!(
+            "未找到 llama-server 可执行文件: {}",
+            binary_path.display()
+        ));
+    }
+    if !model_path.is_file() {
+        return Err(format!(
+            "未找到本地 GGUF 模型文件: {}",
+            model_path.display()
+        ));
     }
 
-    pub fn is_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-    }
+    let port = parse_port_from_url(base_url);
+    let bin_dir = resolve_bin_dir(&binary_path);
 
-    pub fn stop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
+    let max_threads = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        10
+    } else {
+        12
+    };
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(4, max_threads);
 
-impl Drop for LlamaServerHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
+    let log_path = bin_dir.join("llama-server.log");
+    let profiles = [(true, true), (false, true), (false, false)];
+    let fallback_patterns = vec![
+        "--spec-".to_string(),
+        "--cache-reuse".to_string(),
+        "--flash-attn".to_string(),
+    ];
+
+    let specs: Vec<SidecarLaunchSpec> = profiles
+        .iter()
+        .map(
+            |&(enable_speculative, enable_advanced_kv)| SidecarLaunchSpec {
+                label: "llama-server".to_string(),
+                binary: binary_path.clone(),
+                working_dir: Some(bin_dir.clone()),
+                args: build_llama_server_args(
+                    &model_path,
+                    port,
+                    backend,
+                    threads,
+                    enable_speculative,
+                    enable_advanced_kv,
+                ),
+                log_path: log_path.clone(),
+                merge_stdout_to_log: false,
+                startup_grace: Duration::from_millis(250),
+                fallback_log_patterns: fallback_patterns.clone(),
+                macos_dyld_dir: Some(bin_dir.clone()),
+            },
+        )
+        .collect();
+
+    SidecarProcess::spawn_profiles(&specs, "llama-server 启动失败", None)
 }
 
 #[cfg(test)]

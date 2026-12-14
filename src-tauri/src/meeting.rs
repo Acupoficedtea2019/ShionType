@@ -1,156 +1,29 @@
 use crate::asr::StreamingAsrEngine;
-use crate::audio::mix_interleaved_f32_to_16k_mono;
 use crate::domain::{DownloadMirror, MeetingMode, MeetingRecord, MeetingUtterance, RecordScope};
+use crate::infra::audio_capture::{
+    AudioCapture, CaptureSource, TARGET_SAMPLE_RATE as SAMPLE_RATE_16K,
+};
+pub use crate::infra::audio_capture::{StreamingWavWriter, read_wav_16k_f32};
+use crate::infra::assets::{AssetManager, MirrorConfig};
 use crate::infra::paths::resolve_workspace_or_exe_path;
-use crate::installer;
 use crate::llm;
 use chrono::Local;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
 use serde::{Deserialize, Serialize};
 use sherpa_onnx::{
     OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig, SileroVadModelConfig,
     VadModelConfig, VoiceActivityDetector,
 };
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
-const SAMPLE_RATE_16K: u32 = 16_000;
 const VAD_WINDOW_SAMPLES: usize = 512;
-
-pub const DIAR_SEG_ARCHIVE_NAME: &str = "sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
-pub const DIAR_SEG_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2";
-pub const DIAR_SEG_MB: f64 = 6.6;
-
-pub const DIAR_EMB_FILENAME: &str = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
-pub const DIAR_EMB_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
-pub const DIAR_EMB_MB: f64 = 27.0;
-
-pub struct StreamingWavWriter {
-    writer: BufWriter<File>,
-    data_bytes: u32,
-    finalized: bool,
-}
-
-impl StreamingWavWriter {
-    pub fn create(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建录音目录失败: {e}"))?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .read(true)
-            .open(path)
-            .map_err(|e| format!("创建 WAV 文件失败 ({}): {e}", path.display()))?;
-        let mut writer = BufWriter::new(file);
-        write_wav_header(&mut writer, 0).map_err(|e| format!("写入 WAV 头失败: {e}"))?;
-        Ok(Self {
-            writer,
-            data_bytes: 0,
-            finalized: false,
-        })
-    }
-
-    pub fn write_f32_samples(&mut self, samples: &[f32]) -> Result<(), String> {
-        if samples.is_empty() || self.finalized {
-            return Ok(());
-        }
-        let mut bytes = Vec::with_capacity(samples.len() * 2);
-        for &s in samples {
-            let clamped = s.clamp(-1.0, 1.0);
-            let pcm = (clamped * i16::MAX as f32).round() as i16;
-            bytes.extend_from_slice(&pcm.to_le_bytes());
-        }
-        self.writer
-            .write_all(&bytes)
-            .map_err(|e| format!("写入 WAV 数据失败: {e}"))?;
-        self.data_bytes = self.data_bytes.saturating_add(bytes.len() as u32);
-        Ok(())
-    }
-
-    pub fn finalize(&mut self) -> Result<(), String> {
-        if self.finalized {
-            return Ok(());
-        }
-        self.writer.flush().map_err(|e| format!("刷新 WAV 缓冲失败: {e}"))?;
-        let file = self.writer.get_mut();
-        let riff_size = 36_u32.saturating_add(self.data_bytes);
-        file.seek(SeekFrom::Start(4))
-            .and_then(|_| file.write_all(&riff_size.to_le_bytes()))
-            .and_then(|_| file.seek(SeekFrom::Start(40)))
-            .and_then(|_| file.write_all(&self.data_bytes.to_le_bytes()))
-            .and_then(|_| file.flush())
-            .map_err(|e| format!("更新 WAV 长度头失败: {e}"))?;
-        self.finalized = true;
-        Ok(())
-    }
-}
-
-impl Drop for StreamingWavWriter {
-    fn drop(&mut self) {
-        let _ = self.finalize();
-    }
-}
-
-fn write_wav_header<W: Write>(w: &mut W, data_bytes: u32) -> std::io::Result<()> {
-    let riff_size = 36_u32.saturating_add(data_bytes);
-    let byte_rate = SAMPLE_RATE_16K * 2;
-    w.write_all(b"RIFF")?;
-    w.write_all(&riff_size.to_le_bytes())?;
-    w.write_all(b"WAVE")?;
-    w.write_all(b"fmt ")?;
-    w.write_all(&16_u32.to_le_bytes())?; // PCM fmt chunk size
-    w.write_all(&1_u16.to_le_bytes())?; // PCM format
-    w.write_all(&1_u16.to_le_bytes())?; // Mono
-    w.write_all(&SAMPLE_RATE_16K.to_le_bytes())?;
-    w.write_all(&byte_rate.to_le_bytes())?;
-    w.write_all(&2_u16.to_le_bytes())?; // Block align
-    w.write_all(&16_u16.to_le_bytes())?; // Bits per sample
-    w.write_all(b"data")?;
-    w.write_all(&data_bytes.to_le_bytes())?;
-    Ok(())
-}
-
-pub fn read_wav_16k_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let mut file = File::open(path).map_err(|e| format!("读取 WAV 失败 ({}): {e}", path.display()))?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|e| format!("读取 WAV 内容失败: {e}"))?;
-    if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
-        return Err(format!("无效的 WAV 文件格式: {}", path.display()));
-    }
-
-    let mut pos = 12_usize;
-    while pos + 8 <= raw.len() {
-        let chunk_id = &raw[pos..pos + 4];
-        let chunk_len =
-            u32::from_le_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]]) as usize;
-        let data_start = pos + 8;
-        if chunk_id == b"data" {
-            let data_end = data_start.saturating_add(chunk_len).min(raw.len());
-            let slice = &raw[data_start..data_end];
-            let mut out = Vec::with_capacity(slice.len() / 2);
-            for pair in slice.chunks_exact(2) {
-                let pcm = i16::from_le_bytes([pair[0], pair[1]]);
-                out.push(pcm as f32 / i16::MAX as f32);
-            }
-            return Ok(out);
-        }
-        pos = data_start.saturating_add(chunk_len + (chunk_len % 2));
-    }
-
-    Err(format!("WAV 中缺少 data 块: {}", path.display()))
-}
 
 pub struct MeetingStopInfo {
     pub mode: MeetingMode,
@@ -166,10 +39,11 @@ pub struct MeetingRecorderHandle {
     mic_wav: PathBuf,
     sys_wav: Option<PathBuf>,
     started_at: Instant,
-    mic_stop_tx: Sender<()>,
-    mic_join: Option<JoinHandle<usize>>,
-    sys_stop_tx: Option<Sender<()>>,
-    sys_join: Option<JoinHandle<usize>>,
+    mic_capture: Option<AudioCapture>,
+    mic_writer: Arc<Mutex<StreamingWavWriter>>,
+    sys_capture: Option<AudioCapture>,
+    sys_writer: Option<Arc<Mutex<StreamingWavWriter>>>,
+    preview_tx: Arc<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>>,
     preview_join: Option<JoinHandle<()>>,
 }
 
@@ -183,268 +57,46 @@ struct MeetingPreviewPayload {
     preview: String,
 }
 
-fn spawn_wav_capture_thread(
+fn spawn_wav_capture(
     app: Option<AppHandle>,
-    wav_path: PathBuf,
-    preferred_mic: Option<String>,
-    is_loopback: bool,
-    preview_tx: Option<mpsc::SyncSender<Vec<f32>>>,
-) -> Result<(Sender<()>, JoinHandle<usize>), String> {
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
-    let started_at = Instant::now();
+    wav_path: &Path,
+    source: CaptureSource,
+    preview_tx: Option<Arc<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>>>,
+) -> Result<(AudioCapture, Arc<Mutex<StreamingWavWriter>>), String> {
+    let wav_writer = Arc::new(Mutex::new(StreamingWavWriter::create(wav_path)?));
+    let writer_ref = Arc::clone(&wav_writer);
+    let mut last_tick_sec = 0_u64;
 
-    let join = thread::spawn(move || {
-        let host = cpal::default_host();
-        let (device, supported) = if is_loopback {
-            #[cfg(target_os = "macos")]
-            {
-                let virtual_loopback = host.input_devices().ok().and_then(|mut list| {
-                    list.find(|d| {
-                        d.name().ok().is_some_and(|n| {
-                            let lower = n.to_ascii_lowercase();
-                            lower.contains("blackhole")
-                                || lower.contains("loopback")
-                                || lower.contains("soundflower")
-                                || lower.contains("aggregate")
-                        })
-                    })
-                });
-                let Some(lb_dev) = virtual_loopback else {
-                    let _ = ready_tx.send(Err(
-                        "macOS 线上双轨内录需先安装虚拟声卡（如 BlackHole 2ch）并设为多输出设备，或改用「线下单麦」模式。".to_string(),
-                    ));
-                    return 0;
-                };
-                let cfg = match lb_dev.default_input_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("读取 macOS 虚拟内录设备配置失败: {e}")));
-                        return 0;
-                    }
-                };
-                (lb_dev, cfg)
+    let capture = AudioCapture::spawn(
+        source,
+        Duration::from_millis(120),
+        Duration::from_secs(4),
+        move |mono_16k| {
+            if let Ok(mut w) = writer_ref.lock() {
+                let _ = w.write_f32_samples(&mono_16k);
             }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let Some(out_dev) = host.default_output_device() else {
-                    let _ = ready_tx.send(Err("未检测到系统默认音频输出设备（无法开启内录）".to_string()));
-                    return 0;
-                };
-                let cfg = match out_dev.default_output_config() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(format!("读取系统音频输出配置失败: {e}")));
-                        return 0;
-                    }
-                };
-                (out_dev, cfg)
-            }
-        } else {
-            let default_dev = host.default_input_device();
-            let default_name = default_dev.as_ref().and_then(|d| d.name().ok());
-            let wants_default = match preferred_mic.as_deref().map(str::trim) {
-                None | Some("") => true,
-                Some(wanted) => default_name.as_deref() == Some(wanted),
-            };
-            let preferred = if !wants_default {
-                preferred_mic.as_ref().and_then(|wanted| {
-                    host.input_devices()
-                        .ok()
-                        .and_then(|mut list| list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
-                })
-            } else {
-                None
-            };
-            let Some(in_dev) = preferred.or(default_dev) else {
-                let _ = ready_tx.send(Err("未检测到可用麦克风输入设备".to_string()));
-                return 0;
-            };
-            let cfg = match in_dev.default_input_config() {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(format!("获取默认麦克风配置失败: {e}")));
-                    return 0;
-                }
-            };
-            (in_dev, cfg)
-        };
-
-        let wav_writer = match StreamingWavWriter::create(&wav_path) {
-            Ok(w) => Arc::new(Mutex::new(w)),
-            Err(e) => {
-                let _ = ready_tx.send(Err(e));
-                return 0;
-            }
-        };
-
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-        let channels = config.channels.max(1) as usize;
-        let src_rate = config.sample_rate.0.max(1);
-        let written_samples = Arc::new(AtomicUsize::new(0));
-        let peak_meter = Arc::new(Mutex::new(0.0_f32));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let preview_tx_shared = Arc::new(Mutex::new(preview_tx));
-
-        let writer_ref = Arc::clone(&wav_writer);
-        let written_ref = Arc::clone(&written_samples);
-        let peak_ref = Arc::clone(&peak_meter);
-        let stopped_ref = Arc::clone(&stopped);
-        let preview_tx_ref = Arc::clone(&preview_tx_shared);
-
-        let handle_chunk = move |samples: &[f32]| {
-            if stopped_ref.load(Ordering::Acquire) {
-                return;
-            }
-            let (mono_16k, rms) = mix_interleaved_f32_to_16k_mono(samples, channels, src_rate);
-            if !mono_16k.is_empty() {
-                if let Ok(mut w) = writer_ref.lock() {
-                    let _ = w.write_f32_samples(&mono_16k);
-                }
-                written_ref.fetch_add(mono_16k.len(), Ordering::Relaxed);
-                if let Ok(guard) = preview_tx_ref.try_lock() {
+            if let Some(ref preview_shared) = preview_tx {
+                if let Ok(guard) = preview_shared.try_lock() {
                     if let Some(ref ptx) = *guard {
                         let _ = ptx.try_send(mono_16k);
                     }
                 }
             }
-            if let Ok(mut p) = peak_ref.lock() {
-                if rms > *p {
-                    *p = rms;
+        },
+        move |level, elapsed_dur| {
+            if let Some(ref app_handle) = app {
+                let _ = app_handle.emit("audio-level", level);
+                let elapsed = elapsed_dur.as_secs();
+                if elapsed != last_tick_sec {
+                    last_tick_sec = elapsed;
+                    let _ = app_handle
+                        .emit("meeting-tick", MeetingTickPayload { elapsed_sec: elapsed });
                 }
             }
-        };
+        },
+    )?;
 
-        let stream_res = match sample_format {
-            SampleFormat::F32 => {
-                let cb = handle_chunk;
-                device.build_input_stream(
-                    &config,
-                    move |data: &[f32], _| cb(data),
-                    |err| eprintln!("meeting audio stream error: {err}"),
-                    None,
-                )
-            }
-            SampleFormat::I16 => {
-                let cb = handle_chunk;
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i16], _| {
-                        let buf: Vec<f32> =
-                            data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                        cb(&buf);
-                    },
-                    |err| eprintln!("meeting audio stream error: {err}"),
-                    None,
-                )
-            }
-            SampleFormat::I32 => {
-                let cb = handle_chunk;
-                device.build_input_stream(
-                    &config,
-                    move |data: &[i32], _| {
-                        let buf: Vec<f32> =
-                            data.iter().map(|&s| s as f32 / i32::MAX as f32).collect();
-                        cb(&buf);
-                    },
-                    |err| eprintln!("meeting audio stream error: {err}"),
-                    None,
-                )
-            }
-            SampleFormat::U16 => {
-                let cb = handle_chunk;
-                device.build_input_stream(
-                    &config,
-                    move |data: &[u16], _| {
-                        let buf: Vec<f32> = data
-                            .iter()
-                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                            .collect();
-                        cb(&buf);
-                    },
-                    |err| eprintln!("meeting audio stream error: {err}"),
-                    None,
-                )
-            }
-            _other => Err(cpal::BuildStreamError::StreamConfigNotSupported),
-        };
-
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(e) => {
-                stopped.store(true, Ordering::SeqCst);
-                if let Ok(mut guard) = preview_tx_shared.lock() {
-                    *guard = None;
-                }
-                let label = if is_loopback {
-                    "打开系统声音内录流失败"
-                } else {
-                    "打开会议麦克风流失败"
-                };
-                let _ = ready_tx.send(Err(format!("{label}: {e}")));
-                return 0;
-            }
-        };
-
-        if let Err(e) = stream.play() {
-            stopped.store(true, Ordering::SeqCst);
-            if let Ok(mut guard) = preview_tx_shared.lock() {
-                *guard = None;
-            }
-            let _ = ready_tx.send(Err(format!("启动会议录音流失败: {e}")));
-            return 0;
-        }
-
-        let _ = ready_tx.send(Ok(()));
-
-        let mut last_tick_sec = 0_u64;
-        loop {
-            match stop_rx.recv_timeout(Duration::from_millis(120)) {
-                Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(ref app_handle) = app {
-                        let level = peak_meter
-                            .lock()
-                            .map(|mut p| {
-                                let v = *p;
-                                *p = 0.0;
-                                v
-                            })
-                            .unwrap_or(0.0);
-                        let _ = app_handle.emit("audio-level", level);
-
-                        let elapsed = started_at.elapsed().as_secs();
-                        if elapsed != last_tick_sec {
-                            last_tick_sec = elapsed;
-                            let _ = app_handle
-                                .emit("meeting-tick", MeetingTickPayload { elapsed_sec: elapsed });
-                        }
-                    }
-                }
-            }
-        }
-
-        stopped.store(true, Ordering::SeqCst);
-        let _ = stream.pause();
-        if let Ok(mut guard) = preview_tx_shared.lock() {
-            *guard = None;
-        }
-        drop(stream);
-        if let Ok(mut w) = wav_writer.lock() {
-            let _ = w.finalize();
-        }
-        written_samples.load(Ordering::Relaxed)
-    });
-
-    match ready_rx.recv_timeout(Duration::from_secs(4)) {
-        Ok(Ok(())) => Ok((stop_tx, join)),
-        Ok(Err(e)) => {
-            let _ = join.join();
-            Err(e)
-        }
-        Err(_) => Err("等待会议音频流初始化超时".to_string()),
-    }
+    Ok((capture, wav_writer))
 }
 
 impl MeetingRecorderHandle {
@@ -494,18 +146,30 @@ impl MeetingRecorderHandle {
         } else {
             (None, None)
         };
+        let preview_tx_shared = Arc::new(Mutex::new(preview_tx));
 
         let mic_wav = session_dir.join("mic.wav");
-        let (mic_stop_tx, mic_join) =
-            spawn_wav_capture_thread(Some(app), mic_wav.clone(), preferred_mic, false, preview_tx)?;
+        let (mic_capture, mic_writer) = spawn_wav_capture(
+            Some(app),
+            &mic_wav,
+            CaptureSource::Microphone {
+                preferred: preferred_mic,
+            },
+            Some(Arc::clone(&preview_tx_shared)),
+        )?;
 
-        let (sys_wav, sys_stop_tx, sys_join) = if mode == MeetingMode::OnlineDual {
+        let (sys_wav, sys_capture, sys_writer) = if mode == MeetingMode::OnlineDual {
             let sys_path = session_dir.join("sys.wav");
-            match spawn_wav_capture_thread(None, sys_path.clone(), None, true, None) {
-                Ok((tx, jh)) => (Some(sys_path), Some(tx), Some(jh)),
+            match spawn_wav_capture(None, &sys_path, CaptureSource::SystemLoopback, None) {
+                Ok((cap, writer)) => (Some(sys_path), Some(cap), Some(writer)),
                 Err(e) => {
-                    let _ = mic_stop_tx.send(());
-                    let _ = mic_join.join();
+                    if let Ok(mut guard) = preview_tx_shared.lock() {
+                        *guard = None;
+                    }
+                    mic_capture.stop();
+                    if let Ok(mut w) = mic_writer.lock() {
+                        let _ = w.finalize();
+                    }
                     if let Some(pjh) = preview_join {
                         let _ = pjh.join();
                     }
@@ -522,24 +186,32 @@ impl MeetingRecorderHandle {
             mic_wav,
             sys_wav,
             started_at: Instant::now(),
-            mic_stop_tx,
-            mic_join: Some(mic_join),
-            sys_stop_tx,
-            sys_join,
+            mic_capture: Some(mic_capture),
+            mic_writer,
+            sys_capture,
+            sys_writer,
+            preview_tx: preview_tx_shared,
             preview_join,
         })
     }
 
     pub fn stop(mut self) -> MeetingStopInfo {
-        let _ = self.mic_stop_tx.send(());
-        if let Some(ref tx) = self.sys_stop_tx {
-            let _ = tx.send(());
+        if let Ok(mut guard) = self.preview_tx.lock() {
+            *guard = None;
         }
-        if let Some(jh) = self.mic_join.take() {
-            let _ = jh.join();
+        if let Some(cap) = self.mic_capture.take() {
+            cap.stop();
         }
-        if let Some(jh) = self.sys_join.take() {
-            let _ = jh.join();
+        if let Some(cap) = self.sys_capture.take() {
+            cap.stop();
+        }
+        if let Ok(mut w) = self.mic_writer.lock() {
+            let _ = w.finalize();
+        }
+        if let Some(ref sw) = self.sys_writer {
+            if let Ok(mut w) = sw.lock() {
+                let _ = w.finalize();
+            }
         }
         if let Some(pjh) = self.preview_join.take() {
             let _ = pjh.join();
@@ -565,78 +237,18 @@ pub fn resolve_diarization_dir(asr_model_dir: &str) -> PathBuf {
     resolve_workspace_or_exe_path("models/diarization")
 }
 
-fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_recursive(&path, target_name) {
-                return Some(found);
-            }
-        } else if path.file_name().and_then(|s| s.to_str()) == Some(target_name) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-pub fn resolve_diarization_models(diar_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let seg = find_file_recursive(diar_dir, "model.onnx")
-        .or_else(|| find_file_recursive(diar_dir, "model.int8.onnx"))?;
-    let emb = diar_dir.join(DIAR_EMB_FILENAME);
-    if seg.is_file() && emb.is_file() {
-        Some((seg, emb))
-    } else {
-        None
-    }
-}
-
 pub async fn ensure_diarization_models<F>(
     diar_dir: &Path,
     mirror: DownloadMirror,
     custom_base: &str,
     cancel_flag: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(PathBuf, PathBuf), String>
 where
     F: FnMut(f64, String),
 {
-    if let Some((seg, emb)) = resolve_diarization_models(diar_dir) {
-        return Ok((seg, emb));
-    }
-
-    fs::create_dir_all(diar_dir).map_err(|e| format!("创建声纹模型目录失败: {e}"))?;
-
-    if find_file_recursive(diar_dir, "model.onnx").is_none() {
-        let seg_archive = diar_dir.join(DIAR_SEG_ARCHIVE_NAME);
-        let urls = installer::build_github_urls(mirror, custom_base, DIAR_SEG_URL, DIAR_SEG_ARCHIVE_NAME);
-        on_progress(5.0, "正在下载声纹说话人切分模型 (Pyannote 6.6 MB)...".to_string());
-        installer::download_file_resumable(&urls, &seg_archive, DIAR_SEG_MB, cancel_flag, |pct, dl, tot, _| {
-            on_progress(
-                pct * 0.25,
-                format!("正在下载说话人切分模型 ({dl:.1}/{tot:.1} MB)"),
-            );
-        })
-        .await?;
-        installer::run_tar_extract_fmt(&seg_archive, diar_dir, installer::ArchiveFormat::TarBz2)?;
-        let _ = fs::remove_file(&seg_archive);
-    }
-
-    let emb_dest = diar_dir.join(DIAR_EMB_FILENAME);
-    if !emb_dest.is_file() {
-        let urls = installer::build_github_urls(mirror, custom_base, DIAR_EMB_URL, DIAR_EMB_FILENAME);
-        on_progress(30.0, "正在下载中文声纹识别模型 (3D-Speaker 27 MB)...".to_string());
-        installer::download_file_resumable(&urls, &emb_dest, DIAR_EMB_MB, cancel_flag, |pct, dl, tot, _| {
-            on_progress(
-                25.0 + pct * 0.75,
-                format!("正在下载 3D-Speaker 声纹模型 ({dl:.1}/{tot:.1} MB)"),
-            );
-        })
-        .await?;
-    }
-
-    resolve_diarization_models(diar_dir)
-        .ok_or_else(|| "声纹模型下载完成但未找到预期的 ONNX 文件".to_string())
+    let mirror_cfg = MirrorConfig::new(mirror, custom_base);
+    AssetManager::ensure_diarization_bundle(diar_dir, &mirror_cfg, cancel_flag, on_progress).await
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1079,15 +691,15 @@ fn save_meeting_to_dir(
     record: &mut MeetingRecord,
 ) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建会议归档目录失败: {e}"))?;
+    let repo = crate::infra::sealed_repo::SealedRepository::new(logs_dir);
 
-    if let Some(pk) = crate::vault::load_public_key_if_initialized(logs_dir)? {
+    if repo.is_sealed() {
         let shionmeet_path = dir.join("record.shionmeet");
+        let json_path = dir.join("record.json");
         record.markdown_path = shionmeet_path.to_string_lossy().to_string();
         let pt = serde_json::to_vec(record)
             .map_err(|e| format!("序列化加密会议记录失败: {e}"))?;
-        let env = crate::vault::encrypt_envelope(&pk, &pt)?;
-        fs::write(&shionmeet_path, env).map_err(|e| format!("写入加密会议记录失败: {e}"))?;
-        let _ = fs::remove_file(dir.join("record.json"));
+        repo.save_blob(&shionmeet_path, &json_path, &pt)?;
         let _ = fs::remove_file(dir.join("meeting_minutes.md"));
         return Ok(());
     }
@@ -1109,28 +721,7 @@ fn encrypt_all_wavs_in_dir(
     dst_dir: &Path,
     public_key: &[u8; 32],
 ) -> Result<(), String> {
-    let Ok(entries) = fs::read_dir(src_dir) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let is_wav = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
-        if !is_wav {
-            continue;
-        }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let dst = dst_dir.join(format!("{stem}.shionwav"));
-        crate::vault::encrypt_and_remove_wav(public_key, &p, &dst)?;
-    }
-    Ok(())
+    crate::infra::sealed_repo::SealedRepository::seal_wavs_in_dir(public_key, src_dir, dst_dir)
 }
 
 fn move_file_across_dirs(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1155,7 +746,7 @@ pub fn encrypt_meeting_audio_files_if_vault(
     sys_wav: Option<&Path>,
 ) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("创建会议归档目录失败: {e}"))?;
-    let pk_opt = crate::vault::load_public_key_if_initialized(logs_dir)?;
+    let pk_opt = crate::infra::sealed_repo::SealedRepository::new(logs_dir).public_key()?;
 
     let mut orig_parents: Vec<PathBuf> = Vec::new();
     for wav_opt in [Some(mic_wav), sys_wav] {
@@ -1176,7 +767,7 @@ pub fn encrypt_meeting_audio_files_if_vault(
                 .and_then(|s| s.to_str())
                 .unwrap_or("audio");
             let dst_enc = dest_dir.join(format!("{stem}.shionwav"));
-            crate::vault::encrypt_and_remove_wav(pk, wav_path, &dst_enc)?;
+            crate::infra::sealed_repo::encrypt_and_remove_wav(pk, wav_path, &dst_enc)?;
         } else if wav_path.parent() != Some(dest_dir) {
             if let Some(fname) = wav_path.file_name() {
                 move_file_across_dirs(wav_path, &dest_dir.join(fname))?;
@@ -1210,7 +801,7 @@ fn migrate_json_in_meeting_dir(
                 rec.markdown_path = shionmeet_path.to_string_lossy().to_string();
                 let pt = serde_json::to_vec(&rec)
                     .map_err(|e| format!("序列化迁移会议失败: {e}"))?;
-                let env = crate::vault::encrypt_envelope(public_key, &pt)?;
+                let env = crate::infra::sealed_repo::encrypt_envelope(public_key, &pt)?;
                 fs::write(&shionmeet_path, env)
                     .map_err(|e| format!("写入加密迁移会议失败: {e}"))?;
                 let _ = fs::remove_file(&json_path);

@@ -65,18 +65,9 @@ pub fn today_log_file_path(logs_dir: &Path) -> PathBuf {
     logs_dir.join(format!("{date_str}.md"))
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ConversionLogEntry {
-    pub mode_label: String,
-    pub template_label: String,
-    pub model: String,
-    pub duration_ms: Option<u64>,
-    pub raw_text: String,
-    pub polished_text: String,
-    pub delivery_status: String,
-    pub app_context: String,
-}
+pub use crate::domain::ConversionLogEntry;
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn append_daily_markdown_log(
     logs_dir: &Path,
     entry: &ConversionLogEntry,

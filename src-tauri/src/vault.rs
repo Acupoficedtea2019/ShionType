@@ -1,149 +1,23 @@
-use crate::domain::RecordScope;
-use crate::storage::{self, ConversionLogEntry};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
-use aes_gcm::{Aes256Gcm, Nonce};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine as _;
+pub use crate::domain::{ConversionLogEntry, RecordScope, StoredLogEntry, VaultStatus};
+pub use crate::infra::sealed_repo::{
+    encrypt_envelope, is_vault_initialized, load_public_key_if_initialized,
+};
+use crate::infra::sealed_repo::{meta_path, SealedRepository, VaultKeyring};
+#[cfg(test)]
+use crate::infra::sealed_repo::{
+    encrypt_and_remove_wav, load_public_key_bytes, validate_pin, AUDIO_MAGIC,
+};
 use chrono::Local;
-use pbkdf2::pbkdf2_hmac;
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
 
-const PBKDF2_ITERS: u32 = 200_000;
-const VAULT_META_FILENAME: &str = ".vault_meta.json";
-const MAX_FAILED_ATTEMPTS: u32 = 5;
-const LOCKOUT_SECS: u64 = 30;
-const ENVELOPE_DOMAIN: &[u8] = b"shion-type-vault-v1";
-const AUDIO_MAGIC: &[u8; 8] = b"SHWAV001";
-const AUDIO_DOMAIN: &[u8] = b"shion-type-audio-v1";
-const AUDIO_CHUNK_SIZE: usize = 1024 * 1024;
-const MAX_AUDIO_CHUNK_SIZE: usize = 16 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct StoredLogEntry {
-    pub id: String,
-    pub date: String,
-    pub time: String,
-    pub mode_label: String,
-    pub template_label: String,
-    pub model: String,
-    pub duration_ms: Option<u64>,
-    pub raw_text: String,
-    pub polished_text: String,
-    pub delivery_status: String,
-    #[serde(default)]
-    pub app_context: String,
-    #[serde(default)]
-    pub edited: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct VaultMeta {
-    version: u32,
-    auth_salt_b64: String,
-    auth_hash_b64: String,
-    enc_salt_b64: String,
-    public_key_b64: String,
-    encrypted_private_key_b64: String,
-    private_key_nonce_b64: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CipherEnvelope {
-    v: u32,
-    epk: String,
-    n: String,
-    ct: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VaultStatus {
-    pub initialized: bool,
-    pub unlocked: bool,
-    pub locked_out_sec: u64,
-    pub failed_attempts: u32,
-}
-
+#[derive(Default)]
 pub struct VaultManager {
-    unlocked_secret: Option<[u8; 32]>,
-    failed_attempts: u32,
-    lockout_until: Option<Instant>,
-}
-
-impl Default for VaultManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for VaultManager {
-    fn drop(&mut self) {
-        self.lock();
-    }
-}
-
-/// Validates and normalizes a 6-character alphanumeric PIN (uppercase, mixed digit + letter).
-pub fn validate_pin(raw: &str) -> Result<String, String> {
-    let normalized = raw.trim().to_ascii_uppercase();
-    if normalized.chars().count() != 6 {
-        return Err("密码必须为 6 位数字与字母组合".to_string());
-    }
-    let mut has_digit = false;
-    let mut has_alpha = false;
-    for ch in normalized.chars() {
-        if ch.is_ascii_digit() {
-            has_digit = true;
-        } else if ch.is_ascii_uppercase() {
-            has_alpha = true;
-        } else {
-            return Err("密码仅支持数字 (0-9) 与英文字母 (A-Z)".to_string());
-        }
-    }
-    if !has_digit || !has_alpha {
-        return Err("密码须同时包含数字和字母".to_string());
-    }
-    Ok(normalized)
-}
-
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn derive_pbkdf2(pin: &str, salt: &[u8]) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    pbkdf2_hmac::<Sha256>(pin.as_bytes(), salt, PBKDF2_ITERS, &mut out);
-    out
-}
-
-fn derive_envelope_key(shared: &[u8; 32], epk: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(ENVELOPE_DOMAIN);
-    hasher.update(shared);
-    hasher.update(epk);
-    let digest = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
-}
-
-fn meta_path(logs_dir: &Path) -> PathBuf {
-    logs_dir.join(VAULT_META_FILENAME)
+    keyring: VaultKeyring,
 }
 
 pub fn summaries_dir(logs_dir: &Path) -> PathBuf {
@@ -151,343 +25,12 @@ pub fn summaries_dir(logs_dir: &Path) -> PathBuf {
 }
 
 pub fn scoped_logs_dir(logs_dir: &Path, scope: RecordScope) -> PathBuf {
-    match scope {
-        RecordScope::Local => logs_dir.join("local"),
-        RecordScope::Cloud => logs_dir.join("cloud"),
-    }
+    SealedRepository::scoped_dir(logs_dir, scope)
 }
 
 #[allow(dead_code)]
 pub fn scoped_summaries_dir(logs_dir: &Path, scope: RecordScope) -> PathBuf {
     summaries_dir(&scoped_logs_dir(logs_dir, scope))
-}
-
-pub fn is_vault_initialized(logs_dir: &Path) -> bool {
-    meta_path(logs_dir).is_file()
-}
-
-fn load_meta(logs_dir: &Path) -> Result<VaultMeta, String> {
-    let path = meta_path(logs_dir);
-    let raw = fs::read_to_string(&path)
-        .map_err(|e| format!("读取隐私锁元数据失败: {e}"))?;
-    serde_json::from_str::<VaultMeta>(&raw).map_err(|e| format!("解析隐私锁元数据失败: {e}"))
-}
-
-fn save_meta(logs_dir: &Path, meta: &VaultMeta) -> Result<(), String> {
-    fs::create_dir_all(logs_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
-    let json = serde_json::to_string_pretty(meta)
-        .map_err(|e| format!("序列化隐私锁元数据失败: {e}"))?;
-    fs::write(meta_path(logs_dir), json).map_err(|e| format!("写入隐私锁元数据失败: {e}"))
-}
-
-pub fn encrypt_envelope(public_key: &[u8; 32], plaintext: &[u8]) -> Result<String, String> {
-    let target_pk = PublicKey::from(*public_key);
-    let eph_secret = StaticSecret::random_from_rng(OsRng);
-    let eph_pk = PublicKey::from(&eph_secret);
-    let shared = eph_secret.diffie_hellman(&target_pk);
-
-    let mut aes_key = derive_envelope_key(shared.as_bytes(), eph_pk.as_bytes());
-    let cipher = Aes256Gcm::new_from_slice(&aes_key)
-        .map_err(|e| format!("初始化加密器失败: {e}"))?;
-    aes_key.zeroize();
-
-    let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
-        .map_err(|e| format!("数据加密失败: {e}"))?;
-
-    let env = CipherEnvelope {
-        v: 1,
-        epk: B64.encode(eph_pk.as_bytes()),
-        n: B64.encode(nonce_bytes),
-        ct: B64.encode(ciphertext),
-    };
-    serde_json::to_string(&env).map_err(|e| format!("序列化密文失败: {e}"))
-}
-
-pub fn decrypt_envelope(secret_key: &[u8; 32], line: &str) -> Result<Vec<u8>, String> {
-    let env: CipherEnvelope =
-        serde_json::from_str(line.trim()).map_err(|e| format!("密文格式无效: {e}"))?;
-    if env.v != 1 {
-        return Err(format!("不支持的密文版本: {}", env.v));
-    }
-    let epk_vec = B64
-        .decode(&env.epk)
-        .map_err(|e| format!("解码公钥失败: {e}"))?;
-    let epk_arr: [u8; 32] = epk_vec
-        .try_into()
-        .map_err(|_| "密文临时公钥长度无效".to_string())?;
-    let nonce_vec = B64
-        .decode(&env.n)
-        .map_err(|e| format!("解码 nonce 失败: {e}"))?;
-    if nonce_vec.len() != 12 {
-        return Err("密文 nonce 长度无效".to_string());
-    }
-    let ct = B64
-        .decode(&env.ct)
-        .map_err(|e| format!("解码密文内容失败: {e}"))?;
-
-    let secret = StaticSecret::from(*secret_key);
-    let eph_pk = PublicKey::from(epk_arr);
-    let shared = secret.diffie_hellman(&eph_pk);
-
-    let mut aes_key = derive_envelope_key(shared.as_bytes(), &epk_arr);
-    let cipher = Aes256Gcm::new_from_slice(&aes_key)
-        .map_err(|e| format!("初始化解密器失败: {e}"))?;
-    aes_key.zeroize();
-
-    cipher
-        .decrypt(Nonce::from_slice(&nonce_vec), ct.as_ref())
-        .map_err(|_| "日志解密失败或密钥不匹配".to_string())
-}
-
-fn derive_audio_key(shared: &[u8; 32], epk: &[u8; 32], nonce_prefix: &[u8; 8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(AUDIO_DOMAIN);
-    hasher.update(shared);
-    hasher.update(epk);
-    hasher.update(nonce_prefix);
-    let digest = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
-}
-
-fn read_chunk<R: Read>(reader: &mut R, max_len: usize) -> Result<Vec<u8>, String> {
-    let mut buf = vec![0u8; max_len];
-    let mut total = 0usize;
-    while total < max_len {
-        let n = reader
-            .read(&mut buf[total..])
-            .map_err(|e| format!("读取音频分片失败: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-    }
-    buf.truncate(total);
-    Ok(buf)
-}
-
-pub fn encrypt_file_to_shionwav(
-    public_key: &[u8; 32],
-    src_path: &Path,
-    dst_path: &Path,
-) -> Result<(), String> {
-    if let Some(parent) = dst_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建加密音频目录失败: {e}"))?;
-    }
-
-    let tmp_name = dst_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| format!("{s}.tmp"))
-        .unwrap_or_else(|| "audio.shionwav.tmp".to_string());
-    let tmp_path = dst_path.with_file_name(tmp_name);
-
-    let res = (|| -> Result<(), String> {
-        let src_file =
-            fs::File::open(src_path).map_err(|e| format!("打开明文音频失败 ({}): {e}", src_path.display()))?;
-        let mut reader = BufReader::new(src_file);
-
-        let target_pk = PublicKey::from(*public_key);
-        let eph_secret = StaticSecret::random_from_rng(OsRng);
-        let eph_pk = PublicKey::from(&eph_secret);
-        let shared = eph_secret.diffie_hellman(&target_pk);
-
-        let mut nonce_prefix = [0u8; 8];
-        OsRng.fill_bytes(&mut nonce_prefix);
-
-        let mut aes_key = derive_audio_key(shared.as_bytes(), eph_pk.as_bytes(), &nonce_prefix);
-        let cipher = Aes256Gcm::new_from_slice(&aes_key)
-            .map_err(|e| format!("初始化音频加密器失败: {e}"))?;
-        aes_key.zeroize();
-
-        let out_file = fs::File::create(&tmp_path)
-            .map_err(|e| format!("创建临时加密音频失败 ({}): {e}", tmp_path.display()))?;
-        let mut writer = BufWriter::new(out_file);
-
-        writer
-            .write_all(AUDIO_MAGIC)
-            .and_then(|_| writer.write_all(eph_pk.as_bytes()))
-            .and_then(|_| writer.write_all(&nonce_prefix))
-            .and_then(|_| writer.write_all(&(AUDIO_CHUNK_SIZE as u32).to_le_bytes()))
-            .map_err(|e| format!("写入加密音频头失败: {e}"))?;
-
-        let mut current = read_chunk(&mut reader, AUDIO_CHUNK_SIZE)?;
-        let mut chunk_idx: u32 = 0;
-
-        loop {
-            let next = if current.len() == AUDIO_CHUNK_SIZE {
-                read_chunk(&mut reader, AUDIO_CHUNK_SIZE)?
-            } else {
-                Vec::new()
-            };
-            let flags: u8 = if next.is_empty() { 1 } else { 0 };
-
-            let mut nonce = [0u8; 12];
-            nonce[..8].copy_from_slice(&nonce_prefix);
-            nonce[8..].copy_from_slice(&chunk_idx.to_le_bytes());
-
-            let mut aad = [0u8; 5];
-            aad[..4].copy_from_slice(&chunk_idx.to_le_bytes());
-            aad[4] = flags;
-
-            let ct = cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce),
-                    Payload {
-                        msg: &current,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|e| format!("加密音频分片失败: {e}"))?;
-
-            writer
-                .write_all(&(ct.len() as u32).to_le_bytes())
-                .and_then(|_| writer.write_all(&[flags]))
-                .and_then(|_| writer.write_all(&ct))
-                .map_err(|e| format!("写入加密音频分片失败: {e}"))?;
-
-            if flags == 1 {
-                break;
-            }
-            current = next;
-            chunk_idx = chunk_idx
-                .checked_add(1)
-                .ok_or_else(|| "音频分片数量超出限制".to_string())?;
-        }
-
-        writer
-            .flush()
-            .map_err(|e| format!("刷新加密音频缓冲失败: {e}"))?;
-        drop(writer);
-
-        if dst_path.exists() {
-            let _ = fs::remove_file(dst_path);
-        }
-        fs::rename(&tmp_path, dst_path)
-            .map_err(|e| format!("落盘加密音频失败 ({}): {e}", dst_path.display()))?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    res
-}
-
-pub fn encrypt_and_remove_wav(
-    public_key: &[u8; 32],
-    src_wav: &Path,
-    dst_shionwav: &Path,
-) -> Result<(), String> {
-    encrypt_file_to_shionwav(public_key, src_wav, dst_shionwav)?;
-    if src_wav != dst_shionwav {
-        fs::remove_file(src_wav)
-            .map_err(|e| format!("删除明文 WAV 文件失败 ({}): {e}", src_wav.display()))?;
-    }
-    Ok(())
-}
-
-pub fn decrypt_shionwav_to_bytes(secret_key: &[u8; 32], src_path: &Path) -> Result<Vec<u8>, String> {
-    let file =
-        fs::File::open(src_path).map_err(|e| format!("打开加密音频失败 ({}): {e}", src_path.display()))?;
-    let mut reader = BufReader::new(file);
-
-    let mut header = [0u8; 52];
-    reader
-        .read_exact(&mut header)
-        .map_err(|e| format!("读取加密音频头失败: {e}"))?;
-
-    if &header[..8] != AUDIO_MAGIC {
-        return Err("无效的加密音频格式标识".to_string());
-    }
-
-    let mut epk_arr = [0u8; 32];
-    epk_arr.copy_from_slice(&header[8..40]);
-
-    let mut nonce_prefix = [0u8; 8];
-    nonce_prefix.copy_from_slice(&header[40..48]);
-
-    let chunk_size = u32::from_le_bytes([header[48], header[49], header[50], header[51]]) as usize;
-    if chunk_size == 0 || chunk_size > MAX_AUDIO_CHUNK_SIZE {
-        return Err("加密音频分片大小无效".to_string());
-    }
-
-    let secret = StaticSecret::from(*secret_key);
-    let eph_pk = PublicKey::from(epk_arr);
-    let shared = secret.diffie_hellman(&eph_pk);
-
-    let mut aes_key = derive_audio_key(shared.as_bytes(), &epk_arr, &nonce_prefix);
-    let cipher = Aes256Gcm::new_from_slice(&aes_key)
-        .map_err(|e| format!("初始化音频解密器失败: {e}"))?;
-    aes_key.zeroize();
-
-    let mut out = Vec::new();
-    let mut chunk_idx: u32 = 0;
-
-    loop {
-        let mut len_buf = [0u8; 4];
-        reader
-            .read_exact(&mut len_buf)
-            .map_err(|_| "加密音频数据不完整或被截断".to_string())?;
-        let ct_len = u32::from_le_bytes(len_buf) as usize;
-        if ct_len < 16 || ct_len > chunk_size + 1024 {
-            return Err("加密音频分片长度异常".to_string());
-        }
-
-        let mut flag_buf = [0u8; 1];
-        reader
-            .read_exact(&mut flag_buf)
-            .map_err(|_| "加密音频标志位缺失".to_string())?;
-        let flags = flag_buf[0];
-
-        let mut ct = vec![0u8; ct_len];
-        reader
-            .read_exact(&mut ct)
-            .map_err(|_| "加密音频分片内容被截断".to_string())?;
-
-        let mut nonce = [0u8; 12];
-        nonce[..8].copy_from_slice(&nonce_prefix);
-        nonce[8..].copy_from_slice(&chunk_idx.to_le_bytes());
-
-        let mut aad = [0u8; 5];
-        aad[..4].copy_from_slice(&chunk_idx.to_le_bytes());
-        aad[4] = flags;
-
-        let plain = cipher
-            .decrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: &ct,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| "音频解密失败或密钥不匹配".to_string())?;
-
-        out.extend_from_slice(&plain);
-
-        if flags == 1 {
-            let mut trailing = [0u8; 1];
-            let extra = reader
-                .read(&mut trailing)
-                .map_err(|e| format!("校验加密音频结尾失败: {e}"))?;
-            if extra != 0 {
-                return Err("加密音频尾部存在多余异常数据".to_string());
-            }
-            break;
-        } else if flags != 0 {
-            return Err("未知的加密音频分片标志".to_string());
-        }
-
-        chunk_idx = chunk_idx
-            .checked_add(1)
-            .ok_or_else(|| "音频分片索引溢出".to_string())?;
-    }
-
-    Ok(out)
 }
 
 fn validate_date_str(date: &str) -> Result<&str, String> {
@@ -676,43 +219,20 @@ pub fn format_day_markdown(date: &str, entries: &[StoredLogEntry]) -> String {
 impl VaultManager {
     pub fn new() -> Self {
         Self {
-            unlocked_secret: None,
-            failed_attempts: 0,
-            lockout_until: None,
+            keyring: VaultKeyring::new(),
         }
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.unlocked_secret.is_some()
+        self.keyring.is_unlocked()
     }
 
     pub fn status(&mut self, logs_dir: &Path) -> VaultStatus {
-        let initialized = is_vault_initialized(logs_dir);
-        let locked_out_sec = self.remaining_lockout_secs();
-        VaultStatus {
-            initialized,
-            unlocked: self.unlocked_secret.is_some(),
-            locked_out_sec,
-            failed_attempts: self.failed_attempts,
-        }
-    }
-
-    fn remaining_lockout_secs(&mut self) -> u64 {
-        if let Some(until) = self.lockout_until {
-            let now = Instant::now();
-            if now < until {
-                return (until - now).as_secs().saturating_add(1);
-            }
-            self.lockout_until = None;
-            self.failed_attempts = 0;
-        }
-        0
+        self.keyring.status(logs_dir)
     }
 
     pub fn lock(&mut self) {
-        if let Some(mut key) = self.unlocked_secret.take() {
-            key.zeroize();
-        }
+        self.keyring.lock();
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -735,100 +255,23 @@ impl VaultManager {
     where
         F: FnOnce(&[u8; 32]) -> Result<(), String>,
     {
-        if is_vault_initialized(logs_dir) {
-            return Err("隐私密码已存在，请直接使用验证解锁或修改密码".to_string());
-        }
-        let norm = validate_pin(pin)?;
-        let norm_confirm = validate_pin(confirm_pin)?;
-        if norm != norm_confirm {
-            return Err("两次输入的密码不一致".to_string());
-        }
-
-        let mut auth_salt = [0u8; 16];
-        let mut enc_salt = [0u8; 16];
-        OsRng.fill_bytes(&mut auth_salt);
-        OsRng.fill_bytes(&mut enc_salt);
-
-        let auth_hash = derive_pbkdf2(&norm, &auth_salt);
-        let mut kek = derive_pbkdf2(&norm, &enc_salt);
-
-        let secret = StaticSecret::random_from_rng(OsRng);
-        let public = PublicKey::from(&secret);
-        let mut secret_bytes = secret.to_bytes();
-
-        let cipher = Aes256Gcm::new_from_slice(&kek)
-            .map_err(|e| format!("初始化密钥封装器失败: {e}"))?;
-        kek.zeroize();
-
-        let mut priv_nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut priv_nonce);
-        let enc_priv = cipher
-            .encrypt(Nonce::from_slice(&priv_nonce), secret_bytes.as_ref())
-            .map_err(|e| format!("加密私钥失败: {e}"))?;
-
-        let meta = VaultMeta {
-            version: 1,
-            auth_salt_b64: B64.encode(auth_salt),
-            auth_hash_b64: B64.encode(auth_hash),
-            enc_salt_b64: B64.encode(enc_salt),
-            public_key_b64: B64.encode(public.as_bytes()),
-            encrypted_private_key_b64: B64.encode(enc_priv),
-            private_key_nonce_b64: B64.encode(priv_nonce),
-        };
-        save_meta(logs_dir, &meta)?;
-
-        // Migrate any pre-existing plaintext logs & plain summaries (legacy root, local/, cloud/) and optional extra directories into encrypted format.
-        migrate_plaintext_dir_to_vault(logs_dir, public.as_bytes())?;
-        let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
-        if local_dir.is_dir() {
-            migrate_plaintext_dir_to_vault(&local_dir, public.as_bytes())?;
-        }
-        let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
-        if cloud_dir.is_dir() {
-            migrate_plaintext_dir_to_vault(&cloud_dir, public.as_bytes())?;
-        }
-        migrate_extra(public.as_bytes())?;
-
-        self.lock();
-        self.unlocked_secret = Some(secret_bytes);
-        secret_bytes.zeroize();
-        self.failed_attempts = 0;
-        self.lockout_until = None;
-        Ok(self.status(logs_dir))
+        self.keyring
+            .setup_pin_with_migration(logs_dir, pin, confirm_pin, |pk| {
+                migrate_plaintext_dir_to_vault(logs_dir, pk)?;
+                let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
+                if local_dir.is_dir() {
+                    migrate_plaintext_dir_to_vault(&local_dir, pk)?;
+                }
+                let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
+                if cloud_dir.is_dir() {
+                    migrate_plaintext_dir_to_vault(&cloud_dir, pk)?;
+                }
+                migrate_extra(pk)
+            })
     }
 
     pub fn unlock(&mut self, logs_dir: &Path, pin: &str) -> Result<VaultStatus, String> {
-        let meta = load_meta(logs_dir)?;
-        let wait = self.remaining_lockout_secs();
-        if wait > 0 {
-            return Err(format!("连续输错过多，请 {wait} 秒后再试"));
-        }
-
-        let norm = validate_pin(pin)?;
-        let auth_salt = B64
-            .decode(&meta.auth_salt_b64)
-            .map_err(|e| format!("解码验证盐值失败: {e}"))?;
-        let expected_hash = B64
-            .decode(&meta.auth_hash_b64)
-            .map_err(|e| format!("解码验证哈希失败: {e}"))?;
-        let candidate_hash = derive_pbkdf2(&norm, &auth_salt);
-
-        if !ct_eq(&candidate_hash, &expected_hash) {
-            self.failed_attempts = self.failed_attempts.saturating_add(1);
-            if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
-                self.lockout_until = Some(Instant::now() + Duration::from_secs(LOCKOUT_SECS));
-                return Err(format!("密码错误已达 {MAX_FAILED_ATTEMPTS} 次，请等待 {LOCKOUT_SECS} 秒后重试"));
-            }
-            let remain = MAX_FAILED_ATTEMPTS.saturating_sub(self.failed_attempts);
-            return Err(format!("密码错误，还可尝试 {remain} 次"));
-        }
-
-        let secret_bytes = decrypt_private_key(&meta, &norm)?;
-        self.lock();
-        self.unlocked_secret = Some(secret_bytes);
-        self.failed_attempts = 0;
-        self.lockout_until = None;
-        Ok(self.status(logs_dir))
+        self.keyring.unlock(logs_dir, pin)
     }
 
     pub fn change_pin(
@@ -838,68 +281,8 @@ impl VaultManager {
         new_pin: &str,
         confirm_pin: &str,
     ) -> Result<VaultStatus, String> {
-        let wait = self.remaining_lockout_secs();
-        if wait > 0 {
-            return Err(format!("连续输错过多，请 {wait} 秒后再试"));
-        }
-        let meta = load_meta(logs_dir)?;
-        let old_norm = validate_pin(old_pin)?;
-        let new_norm = validate_pin(new_pin)?;
-        let confirm_norm = validate_pin(confirm_pin)?;
-        if new_norm != confirm_norm {
-            return Err("两次输入的新密码不一致".to_string());
-        }
-
-        let auth_salt = B64
-            .decode(&meta.auth_salt_b64)
-            .map_err(|e| format!("解码验证盐值失败: {e}"))?;
-        let expected_hash = B64
-            .decode(&meta.auth_hash_b64)
-            .map_err(|e| format!("解码验证哈希失败: {e}"))?;
-        if !ct_eq(&derive_pbkdf2(&old_norm, &auth_salt), &expected_hash) {
-            self.failed_attempts = self.failed_attempts.saturating_add(1);
-            if self.failed_attempts >= MAX_FAILED_ATTEMPTS {
-                self.lockout_until = Some(Instant::now() + Duration::from_secs(LOCKOUT_SECS));
-            }
-            return Err("原密码验证失败".to_string());
-        }
-
-        let mut secret_bytes = decrypt_private_key(&meta, &old_norm)?;
-        let mut new_auth_salt = [0u8; 16];
-        let mut new_enc_salt = [0u8; 16];
-        OsRng.fill_bytes(&mut new_auth_salt);
-        OsRng.fill_bytes(&mut new_enc_salt);
-
-        let new_auth_hash = derive_pbkdf2(&new_norm, &new_auth_salt);
-        let mut new_kek = derive_pbkdf2(&new_norm, &new_enc_salt);
-
-        let cipher = Aes256Gcm::new_from_slice(&new_kek)
-            .map_err(|e| format!("初始化密钥封装器失败: {e}"))?;
-        new_kek.zeroize();
-
-        let mut priv_nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut priv_nonce);
-        let enc_priv = cipher
-            .encrypt(Nonce::from_slice(&priv_nonce), secret_bytes.as_ref())
-            .map_err(|e| format!("重新加密私钥失败: {e}"))?;
-
-        let new_meta = VaultMeta {
-            version: 1,
-            auth_salt_b64: B64.encode(new_auth_salt),
-            auth_hash_b64: B64.encode(new_auth_hash),
-            enc_salt_b64: B64.encode(new_enc_salt),
-            public_key_b64: meta.public_key_b64,
-            encrypted_private_key_b64: B64.encode(enc_priv),
-            private_key_nonce_b64: B64.encode(priv_nonce),
-        };
-        save_meta(logs_dir, &new_meta)?;
-
-        self.lock();
-        self.unlocked_secret = Some(secret_bytes);
-        secret_bytes.zeroize();
-        self.failed_attempts = 0;
-        self.lockout_until = None;
-        Ok(self.status(logs_dir))
+        self.keyring
+            .change_pin(logs_dir, old_pin, new_pin, confirm_pin)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -912,9 +295,7 @@ impl VaultManager {
         logs_dir: &Path,
         meetings_dir: Option<&Path>,
     ) -> Result<VaultStatus, String> {
-        self.lock();
-        self.failed_attempts = 0;
-        self.lockout_until = None;
+        self.keyring.clear_lockout_and_lock();
 
         let _ = fs::remove_file(meta_path(logs_dir));
         for dir in [
@@ -955,36 +336,21 @@ impl VaultManager {
     }
 
     pub fn require_unlocked(&self, logs_dir: &Path) -> Result<(), String> {
-        if is_vault_initialized(logs_dir) && self.unlocked_secret.is_none() {
-            return Err("隐私锁未解锁，无法访问私密记录".to_string());
-        }
-        Ok(())
+        self.keyring.require_unlocked(logs_dir)
     }
 
     pub fn decrypt_for_vault(&self, logs_dir: &Path, envelope_line: &str) -> Result<Vec<u8>, String> {
-        if is_vault_initialized(logs_dir) && self.unlocked_secret.is_none() {
-            return Err("隐私锁未解锁，无法解密数据".to_string());
-        }
-        let Some(secret) = self.unlocked_secret.as_ref() else {
-            return Err("隐私锁未解锁".to_string());
-        };
-        decrypt_envelope(secret, envelope_line)
+        self.keyring.decrypt_envelope(logs_dir, envelope_line)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn decrypt_audio_file(&self, logs_dir: &Path, src_path: &Path) -> Result<Vec<u8>, String> {
-        if is_vault_initialized(logs_dir) && self.unlocked_secret.is_none() {
-            return Err("隐私锁未解锁，无法解密会议录音".to_string());
-        }
-        let Some(secret) = self.unlocked_secret.as_ref() else {
-            return Err("隐私锁未解锁".to_string());
-        };
-        decrypt_shionwav_to_bytes(secret, src_path)
+        self.keyring.decrypt_audio_file(logs_dir, src_path)
     }
 
     #[allow(dead_code)]
     pub fn list_log_dates(&self, logs_dir: &Path) -> Result<Vec<String>, String> {
-        if is_vault_initialized(logs_dir) && self.unlocked_secret.is_none() {
+        if is_vault_initialized(logs_dir) && !self.keyring.is_unlocked() {
             return Err("隐私锁未解锁，无法读取日期列表".to_string());
         }
         let mut dates = BTreeSet::new();
@@ -1015,7 +381,7 @@ impl VaultManager {
     ) -> Result<Vec<StoredLogEntry>, String> {
         let date = validate_date_str(date)?;
         self.require_unlocked(logs_dir)?;
-        self.read_day_entries_from_dir(logs_dir, date)
+        self.read_day_entries_from_dir(logs_dir, logs_dir, date)
     }
 
     pub fn read_day_entries_scoped(
@@ -1028,37 +394,22 @@ impl VaultManager {
         self.require_unlocked(logs_dir)?;
         let mut out = Vec::new();
         if scope == RecordScope::Local {
-            out.extend(self.read_day_entries_from_dir(logs_dir, date)?);
+            out.extend(self.read_day_entries_from_dir(logs_dir, logs_dir, date)?);
         }
         let scoped = scoped_logs_dir(logs_dir, scope);
-        out.extend(self.read_day_entries_from_dir(&scoped, date)?);
+        out.extend(self.read_day_entries_from_dir(logs_dir, &scoped, date)?);
         Ok(out)
     }
 
     fn read_day_entries_from_dir(
         &self,
+        vault_root_dir: &Path,
         target_dir: &Path,
         date: &str,
     ) -> Result<Vec<StoredLogEntry>, String> {
-        let mut out = Vec::new();
+        let repo = SealedRepository::new(vault_root_dir);
         let shionlog_path = target_dir.join(format!("{date}.shionlog"));
-        if shionlog_path.is_file() {
-            let Some(secret) = self.unlocked_secret.as_ref() else {
-                return Err("隐私锁未解锁".to_string());
-            };
-            let content = fs::read_to_string(&shionlog_path)
-                .map_err(|e| format!("读取加密日志失败: {e}"))?;
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let pt = decrypt_envelope(secret, trimmed)?;
-                if let Ok(item) = serde_json::from_slice::<StoredLogEntry>(&pt) {
-                    out.push(item);
-                }
-            }
-        }
+        let mut out: Vec<StoredLogEntry> = repo.read_jsonl(&self.keyring, &shionlog_path)?;
 
         let md_path = target_dir.join(format!("{date}.md"));
         if md_path.is_file() {
@@ -1078,7 +429,7 @@ impl VaultManager {
     ) -> Result<Option<Vec<u8>>, String> {
         let date = validate_date_str(date)?;
         self.require_unlocked(logs_dir)?;
-        self.load_summary_from_dir(logs_dir, date)
+        self.load_summary_from_dir(logs_dir, logs_dir, date)
     }
 
     pub fn load_summary_decrypted_scoped(
@@ -1090,38 +441,25 @@ impl VaultManager {
         let date = validate_date_str(date)?;
         self.require_unlocked(logs_dir)?;
         let scoped = scoped_logs_dir(logs_dir, scope);
-        if let Some(bytes) = self.load_summary_from_dir(&scoped, date)? {
+        if let Some(bytes) = self.load_summary_from_dir(logs_dir, &scoped, date)? {
             return Ok(Some(bytes));
         }
         if scope == RecordScope::Local {
-            return self.load_summary_from_dir(logs_dir, date);
+            return self.load_summary_from_dir(logs_dir, logs_dir, date);
         }
         Ok(None)
     }
 
     fn load_summary_from_dir(
         &self,
+        vault_root_dir: &Path,
         target_dir: &Path,
         date: &str,
     ) -> Result<Option<Vec<u8>>, String> {
         let sum_dir = summaries_dir(target_dir);
         let stsum = sum_dir.join(format!("{date}.stsum"));
-        if stsum.is_file() {
-            let Some(secret) = self.unlocked_secret.as_ref() else {
-                return Err("隐私锁未解锁".to_string());
-            };
-            let raw = fs::read_to_string(&stsum)
-                .map_err(|e| format!("读取加密汇总失败: {e}"))?;
-            let pt = decrypt_envelope(secret, &raw)?;
-            return Ok(Some(pt));
-        }
-
         let plain = sum_dir.join(format!("{date}.json"));
-        if plain.is_file() {
-            let raw = fs::read(&plain).map_err(|e| format!("读取汇总失败: {e}"))?;
-            return Ok(Some(raw));
-        }
-        Ok(None)
+        SealedRepository::new(vault_root_dir).load_blob(&self.keyring, &stsum, &plain)
     }
 
     pub fn update_day_entry_scoped(
@@ -1135,58 +473,18 @@ impl VaultManager {
         let date = validate_date_str(date)?;
         self.require_unlocked(vault_root_dir)?;
 
-        let mut candidate_dirs = vec![scoped_logs_dir(vault_root_dir, scope)];
-        if scope == RecordScope::Local {
-            candidate_dirs.push(vault_root_dir.to_path_buf());
-        }
-
-        for dir in candidate_dirs {
+        let repo = SealedRepository::new(vault_root_dir);
+        for dir in SealedRepository::candidate_dirs_scoped_first(vault_root_dir, scope) {
             let shionlog_path = dir.join(format!("{date}.shionlog"));
             if shionlog_path.is_file() {
-                let Some(secret) = self.unlocked_secret.as_ref() else {
-                    return Err("隐私锁未解锁".to_string());
-                };
-                let content = fs::read_to_string(&shionlog_path)
-                    .map_err(|e| format!("读取加密日志失败: {e}"))?;
-                let mut items = Vec::new();
-                for line in content.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let pt = decrypt_envelope(secret, trimmed)?;
-                    if let Ok(item) = serde_json::from_slice::<StoredLogEntry>(&pt) {
-                        items.push(item);
-                    }
-                }
+                let mut items: Vec<StoredLogEntry> =
+                    repo.read_jsonl(&self.keyring, &shionlog_path)?;
                 if let Some(pos) = items.iter().position(|e| e.id == entry_id) {
                     let before = items[pos].clone();
                     items[pos].polished_text = new_polished_text.to_string();
                     items[pos].edited = true;
                     let updated = items[pos].clone();
-
-                    let pk = load_public_key_bytes(vault_root_dir)?;
-                    let tmp_path = dir.join(format!("{date}.shionlog.tmp"));
-                    {
-                        let mut file = OpenOptions::new()
-                            .create(true)
-                            .write(true)
-                            .truncate(true)
-                            .open(&tmp_path)
-                            .map_err(|e| format!("打开临时加密日志文件失败: {e}"))?;
-                        for item in &items {
-                            let pt = serde_json::to_vec(item)
-                                .map_err(|e| format!("序列化更新记录失败: {e}"))?;
-                            let env = encrypt_envelope(&pk, &pt)?;
-                            writeln!(file, "{env}")
-                                .map_err(|e| format!("写入更新密文行失败: {e}"))?;
-                        }
-                    }
-                    if fs::rename(&tmp_path, &shionlog_path).is_err() {
-                        let _ = fs::remove_file(&shionlog_path);
-                        fs::rename(&tmp_path, &shionlog_path)
-                            .map_err(|e| format!("替换加密日志文件失败: {e}"))?;
-                    }
+                    repo.rewrite_jsonl(&shionlog_path, &items)?;
                     return Ok((before, updated));
                 }
             }
@@ -1217,26 +515,10 @@ impl VaultManager {
         vault_root_dir: &Path,
         scope: RecordScope,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.require_unlocked(vault_root_dir)?;
         let scoped = scoped_logs_dir(vault_root_dir, scope);
         let enc_path = scoped.join("personal_memory.shionmem");
-        if enc_path.is_file() {
-            let Some(secret) = self.unlocked_secret.as_ref() else {
-                return Err("隐私锁未解锁，无法读取个人记忆".to_string());
-            };
-            let raw = fs::read_to_string(&enc_path)
-                .map_err(|e| format!("读取加密个人记忆失败: {e}"))?;
-            let pt = decrypt_envelope(secret, &raw)?;
-            return Ok(Some(pt));
-        }
-
         let plain_path = scoped.join("personal_memory.json");
-        if plain_path.is_file() {
-            let raw = fs::read(&plain_path)
-                .map_err(|e| format!("读取个人记忆文件失败: {e}"))?;
-            return Ok(Some(raw));
-        }
-        Ok(None)
+        SealedRepository::new(vault_root_dir).load_blob(&self.keyring, &enc_path, &plain_path)
     }
 }
 
@@ -1258,48 +540,6 @@ fn collect_dates_from_dir(dir: &Path, dates: &mut BTreeSet<String>) {
             }
         }
     }
-}
-
-fn decrypt_private_key(meta: &VaultMeta, pin: &str) -> Result<[u8; 32], String> {
-    let enc_salt = B64
-        .decode(&meta.enc_salt_b64)
-        .map_err(|e| format!("解码加密盐值失败: {e}"))?;
-    let nonce_vec = B64
-        .decode(&meta.private_key_nonce_b64)
-        .map_err(|e| format!("解码私钥 nonce 失败: {e}"))?;
-    let enc_priv = B64
-        .decode(&meta.encrypted_private_key_b64)
-        .map_err(|e| format!("解码私钥密文失败: {e}"))?;
-    if nonce_vec.len() != 12 {
-        return Err("私钥 nonce 长度无效".to_string());
-    }
-    let mut kek = derive_pbkdf2(pin, &enc_salt);
-    let cipher = Aes256Gcm::new_from_slice(&kek)
-        .map_err(|e| format!("初始化密钥解封器失败: {e}"))?;
-    kek.zeroize();
-
-    let plain = cipher
-        .decrypt(Nonce::from_slice(&nonce_vec), enc_priv.as_ref())
-        .map_err(|_| "解封私钥失败".to_string())?;
-    let key_arr: [u8; 32] = plain
-        .try_into()
-        .map_err(|_| "解封后私钥长度无效".to_string())?;
-    Ok(key_arr)
-}
-
-pub fn load_public_key_if_initialized(logs_dir: &Path) -> Result<Option<[u8; 32]>, String> {
-    if !is_vault_initialized(logs_dir) {
-        return Ok(None);
-    }
-    Ok(Some(load_public_key_bytes(logs_dir)?))
-}
-
-fn load_public_key_bytes(logs_dir: &Path) -> Result<[u8; 32], String> {
-    let meta = load_meta(logs_dir)?;
-    let vec = B64
-        .decode(&meta.public_key_b64)
-        .map_err(|e| format!("解码公钥失败: {e}"))?;
-    vec.try_into().map_err(|_| "公钥长度无效".to_string())
 }
 
 fn migrate_plaintext_dir_to_vault(logs_dir: &Path, public_key: &[u8; 32]) -> Result<(), String> {
@@ -1356,30 +596,17 @@ fn migrate_plaintext_dir_to_vault(logs_dir: &Path, public_key: &[u8; 32]) -> Res
                 if !is_valid_date_stem(stem) {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(env) = encrypt_envelope(public_key, &bytes) {
-                        let target = sum_dir.join(format!("{stem}.stsum"));
-                        if fs::write(&target, env).is_ok() {
-                            let _ = fs::remove_file(&path);
-                        }
-                    }
-                }
+                let target = sum_dir.join(format!("{stem}.stsum"));
+                SealedRepository::migrate_plain_blob(public_key, &path, &target)?;
             }
         }
     }
 
-    let plain_mem = logs_dir.join("personal_memory.json");
-    if plain_mem.is_file() {
-        if let Ok(bytes) = fs::read(&plain_mem) {
-            if let Ok(env) = encrypt_envelope(public_key, &bytes) {
-                let target = logs_dir.join("personal_memory.shionmem");
-                if fs::write(&target, env).is_ok() {
-                    let _ = fs::remove_file(&plain_mem);
-                }
-            }
-        }
-    }
-    Ok(())
+    SealedRepository::migrate_plain_blob(
+        public_key,
+        &logs_dir.join("personal_memory.json"),
+        &logs_dir.join("personal_memory.shionmem"),
+    )
 }
 
 pub fn save_memory_encrypted_or_plain_scoped(
@@ -1388,22 +615,62 @@ pub fn save_memory_encrypted_or_plain_scoped(
     json_bytes: &[u8],
 ) -> Result<(), String> {
     let target_dir = scoped_logs_dir(vault_root_dir, scope);
-    fs::create_dir_all(&target_dir).map_err(|e| format!("创建个人记忆目录失败: {e}"))?;
+    let enc_path = target_dir.join("personal_memory.shionmem");
+    let plain_path = target_dir.join("personal_memory.json");
+    SealedRepository::new(vault_root_dir).save_blob(&enc_path, &plain_path, json_bytes)?;
+    Ok(())
+}
 
-    if is_vault_initialized(vault_root_dir) {
-        let pk = load_public_key_bytes(vault_root_dir)?;
-        let env = encrypt_envelope(&pk, json_bytes)?;
-        let target = target_dir.join("personal_memory.shionmem");
-        fs::write(&target, env).map_err(|e| format!("写入加密个人记忆失败: {e}"))?;
-        let plain = target_dir.join("personal_memory.json");
-        if plain.is_file() {
-            let _ = fs::remove_file(plain);
-        }
-        return Ok(());
+fn append_plain_daily_markdown_log(
+    logs_dir: &Path,
+    entry: &ConversionLogEntry,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(logs_dir).map_err(|e| format!("create logs dir failed: {e}"))?;
+    let date_str = Local::now().format("%Y-%m-%d").to_string();
+    let time_str = Local::now().format("%H:%M:%S").to_string();
+    let file_path = logs_dir.join(format!("{date_str}.md"));
+
+    let needs_header = match fs::metadata(&file_path) {
+        Ok(meta) => meta.len() == 0,
+        Err(_) => true,
+    };
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file_path)
+        .map_err(|e| format!("open daily log file failed: {e}"))?;
+
+    if needs_header {
+        writeln!(file, "# ShionType 语音转换日志 ({date_str})\n")
+            .map_err(|e| format!("write daily log header failed: {e}"))?;
     }
 
-    let plain = target_dir.join("personal_memory.json");
-    fs::write(plain, json_bytes).map_err(|e| format!("写入个人记忆失败: {e}"))
+    let timing = entry
+        .duration_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "-".to_string());
+
+    let app_line = if entry.app_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!("- **应用上下文**：{}\n", entry.app_context.replace('\n', " "))
+    };
+
+    writeln!(
+        file,
+        "## {time_str} · {} ({} · {} · {})\n- **原始转写**：{}\n- **整理结果**：{}\n{app_line}- **状态**：{}\n\n---",
+        entry.mode_label,
+        entry.template_label,
+        entry.model,
+        timing,
+        entry.raw_text.replace('\n', " "),
+        entry.polished_text.replace('\n', "  \n  "),
+        entry.delivery_status
+    )
+    .map_err(|e| format!("write daily log entry failed: {e}"))?;
+
+    Ok(file_path)
 }
 
 /// Appends a conversion entry to encrypted `.shionlog` if vault is initialized (without needing unlock),
@@ -1431,22 +698,12 @@ fn append_encrypted_or_plain_log_to_dir(
     entry: &ConversionLogEntry,
 ) -> Result<(PathBuf, StoredLogEntry), String> {
     let stored = entry_from_conversion(entry);
-    if is_vault_initialized(vault_root_dir) {
-        fs::create_dir_all(target_dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
-        let pk = load_public_key_bytes(vault_root_dir)?;
-        let pt = serde_json::to_vec(&stored).map_err(|e| format!("序列化记录失败: {e}"))?;
-        let line = encrypt_envelope(&pk, &pt)?;
-        let file_path = target_dir.join(format!("{}.shionlog", stored.date));
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file_path)
-            .map_err(|e| format!("打开加密日志文件失败: {e}"))?;
-        writeln!(file, "{line}").map_err(|e| format!("写入加密日志行失败: {e}"))?;
+    let file_path = target_dir.join(format!("{}.shionlog", stored.date));
+    if SealedRepository::new(vault_root_dir).append_jsonl(&file_path, &stored)? {
         return Ok((file_path, stored));
     }
 
-    let path = storage::append_daily_markdown_log(target_dir, entry)?;
+    let path = append_plain_daily_markdown_log(target_dir, entry)?;
     Ok((path, stored))
 }
 
@@ -1477,17 +734,10 @@ fn save_summary_encrypted_or_plain_to_dir(
 ) -> Result<(), String> {
     let date = validate_date_str(date)?;
     let sum_dir = summaries_dir(target_dir);
-    fs::create_dir_all(&sum_dir).map_err(|e| format!("创建汇总目录失败: {e}"))?;
-
-    if is_vault_initialized(vault_root_dir) {
-        let pk = load_public_key_bytes(vault_root_dir)?;
-        let env = encrypt_envelope(&pk, json_bytes)?;
-        let path = sum_dir.join(format!("{date}.stsum"));
-        return fs::write(path, env).map_err(|e| format!("写入加密汇总失败: {e}"));
-    }
-
-    let path = sum_dir.join(format!("{date}.json"));
-    fs::write(path, json_bytes).map_err(|e| format!("写入汇总缓存失败: {e}"))
+    let stsum = sum_dir.join(format!("{date}.stsum"));
+    let plain = sum_dir.join(format!("{date}.json"));
+    SealedRepository::new(vault_root_dir).save_blob(&stsum, &plain, json_bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -24,8 +24,8 @@ use installer::Qwen3AsrDownloadProgress;
 use history_projects::{
     DailyProjectSummary, DayReviewDetail, HistoryWorkerStatus, TimelineDayNode,
 };
+use crate::infra::sidecar::SidecarWaitOutcome;
 use llm::{LlmHealthStatus, PolishResult};
-use llm_server::LlamaServerHandle;
 use meeting::{MeetingRecordSummary, MeetingRecorderHandle};
 use platform::HotkeyAction;
 use state::{
@@ -34,7 +34,7 @@ use state::{
     MeetingMode, MeetingRecord, MeetingStatus, PolishTemplate, PunctuationStyle, RecordScope,
     SystemPromptConfig, TriggerMode, WorkerFinish,
 };
-use whisper_server::{WhisperDownloadProgress, WhisperServerHandle, WhisperStatus};
+use whisper_server::{WhisperDownloadProgress, WhisperStatus};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -1889,32 +1889,23 @@ fn update_config(
                         let use_gpu =
                             w_cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
                         let st = w_app.state::<AppState>();
-                        let already_alive = st
-                            .whisper_server
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.as_mut().map(|h| h.is_alive()))
-                            .unwrap_or(false);
-                        if !already_alive {
-                            if let Ok(handle) = WhisperServerHandle::spawn(
+                        if let Ok(true) = st.whisper_server.ensure_running_with(|| {
+                            whisper_server::spawn_whisper_sidecar(
                                 &bin_path,
                                 &model_path,
                                 &w_cfg.whisper_server_url,
                                 use_gpu,
-                            ) {
-                                if let Ok(mut srv) = st.whisper_server.lock() {
-                                    *srv = Some(handle);
-                                }
-                                if let Ok(mut rt) = st.runtime.lock() {
-                                    rt.whisper_server_running = true;
-                                    rt.whisper_ready = false;
-                                }
-                                emit_snapshot(&w_app, &st);
-                                spawn_whisper_readiness_watcher(
-                                    w_app.clone(),
-                                    w_cfg.whisper_server_url.clone(),
-                                );
+                            )
+                        }) {
+                            if let Ok(mut rt) = st.runtime.lock() {
+                                rt.whisper_server_running = true;
+                                rt.whisper_ready = false;
                             }
+                            emit_snapshot(&w_app, &st);
+                            spawn_whisper_readiness_watcher(
+                                w_app.clone(),
+                                w_cfg.whisper_server_url.clone(),
+                            );
                         }
                     }
                 });
@@ -1922,11 +1913,7 @@ fn update_config(
             AsrEngineMode::SenseVoice
             | AsrEngineMode::Qwen3Asr06B
             | AsrEngineMode::Qwen3Asr17B => {
-                if let Ok(mut srv) = state.whisper_server.lock() {
-                    if let Some(mut handle) = srv.take() {
-                        handle.stop();
-                    }
-                }
+                state.whisper_server.stop();
                 if let Ok(mut rt) = state.runtime.lock() {
                     rt.whisper_server_running = false;
                     rt.whisper_ready = false;
@@ -2906,11 +2893,7 @@ async fn start_setup_install(
         emit_setup_state(&app_clone, &steps, "verify", false, false, None);
 
         let st = app_clone.state::<AppState>();
-        if let Ok(mut srv) = st.llm_server.lock() {
-            if let Some(mut old) = srv.take() {
-                old.stop();
-            }
-        }
+        st.llm_server.stop();
         if let Ok(mut asr_guard) = st.asr_engine.lock() {
             *asr_guard = None;
         }
@@ -3053,16 +3036,15 @@ async fn start_setup_install(
         steps[4].detail = "正在拉起本地大模型推理服务...".to_string();
         emit_setup_state(&app_clone, &steps, "verify", false, false, None);
 
-        match LlamaServerHandle::spawn(
-            &active_bin_str,
-            &active_model_path,
-            &base_url,
-            request.backend,
-        ) {
-            Ok(handle) => {
-                if let Ok(mut srv) = st.llm_server.lock() {
-                    *srv = Some(handle);
-                }
+        match st.llm_server.restart_with(|| {
+            llm_server::spawn_llm_sidecar(
+                &active_bin_str,
+                &active_model_path,
+                &base_url,
+                request.backend,
+            )
+        }) {
+            Ok(()) => {
                 if let Ok(mut rt) = st.runtime.lock() {
                     rt.llm_server_running = true;
                 }
@@ -4223,18 +4205,31 @@ fn paste_to_active_window(state: State<'_, AppState>, text: String) -> Result<()
 
 fn spawn_llm_readiness_watcher(app: AppHandle, base_url: String, model: String) {
     tauri::async_runtime::spawn(async move {
-        for _ in 0..60 {
-            let status = llm::check_health(&base_url, &model).await;
-            if status.reachable {
-                let st = app.state::<AppState>();
+        let st = app.state::<AppState>();
+        let outcome = st
+            .llm_server
+            .wait_until_healthy(60, std::time::Duration::from_millis(500), || {
+                let base = base_url.clone();
+                let mdl = model.clone();
+                async move { llm::check_health(&base, &mdl).await.reachable }
+            })
+            .await;
+        match outcome {
+            SidecarWaitOutcome::Ready => {
                 if let Ok(mut rt) = st.runtime.lock() {
                     rt.llm_server_running = true;
                     rt.llm_ready = true;
                 }
                 emit_snapshot(&app, &st);
-                break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            SidecarWaitOutcome::ProcessExited => {
+                if let Ok(mut rt) = st.runtime.lock() {
+                    rt.llm_server_running = false;
+                    rt.llm_ready = false;
+                }
+                emit_snapshot(&app, &st);
+            }
+            SidecarWaitOutcome::TimedOut => {}
         }
     });
 }
@@ -4426,20 +4421,13 @@ fn start_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSna
         )
     };
 
-    {
-        let mut srv = state
-            .llm_server
-            .lock()
-            .map_err(|_| "llm server lock poisoned".to_string())?;
-        if let Some(ref mut existing) = *srv {
-            if existing.is_alive() {
-                let mut rt = state.runtime.lock().unwrap();
-                rt.llm_server_running = true;
-                return Ok(rt.snapshot());
-            }
-        }
-        let handle = LlamaServerHandle::spawn(&bin, &model, &url, backend)?;
-        *srv = Some(handle);
+    let spawned = state
+        .llm_server
+        .ensure_running_with(|| llm_server::spawn_llm_sidecar(&bin, &model, &url, backend))?;
+    if !spawned {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.llm_server_running = true;
+        return Ok(rt.snapshot());
     }
 
     let snap = {
@@ -4456,15 +4444,7 @@ fn start_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSna
 
 #[tauri::command]
 fn stop_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    {
-        let mut srv = state
-            .llm_server
-            .lock()
-            .map_err(|_| "llm server lock poisoned".to_string())?;
-        if let Some(mut handle) = srv.take() {
-            handle.stop();
-        }
-    }
+    state.llm_server.stop();
     let snap = {
         let mut rt = state.runtime.lock().unwrap();
         rt.llm_server_running = false;
@@ -4477,37 +4457,34 @@ fn stop_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnap
 
 fn spawn_whisper_readiness_watcher(app: AppHandle, base_url: String) {
     tauri::async_runtime::spawn(async move {
-        for _ in 0..75 {
-            let st = app.state::<AppState>();
-            if whisper_server::check_whisper_health(&base_url).await {
+        let st = app.state::<AppState>();
+        let outcome = st
+            .whisper_server
+            .wait_until_healthy(75, std::time::Duration::from_millis(400), || {
+                let base = base_url.clone();
+                async move { whisper_server::check_whisper_health(&base).await }
+            })
+            .await;
+        match outcome {
+            SidecarWaitOutcome::Ready => {
                 if let Ok(mut rt) = st.runtime.lock() {
                     rt.whisper_server_running = true;
                     rt.whisper_ready = true;
                     rt.last_error = None;
                 }
                 emit_snapshot(&app, &st);
-                break;
             }
-            let exited = st
-                .whisper_server
-                .lock()
-                .ok()
-                .and_then(|mut g| g.as_mut().map(|h| !h.is_alive()))
-                .unwrap_or(false);
-            if exited {
-                if let Ok(mut srv) = st.whisper_server.lock() {
-                    srv.take();
-                }
+            SidecarWaitOutcome::ProcessExited => {
                 if let Ok(mut rt) = st.runtime.lock() {
                     rt.whisper_server_running = false;
                     rt.whisper_ready = false;
-                    rt.last_error =
-                        Some("whisper-server 启动后异常退出，请查看 whisper-server.log".to_string());
+                    rt.last_error = Some(
+                        "whisper-server 启动后异常退出，请查看 whisper-server.log".to_string(),
+                    );
                 }
                 emit_snapshot(&app, &st);
-                break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            SidecarWaitOutcome::TimedOut => {}
         }
     });
 }
@@ -4537,12 +4514,7 @@ async fn check_whisper_status(
             .map(|p| p.join("ggml-cuda.dll").is_file())
             .unwrap_or(false)
     };
-    let alive = state
-        .whisper_server
-        .lock()
-        .ok()
-        .and_then(|mut g| g.as_mut().map(|h| h.is_alive()))
-        .unwrap_or(false);
+    let alive = state.whisper_server.is_alive();
     let reachable = if installed {
         whisper_server::check_whisper_health(&cfg.whisper_server_url).await
     } else {
@@ -4603,21 +4575,18 @@ fn start_whisper_server(app: AppHandle, state: State<'_, AppState>) -> Result<Ap
     let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
     let use_gpu = cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
 
-    {
-        let mut srv = state
-            .whisper_server
-            .lock()
-            .map_err(|_| "whisper server lock poisoned".to_string())?;
-        if let Some(ref mut existing) = *srv {
-            if existing.is_alive() {
-                let mut rt = state.runtime.lock().unwrap();
-                rt.whisper_server_running = true;
-                return Ok(rt.snapshot());
-            }
-        }
-        let handle =
-            WhisperServerHandle::spawn(&bin_path, &model_path, &cfg.whisper_server_url, use_gpu)?;
-        *srv = Some(handle);
+    let spawned = state.whisper_server.ensure_running_with(|| {
+        whisper_server::spawn_whisper_sidecar(
+            &bin_path,
+            &model_path,
+            &cfg.whisper_server_url,
+            use_gpu,
+        )
+    })?;
+    if !spawned {
+        let mut rt = state.runtime.lock().unwrap();
+        rt.whisper_server_running = true;
+        return Ok(rt.snapshot());
     }
 
     let snap = {
@@ -4634,15 +4603,7 @@ fn start_whisper_server(app: AppHandle, state: State<'_, AppState>) -> Result<Ap
 
 #[tauri::command]
 fn stop_whisper_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
-    {
-        let mut srv = state
-            .whisper_server
-            .lock()
-            .map_err(|_| "whisper server lock poisoned".to_string())?;
-        if let Some(mut handle) = srv.take() {
-            handle.stop();
-        }
-    }
+    state.whisper_server.stop();
     let snap = {
         let mut rt = state.runtime.lock().unwrap();
         rt.whisper_server_running = false;
@@ -4723,182 +4684,40 @@ async fn install_whisper_turbo(
         let model_dir = root.join("asr").join("whisper");
         let model_path = model_dir.join(installer::WHISPER_TURBO_MODEL_FILENAME);
         let tmp_dir = root.join("tmp");
-        let _ = std::fs::create_dir_all(&tmp_dir);
-
-        let bin_ready = bin_path.is_file() && (!use_cuda || bin_dir.join("ggml-cuda.dll").is_file());
-        if !bin_ready {
-            if cfg!(target_os = "windows") && std::env::consts::ARCH == "x86_64" {
-                let (fname, gh_url, mb_hint) = installer::whisper_windows_archive(use_cuda);
-                let zip_dest = tmp_dir.join(fname);
-                let urls = installer::build_github_urls(
-                    cfg.download_mirror,
-                    &cfg.custom_mirror_base,
-                    gh_url,
-                    fname,
-                );
+        let mirror_cfg = crate::infra::assets::MirrorConfig::new(
+            cfg.download_mirror,
+            cfg.custom_mirror_base.clone(),
+        );
+        if let Err(e) = crate::infra::assets::AssetManager::ensure_whisper_turbo_bundle(
+            &mirror_cfg,
+            use_cuda,
+            &bin_path,
+            &bin_dir,
+            &model_path,
+            &tmp_dir,
+            &cancel_flag,
+            |stage, pct, dl, tot, speed, detail| {
                 emit_whisper_download_progress(
-                    &app_clone,
-                    "binary",
-                    1.0,
-                    0.0,
-                    mb_hint,
-                    0.0,
-                    format!("正在下载 {fname}..."),
-                    false,
-                    false,
-                    None,
+                    &app_clone, stage, pct, dl, tot, speed, detail, false, false, None,
                 );
-                if let Err(e) = installer::download_file_resumable(
-                    &urls,
-                    &zip_dest,
-                    mb_hint,
-                    &cancel_flag,
-                    |pct, dl, tot, speed| {
-                        emit_whisper_download_progress(
-                            &app_clone,
-                            "binary",
-                            pct * 0.50,
-                            dl,
-                            tot,
-                            speed,
-                            format!("正在下载 whisper-server ({dl:.1}/{tot:.1} MB)..."),
-                            false,
-                            false,
-                            None,
-                        );
-                    },
-                )
-                .await
-                {
-                    emit_whisper_download_progress(
-                        &app_clone,
-                        "error",
-                        0.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        &e,
-                        false,
-                        true,
-                        Some(e.clone()),
-                    );
-                    running_flag.store(false, Ordering::SeqCst);
-                    return;
-                }
-
-                emit_whisper_download_progress(
-                    &app_clone,
-                    "binary",
-                    52.0,
-                    mb_hint,
-                    mb_hint,
-                    0.0,
-                    format!("正在解压 {fname}..."),
-                    false,
-                    false,
-                    None,
-                );
-                let extract_dir = tmp_dir.join("whisper_extract");
-                let _ = std::fs::remove_dir_all(&extract_dir);
-                if let Err(e) = installer::run_tar_extract_fmt(
-                    &zip_dest,
-                    &extract_dir,
-                    installer::ArchiveFormat::Zip,
-                )
-                .and_then(|_| installer::flatten_whisper_dir(&extract_dir, &bin_dir))
-                {
-                    emit_whisper_download_progress(
-                        &app_clone,
-                        "error",
-                        52.0,
-                        0.0,
-                        0.0,
-                        0.0,
-                        &e,
-                        false,
-                        true,
-                        Some(e.clone()),
-                    );
-                    running_flag.store(false, Ordering::SeqCst);
-                    return;
-                }
-                let _ = std::fs::remove_file(&zip_dest);
-                let _ = std::fs::remove_dir_all(&extract_dir);
-            } else if !bin_path.is_file() {
-                let err = format!("请先将 whisper-server 放入 {}", bin_dir.display());
-                emit_whisper_download_progress(
-                    &app_clone,
-                    "error",
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    &err,
-                    false,
-                    true,
-                    Some(err.clone()),
-                );
-                running_flag.store(false, Ordering::SeqCst);
-                return;
-            }
-        }
-
-        if !model_path.is_file() {
-            let urls = installer::build_hf_urls(
-                cfg.download_mirror,
-                &cfg.custom_mirror_base,
-                installer::WHISPER_TURBO_HF_REPO,
-                installer::WHISPER_TURBO_MODEL_FILENAME,
-            );
+            },
+        )
+        .await
+        {
             emit_whisper_download_progress(
                 &app_clone,
-                "model",
-                55.0,
+                "error",
                 0.0,
-                installer::WHISPER_TURBO_MODEL_MB,
                 0.0,
-                "正在下载 Whisper-Large-v3-Turbo (Q5_0)...",
+                0.0,
+                0.0,
+                &e,
                 false,
-                false,
-                None,
+                true,
+                Some(e.clone()),
             );
-            if let Err(e) = installer::download_file_resumable(
-                &urls,
-                &model_path,
-                installer::WHISPER_TURBO_MODEL_MB,
-                &cancel_flag,
-                |pct, dl, tot, speed| {
-                    emit_whisper_download_progress(
-                        &app_clone,
-                        "model",
-                        55.0 + pct * 0.40,
-                        dl,
-                        tot,
-                        speed,
-                        format!("正在下载 Whisper-Large-v3-Turbo ({dl:.1}/{tot:.1} MB)..."),
-                        false,
-                        false,
-                        None,
-                    );
-                },
-            )
-            .await
-            {
-                emit_whisper_download_progress(
-                    &app_clone,
-                    "error",
-                    55.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    &e,
-                    false,
-                    true,
-                    Some(e.clone()),
-                );
-                running_flag.store(false, Ordering::SeqCst);
-                return;
-            }
+            running_flag.store(false, Ordering::SeqCst);
+            return;
         }
 
         emit_whisper_download_progress(
@@ -4929,17 +4748,10 @@ async fn install_whisper_turbo(
             }
         };
 
-        if let Ok(mut srv) = st.whisper_server.lock() {
-            if let Some(mut old) = srv.take() {
-                old.stop();
-            }
-        }
-
-        match WhisperServerHandle::spawn(&bin_path, &model_path, &whisper_url, use_cuda) {
-            Ok(handle) => {
-                if let Ok(mut srv) = st.whisper_server.lock() {
-                    *srv = Some(handle);
-                }
+        match st.whisper_server.restart_with(|| {
+            whisper_server::spawn_whisper_sidecar(&bin_path, &model_path, &whisper_url, use_cuda)
+        }) {
+            Ok(()) => {
                 if let Ok(mut rt) = st.runtime.lock() {
                     rt.whisper_server_running = true;
                     rt.whisper_ready = false;
@@ -5069,113 +4881,34 @@ async fn install_qwen3_asr(
             return;
         }
 
-        let mut completed_mb = 0.0_f64;
-        for fspec in spec.files {
-            if cancel_flag.load(Ordering::Relaxed) {
-                let msg = "用户已取消 Qwen3-ASR 下载".to_string();
+        let mirror_cfg = crate::infra::assets::MirrorConfig::new(mirror, custom_mirror_base);
+        if let Err(e) = crate::infra::assets::AssetManager::ensure_qwen3_asr_bundle(
+            &mirror_cfg,
+            &spec,
+            &dest_dir,
+            &cancel_flag,
+            |pct, dl, tot, speed, detail| {
                 emit_qwen3_download_progress(
-                    &app_clone,
-                    spec.variant,
-                    (completed_mb / spec.total_mb) * 95.0,
-                    completed_mb,
-                    spec.total_mb,
-                    0.0,
-                    &msg,
-                    false,
-                    true,
-                    Some(msg.clone()),
+                    &app_clone, spec.variant, pct, dl, tot, speed, detail, false, false, None,
                 );
-                running_flag.store(false, Ordering::SeqCst);
-                return;
-            }
-
-            let dest = dest_dir.join(fspec.rel_path);
-            let exists_non_empty = dest.is_file()
-                && std::fs::metadata(&dest)
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false);
-            if exists_non_empty {
-                completed_mb = (completed_mb + fspec.size_mb).min(spec.total_mb);
-                emit_qwen3_download_progress(
-                    &app_clone,
-                    spec.variant,
-                    (completed_mb / spec.total_mb) * 95.0,
-                    completed_mb,
-                    spec.total_mb,
-                    0.0,
-                    format!("已跳过完整文件：{}", fspec.rel_path),
-                    false,
-                    false,
-                    None,
-                );
-                continue;
-            }
-
-            let mirror_label = match mirror {
-                DownloadMirror::CnMirror => "魔搭 ModelScope 国内镜像",
-                DownloadMirror::GithubOfficial => "HuggingFace 官方源",
-                DownloadMirror::Custom => "自定义镜像源",
-                DownloadMirror::LocalOffline => "本地离线模式",
-            };
-            let urls = installer::build_qwen3_file_urls(
-                mirror,
-                &custom_mirror_base,
-                &spec,
-                fspec,
-            );
+            },
+        )
+        .await
+        {
             emit_qwen3_download_progress(
                 &app_clone,
                 spec.variant,
-                ((completed_mb / spec.total_mb) * 95.0).max(0.5),
-                completed_mb,
+                0.0,
+                0.0,
                 spec.total_mb,
                 0.0,
-                format!("正在通过 [{mirror_label}] 准备下载 {}...", fspec.rel_path),
+                &e,
                 false,
-                false,
-                None,
+                true,
+                Some(e.clone()),
             );
-
-            if let Err(e) = installer::download_file_resumable(
-                &urls,
-                &dest,
-                fspec.size_mb,
-                &cancel_flag,
-                |_, dl_mb, _tot_mb, speed| {
-                    let overall_dl = (completed_mb + dl_mb).min(spec.total_mb);
-                    let overall_pct = ((overall_dl / spec.total_mb) * 95.0).clamp(0.5, 95.0);
-                    emit_qwen3_download_progress(
-                        &app_clone,
-                        spec.variant,
-                        overall_pct,
-                        overall_dl,
-                        spec.total_mb,
-                        speed,
-                        format!("[{mirror_label}] 正在下载 {} ({overall_dl:.1}/{:.1} MB)...", fspec.rel_path, spec.total_mb),
-                        false,
-                        false,
-                        None,
-                    );
-                },
-            )
-            .await
-            {
-                emit_qwen3_download_progress(
-                    &app_clone,
-                    spec.variant,
-                    (completed_mb / spec.total_mb) * 95.0,
-                    completed_mb,
-                    spec.total_mb,
-                    0.0,
-                    &e,
-                    false,
-                    true,
-                    Some(e.clone()),
-                );
-                running_flag.store(false, Ordering::SeqCst);
-                return;
-            }
-            completed_mb = (completed_mb + fspec.size_mb).min(spec.total_mb);
+            running_flag.store(false, Ordering::SeqCst);
+            return;
         }
 
         emit_qwen3_download_progress(
@@ -5198,11 +4931,7 @@ async fn install_qwen3_asr(
         };
 
         let st = app_clone.state::<AppState>();
-        if let Ok(mut wsrv) = st.whisper_server.lock() {
-            if let Some(mut old) = wsrv.take() {
-                old.stop();
-            }
-        }
+        st.whisper_server.stop();
         let (asr_lang, hotwords) = {
             let mut rt = st.runtime.lock().unwrap();
             rt.config.asr_engine_mode = target_mode;
@@ -6670,16 +6399,19 @@ pub fn run() {
                             } else {
                                 let use_gpu = warmup_cfg.llm_backend == LlmBackend::Cuda
                                     || cfg!(target_os = "macos");
-                                if let Ok(handle) = WhisperServerHandle::spawn(
-                                    &w_bin,
-                                    &w_model,
-                                    &warmup_cfg.whisper_server_url,
-                                    use_gpu,
-                                ) {
+                                if let Ok(true) = warmup_app
+                                    .state::<AppState>()
+                                    .whisper_server
+                                    .ensure_running_with(|| {
+                                        whisper_server::spawn_whisper_sidecar(
+                                            &w_bin,
+                                            &w_model,
+                                            &warmup_cfg.whisper_server_url,
+                                            use_gpu,
+                                        )
+                                    })
+                                {
                                     let st = warmup_app.state::<AppState>();
-                                    if let Ok(mut srv) = st.whisper_server.lock() {
-                                        *srv = Some(handle);
-                                    }
                                     if let Ok(mut rt) = st.runtime.lock() {
                                         rt.whisper_server_running = true;
                                         rt.whisper_ready = false;
@@ -6716,16 +6448,19 @@ pub fn run() {
                                 rt.llm_ready = true;
                             }
                             emit_snapshot(&warmup_app, &st);
-                        } else if let Ok(handle) = LlamaServerHandle::spawn(
-                            &warmup_cfg.llm_binary_path,
-                            &warmup_cfg.llm_model_path,
-                            &warmup_cfg.llm_base_url,
-                            warmup_cfg.llm_backend,
-                        ) {
+                        } else if let Ok(true) = warmup_app
+                            .state::<AppState>()
+                            .llm_server
+                            .ensure_running_with(|| {
+                                llm_server::spawn_llm_sidecar(
+                                    &warmup_cfg.llm_binary_path,
+                                    &warmup_cfg.llm_model_path,
+                                    &warmup_cfg.llm_base_url,
+                                    warmup_cfg.llm_backend,
+                                )
+                            })
+                        {
                             let st = warmup_app.state::<AppState>();
-                            if let Ok(mut srv) = st.llm_server.lock() {
-                                *srv = Some(handle);
-                            }
                             if let Ok(mut rt) = st.runtime.lock() {
                                 rt.llm_server_running = true;
                                 rt.llm_ready = false;
@@ -7117,16 +6852,8 @@ pub fn run() {
                     let _ = rec.stop();
                 }
             }
-            if let Ok(mut srv) = state.llm_server.lock() {
-                if let Some(mut handle) = srv.take() {
-                    handle.stop();
-                }
-            };
-            if let Ok(mut wsrv) = state.whisper_server.lock() {
-                if let Some(mut handle) = wsrv.take() {
-                    handle.stop();
-                }
-            };
+            state.llm_server.stop();
+            state.whisper_server.stop();
         }
     });
 }
