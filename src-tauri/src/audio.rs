@@ -1,6 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -48,12 +49,56 @@ pub struct AudioRecorder {
     started_at: Instant,
 }
 
+/// Decouples the CoreAudio / CPAL callback lifetime from `Sender<Vec<f32>>`.
+/// Upstream `cpal 0.15.3` has an `Arc` reference cycle on non-default macOS input devices
+/// that keeps `StreamInner` (and the callback closure) alive even after `drop(stream)`.
+/// Clearing `tx` explicitly in `close()` guarantees the ASR worker `rx.recv()` always sees EOF.
+struct SharedCaptureChannel {
+    stopped: AtomicBool,
+    tx: Mutex<Option<Sender<Vec<f32>>>>,
+}
+
+impl SharedCaptureChannel {
+    fn new(tx: Option<Sender<Vec<f32>>>) -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            tx: Mutex::new(tx),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn send_chunk(&self, chunk: Vec<f32>) {
+        if self.is_stopped() {
+            return;
+        }
+        if let Ok(guard) = self.tx.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(chunk);
+            }
+        }
+    }
+
+    fn mark_stopped(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn close(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.tx.lock() {
+            *guard = None;
+        }
+    }
+}
+
 fn build_and_play_stream(
     device: &cpal::Device,
     total_samples: &Arc<Mutex<usize>>,
     level_peak: &Arc<Mutex<f32>>,
     session_max_peak: &Arc<Mutex<f32>>,
-    chunk_tx: Option<&Sender<Vec<f32>>>,
+    capture_chan: &Arc<SharedCaptureChannel>,
 ) -> Result<cpal::Stream, String> {
     let supported = device
         .default_input_config()
@@ -67,11 +112,11 @@ fn build_and_play_stream(
     let count_clone = Arc::clone(total_samples);
     let peak_clone = Arc::clone(level_peak);
     let session_peak_clone = Arc::clone(session_max_peak);
-    let tx_clone = chunk_tx.cloned();
+    let chan_clone = Arc::clone(capture_chan);
 
     let stream = match sample_format {
         SampleFormat::F32 => {
-            let tx = tx_clone.clone();
+            let chan = Arc::clone(&chan_clone);
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
@@ -82,7 +127,7 @@ fn build_and_play_stream(
                         &count_clone,
                         &peak_clone,
                         &session_peak_clone,
-                        tx.as_ref(),
+                        &chan,
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -90,10 +135,13 @@ fn build_and_play_stream(
             )
         }
         SampleFormat::I16 => {
-            let tx = tx_clone.clone();
+            let chan = Arc::clone(&chan_clone);
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
+                    if chan.is_stopped() {
+                        return;
+                    }
                     let converted: Vec<f32> =
                         data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
                     push_interleaved_f32(
@@ -103,7 +151,7 @@ fn build_and_play_stream(
                         &count_clone,
                         &peak_clone,
                         &session_peak_clone,
-                        tx.as_ref(),
+                        &chan,
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -111,10 +159,13 @@ fn build_and_play_stream(
             )
         }
         SampleFormat::I32 => {
-            let tx = tx_clone.clone();
+            let chan = Arc::clone(&chan_clone);
             device.build_input_stream(
                 &config,
                 move |data: &[i32], _| {
+                    if chan.is_stopped() {
+                        return;
+                    }
                     let converted: Vec<f32> =
                         data.iter().map(|&s| s as f32 / i32::MAX as f32).collect();
                     push_interleaved_f32(
@@ -124,7 +175,7 @@ fn build_and_play_stream(
                         &count_clone,
                         &peak_clone,
                         &session_peak_clone,
-                        tx.as_ref(),
+                        &chan,
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -132,10 +183,13 @@ fn build_and_play_stream(
             )
         }
         SampleFormat::U16 => {
-            let tx = tx_clone.clone();
+            let chan = Arc::clone(&chan_clone);
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
+                    if chan.is_stopped() {
+                        return;
+                    }
                     let converted: Vec<f32> = data
                         .iter()
                         .map(|&s| (s as f32 - 32768.0) / 32768.0)
@@ -147,7 +201,7 @@ fn build_and_play_stream(
                         &count_clone,
                         &peak_clone,
                         &session_peak_clone,
-                        tx.as_ref(),
+                        &chan,
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -180,45 +234,64 @@ impl AudioRecorder {
             let total_samples = Arc::new(Mutex::new(0_usize));
             let level_peak = Arc::new(Mutex::new(0.0_f32));
             let session_max_peak = Arc::new(Mutex::new(0.0_f32));
+            let capture_chan = Arc::new(SharedCaptureChannel::new(chunk_tx));
 
-            let preferred_device = preferred_mic.as_ref().and_then(|wanted| {
-                host.input_devices()
-                    .ok()
-                    .and_then(|mut list| {
-                        list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str()))
-                    })
-            });
+            let default_device = host.default_input_device();
+            let default_name = default_device.as_ref().and_then(|d| d.name().ok());
+            let wants_default = match preferred_mic.as_deref().map(str::trim) {
+                None | Some("") => true,
+                Some(wanted) => default_name.as_deref() == Some(wanted),
+            };
 
-            let stream_res = if let Some(dev) = preferred_device {
-                match build_and_play_stream(
-                    &dev,
-                    &total_samples,
-                    &level_peak,
-                    &session_max_peak,
-                    chunk_tx.as_ref(),
-                ) {
-                    Ok(s) => Ok(s),
-                    Err(preferred_err) => {
-                        if let Some(default_dev) = host.default_input_device() {
-                            build_and_play_stream(
-                                &default_dev,
-                                &total_samples,
-                                &level_peak,
-                                &session_max_peak,
-                                chunk_tx.as_ref(),
-                            )
-                        } else {
-                            Err(preferred_err)
+            let stream_res = if !wants_default {
+                let preferred_device = preferred_mic.as_ref().and_then(|wanted| {
+                    host.input_devices()
+                        .ok()
+                        .and_then(|mut list| {
+                            list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str()))
+                        })
+                });
+                if let Some(dev) = preferred_device {
+                    match build_and_play_stream(
+                        &dev,
+                        &total_samples,
+                        &level_peak,
+                        &session_max_peak,
+                        &capture_chan,
+                    ) {
+                        Ok(s) => Ok(s),
+                        Err(preferred_err) => {
+                            if let Some(default_dev) = default_device {
+                                build_and_play_stream(
+                                    &default_dev,
+                                    &total_samples,
+                                    &level_peak,
+                                    &session_max_peak,
+                                    &capture_chan,
+                                )
+                            } else {
+                                Err(preferred_err)
+                            }
                         }
                     }
+                } else if let Some(default_dev) = default_device {
+                    build_and_play_stream(
+                        &default_dev,
+                        &total_samples,
+                        &level_peak,
+                        &session_max_peak,
+                        &capture_chan,
+                    )
+                } else {
+                    Err("未检测到可用麦克风输入设备".to_string())
                 }
-            } else if let Some(default_dev) = host.default_input_device() {
+            } else if let Some(default_dev) = default_device {
                 build_and_play_stream(
                     &default_dev,
                     &total_samples,
                     &level_peak,
                     &session_max_peak,
-                    chunk_tx.as_ref(),
+                    &capture_chan,
                 )
             } else {
                 Err("未检测到可用麦克风输入设备".to_string())
@@ -227,6 +300,7 @@ impl AudioRecorder {
             let stream = match stream_res {
                 Ok(s) => s,
                 Err(e) => {
+                    capture_chan.close();
                     let _ = ready_tx.send(Err(e));
                     return (0, 0.0);
                 }
@@ -249,8 +323,10 @@ impl AudioRecorder {
                 }
             }
 
+            capture_chan.mark_stopped();
+            let _ = stream.pause();
+            capture_chan.close();
             drop(stream);
-            drop(chunk_tx);
             let _ = app.emit("audio-level", 0.0_f32);
             let count = *total_samples.lock().unwrap();
             let max_peak = *session_max_peak.lock().unwrap();
@@ -316,9 +392,9 @@ fn push_interleaved_f32(
     total_samples: &Arc<Mutex<usize>>,
     peak_out: &Arc<Mutex<f32>>,
     session_max_peak: &Arc<Mutex<f32>>,
-    chunk_tx: Option<&Sender<Vec<f32>>>,
+    capture_chan: &Arc<SharedCaptureChannel>,
 ) {
-    if data.is_empty() {
+    if data.is_empty() || capture_chan.is_stopped() {
         return;
     }
     let (resampled, rms) = mix_interleaved_f32_to_16k_mono(data, channels, src_rate);
@@ -336,9 +412,7 @@ fn push_interleaved_f32(
     if let Ok(mut guard) = total_samples.lock() {
         *guard += resampled.len();
     }
-    if let Some(tx) = chunk_tx {
-        let _ = tx.send(resampled);
-    }
+    capture_chan.send_chunk(resampled);
 }
 
 /// Anti-aliased box-averaging decimation (averages all source samples inside each target 16kHz window).
@@ -388,5 +462,23 @@ mod tests {
         assert_eq!(out.len(), 1600);
         assert!((out[0] - 0.42).abs() < 1e-5);
         assert!((out[1599] - 0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shared_capture_channel_disconnects_receiver_even_when_callback_clone_leaks() {
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let capture_chan = Arc::new(SharedCaptureChannel::new(Some(tx)));
+        let leaked_callback_clone = Arc::clone(&capture_chan);
+
+        leaked_callback_clone.send_chunk(vec![0.1, 0.2]);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(100)).unwrap(), vec![0.1, 0.2]);
+
+        capture_chan.close();
+        leaked_callback_clone.send_chunk(vec![0.3, 0.4]);
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

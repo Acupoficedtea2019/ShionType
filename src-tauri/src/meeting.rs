@@ -241,12 +241,22 @@ fn spawn_wav_capture_thread(
                 (out_dev, cfg)
             }
         } else {
-            let preferred = preferred_mic.as_ref().and_then(|wanted| {
-                host.input_devices()
-                    .ok()
-                    .and_then(|mut list| list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
-            });
-            let Some(in_dev) = preferred.or_else(|| host.default_input_device()) else {
+            let default_dev = host.default_input_device();
+            let default_name = default_dev.as_ref().and_then(|d| d.name().ok());
+            let wants_default = match preferred_mic.as_deref().map(str::trim) {
+                None | Some("") => true,
+                Some(wanted) => default_name.as_deref() == Some(wanted),
+            };
+            let preferred = if !wants_default {
+                preferred_mic.as_ref().and_then(|wanted| {
+                    host.input_devices()
+                        .ok()
+                        .and_then(|mut list| list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
+                })
+            } else {
+                None
+            };
+            let Some(in_dev) = preferred.or(default_dev) else {
                 let _ = ready_tx.send(Err("未检测到可用麦克风输入设备".to_string()));
                 return 0;
             };
@@ -274,20 +284,29 @@ fn spawn_wav_capture_thread(
         let src_rate = config.sample_rate.0.max(1);
         let written_samples = Arc::new(AtomicUsize::new(0));
         let peak_meter = Arc::new(Mutex::new(0.0_f32));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let preview_tx_shared = Arc::new(Mutex::new(preview_tx));
 
         let writer_ref = Arc::clone(&wav_writer);
         let written_ref = Arc::clone(&written_samples);
         let peak_ref = Arc::clone(&peak_meter);
+        let stopped_ref = Arc::clone(&stopped);
+        let preview_tx_ref = Arc::clone(&preview_tx_shared);
 
         let handle_chunk = move |samples: &[f32]| {
+            if stopped_ref.load(Ordering::Acquire) {
+                return;
+            }
             let (mono_16k, rms) = mix_interleaved_f32_to_16k_mono(samples, channels, src_rate);
             if !mono_16k.is_empty() {
                 if let Ok(mut w) = writer_ref.lock() {
                     let _ = w.write_f32_samples(&mono_16k);
                 }
                 written_ref.fetch_add(mono_16k.len(), Ordering::Relaxed);
-                if let Some(ref ptx) = preview_tx {
-                    let _ = ptx.try_send(mono_16k);
+                if let Ok(guard) = preview_tx_ref.try_lock() {
+                    if let Some(ref ptx) = *guard {
+                        let _ = ptx.try_send(mono_16k);
+                    }
                 }
             }
             if let Ok(mut p) = peak_ref.lock() {
@@ -354,6 +373,10 @@ fn spawn_wav_capture_thread(
         let stream = match stream_res {
             Ok(s) => s,
             Err(e) => {
+                stopped.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = preview_tx_shared.lock() {
+                    *guard = None;
+                }
                 let label = if is_loopback {
                     "打开系统声音内录流失败"
                 } else {
@@ -365,6 +388,10 @@ fn spawn_wav_capture_thread(
         };
 
         if let Err(e) = stream.play() {
+            stopped.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = preview_tx_shared.lock() {
+                *guard = None;
+            }
             let _ = ready_tx.send(Err(format!("启动会议录音流失败: {e}")));
             return 0;
         }
@@ -398,6 +425,11 @@ fn spawn_wav_capture_thread(
             }
         }
 
+        stopped.store(true, Ordering::SeqCst);
+        let _ = stream.pause();
+        if let Ok(mut guard) = preview_tx_shared.lock() {
+            *guard = None;
+        }
         drop(stream);
         if let Ok(mut w) = wav_writer.lock() {
             let _ = w.finalize();
