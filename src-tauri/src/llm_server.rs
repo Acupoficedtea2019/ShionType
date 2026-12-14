@@ -1,62 +1,14 @@
-use crate::state::LlmBackend;
-use std::path::{Path, PathBuf};
+use crate::domain::LlmBackend;
+use crate::infra::paths::{
+    ensure_executable_bit, ensure_macos_dylib_symlinks, find_geniex_binary,
+    resolve_workspace_or_exe_path,
+};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
-
-/// Resolve a relative asset/model path across dev working dirs (`shion-type/` or `src-tauri/`)
-/// and packaged executable locations.
-pub fn resolve_workspace_or_exe_path(raw: &str) -> PathBuf {
-    let candidate = PathBuf::from(raw);
-    if candidate.is_absolute() {
-        return candidate;
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        let direct = cwd.join(&candidate);
-        if direct.exists() {
-            return direct;
-        }
-        if let Some(parent) = cwd.parent() {
-            let parent_cand = parent.join(&candidate);
-            if parent_cand.exists() {
-                return parent_cand;
-            }
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            let exe_cand = exe_dir.join(&candidate);
-            if exe_cand.exists() {
-                return exe_cand;
-            }
-            // In debug builds (`src-tauri/target/debug/shion-type.exe`), walk up to workspace root.
-            for ancestor in exe_dir.ancestors().take(4) {
-                let up_cand = ancestor.join(&candidate);
-                if up_cand.exists() {
-                    return up_cand;
-                }
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME") {
-        let app_sup_cand = PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("ShionType")
-            .join(&candidate);
-        if app_sup_cand.exists() {
-            return app_sup_cand;
-        }
-    }
-
-    candidate
-}
 
 pub fn parse_port_from_url(base_url: &str) -> u16 {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -171,7 +123,7 @@ impl LlamaServerHandle {
         let cand = resolve_workspace_or_exe_path(binary_raw);
         let geniex_path = if cand.is_file() {
             cand
-        } else if let Some(found) = crate::installer::find_geniex_binary() {
+        } else if let Some(found) = find_geniex_binary() {
             found
         } else {
             return Err("未找到高通 GenieX 可执行文件 (geniex.exe)，请在安装向导中重新安装或配置 GenieX".to_string());
@@ -247,10 +199,10 @@ impl LlamaServerHandle {
         let bin_dir = binary_path
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
 
-        crate::installer::ensure_macos_dylib_symlinks(&bin_dir);
-        crate::installer::ensure_executable_bit(&binary_path);
+        ensure_macos_dylib_symlinks(&bin_dir);
+        ensure_executable_bit(&binary_path);
 
         let max_threads = if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
             10

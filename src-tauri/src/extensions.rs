@@ -1,4 +1,4 @@
-use crate::state::WeatherSnapshot;
+use crate::domain::WeatherSnapshot;
 use chrono::{Datelike, Duration, Local};
 use serde::Deserialize;
 use std::time::Duration as StdDuration;

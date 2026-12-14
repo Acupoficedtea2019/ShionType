@@ -1,9 +1,11 @@
 mod asr;
 mod audio;
+mod domain;
 mod extensions;
 mod fact_guard;
 mod history_projects;
 mod hotwords;
+mod infra;
 mod installer;
 mod llm;
 mod llm_server;
@@ -1735,7 +1737,7 @@ fn get_recent_startup_log(state: State<'_, AppState>) -> String {
         .map(|rt| rt.config.llm_binary_path.clone())
         .unwrap_or_default();
     if !llama_bin.trim().is_empty() {
-        if let Some(llama_dir) = llm_server::resolve_workspace_or_exe_path(&llama_bin).parent() {
+        if let Some(llama_dir) = infra::paths::resolve_workspace_or_exe_path(&llama_bin).parent() {
             let llama_log = llama_dir.join("llama-server.log");
             let llama_tail = read_tail_lines(&llama_log, 20);
             if !llama_tail.is_empty() {
@@ -3226,12 +3228,9 @@ fn setup_vault_pin(
         .vault
         .lock()
         .map_err(|_| "vault lock poisoned".to_string())?;
-    let st = vault.setup_pin_with_meetings(
-        &state.logs_dir,
-        Some(&state.meetings_dir),
-        &pin,
-        &confirm_pin,
-    )?;
+    let st = vault.setup_pin_with_hook(&state.logs_dir, &pin, &confirm_pin, |pk| {
+        meeting::migrate_plaintext_meetings_to_vault(&state.meetings_dir, pk)
+    })?;
     state.hydrate_personal_memories_locked(&vault);
     Ok(st)
 }
@@ -5050,7 +5049,7 @@ async fn install_qwen3_asr(
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        let asr_dir = llm_server::resolve_workspace_or_exe_path(&asr_dir_raw);
+        let asr_dir = infra::paths::resolve_workspace_or_exe_path(&asr_dir_raw);
         let dest_dir = asr_dir.join(spec.dir_name);
         if let Err(e) = std::fs::create_dir_all(dest_dir.join("tokenizer")) {
             let msg = format!("创建 Qwen3-ASR 目录失败: {e}");

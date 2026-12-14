@@ -1,4 +1,4 @@
-use crate::state::{AppConfig, DraftSegment, VoiceSnippet};
+use crate::domain::{AppConfig, DraftSegment, VoiceSnippet};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -596,7 +596,7 @@ pub fn export_glossary_markdown(hotwords: &[String], snippets: &[VoiceSnippet]) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::InputMode;
+    use crate::domain::InputMode;
 
     #[test]
     fn config_round_trip() {

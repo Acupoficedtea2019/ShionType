@@ -1,6 +1,7 @@
-use crate::installer;
-use crate::llm_server::resolve_workspace_or_exe_path;
-use crate::state::AppConfig;
+use crate::domain::{whisper_binary_name, AppConfig, WHISPER_TURBO_MODEL_FILENAME};
+use crate::infra::paths::{
+    ensure_executable_bit, ensure_macos_dylib_symlinks, resolve_workspace_or_exe_path,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -83,14 +84,14 @@ pub fn resolve_whisper_paths(cfg: &AppConfig) -> (PathBuf, PathBuf) {
     } else {
         root.join("bin")
             .join("whisper-server")
-            .join(installer::whisper_binary_name())
+            .join(whisper_binary_name())
     };
     let model_path = if !cfg.whisper_model_path.trim().is_empty() {
         resolve_workspace_or_exe_path(&cfg.whisper_model_path)
     } else {
         root.join("asr")
             .join("whisper")
-            .join(installer::WHISPER_TURBO_MODEL_FILENAME)
+            .join(WHISPER_TURBO_MODEL_FILENAME)
     };
     (bin_path, model_path)
 }
@@ -216,8 +217,8 @@ impl WhisperServerHandle {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
-        installer::ensure_macos_dylib_symlinks(&bin_dir);
-        installer::ensure_executable_bit(binary_path);
+        ensure_macos_dylib_symlinks(&bin_dir);
+        ensure_executable_bit(binary_path);
 
         let model_arg = PathBuf::from(make_whisper_cli_model_arg(&bin_dir, model_path));
         let port = parse_whisper_port(base_url);

@@ -1,7 +1,7 @@
 use crate::platform::{
     compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
 };
-use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
+use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_ulong};
 use std::path::PathBuf;

@@ -1,7 +1,7 @@
 use crate::platform::{
     compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
 };
-use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
+use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -1372,7 +1372,7 @@ unsafe extern "system" fn daemon_keyboard_proc(
     };
 
     if let Some(trig) = trigger {
-        let now = crate::state::epoch_ms_now();
+        let now = crate::domain::epoch_ms_now();
         let prev = shared.last_spawn_epoch_ms.load(Ordering::Relaxed);
         if now.saturating_sub(prev) >= 2500
             && shared

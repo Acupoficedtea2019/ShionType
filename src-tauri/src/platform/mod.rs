@@ -3,7 +3,7 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use crate::state::{HotkeyBinding, HotkeyRuntimeConfig};
+use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::Duration;
@@ -465,7 +465,7 @@ pub fn ensure_single_instance_or_activate_existing(focus_existing: bool) -> bool
     }
 }
 
-pub fn is_hotkey_binding_currently_pressed(binding: &crate::state::HotkeyBinding) -> bool {
+pub fn is_hotkey_binding_currently_pressed(binding: &crate::domain::HotkeyBinding) -> bool {
     #[cfg(target_os = "windows")]
     {
         return windows::is_hotkey_binding_currently_pressed(binding);

@@ -1,5 +1,5 @@
-use crate::llm_server::resolve_workspace_or_exe_path;
-use crate::state::AsrEngineMode;
+use crate::domain::AsrEngineMode;
+use crate::infra::paths::resolve_workspace_or_exe_path;
 use serde::{Deserialize, Serialize};
 use sherpa_onnx::{
     OfflineQwen3ASRModelConfig, OfflineRecognizer, OfflineRecognizerConfig,
@@ -77,7 +77,7 @@ fn pick_non_empty_file(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
 }
 
 pub fn resolve_qwen3_asr_files(asr_dir: &Path, variant: &str) -> Option<Qwen3AsrPaths> {
-    let spec = crate::installer::qwen3_asr_spec(variant)?;
+    let spec = crate::domain::qwen3_asr_spec(variant)?;
     let sub = asr_dir.join(spec.dir_name);
     let conv_frontend = sub.join("conv_frontend.onnx");
     if !non_empty_file(&conv_frontend) {

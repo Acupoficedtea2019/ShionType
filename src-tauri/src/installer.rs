@@ -1,7 +1,11 @@
 use crate::asr;
-use crate::llm_server::resolve_workspace_or_exe_path;
-use crate::state::{
+use crate::domain::{
     AppConfig, CloudApiConfig, DownloadMirror, EngineSource, LlmBackend, LlmTier,
+};
+pub use crate::domain::specs::*;
+use crate::infra::paths::resolve_workspace_or_exe_path;
+pub use crate::infra::paths::{
+    ensure_executable_bit, ensure_macos_dylib_symlinks, find_geniex_binary,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -75,72 +79,6 @@ pub struct SetupProgressEvent {
     pub error_message: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TierModelSpec {
-    pub model_label: &'static str,
-    pub hf_repo: &'static str,
-    pub filename: &'static str,
-    pub size_mb: u64,
-}
-
-pub fn tier_spec(tier: LlmTier) -> TierModelSpec {
-    match tier {
-        LlmTier::Low2B => TierModelSpec {
-            model_label: "Qwen3.5-2B",
-            hf_repo: "unsloth/Qwen3.5-2B-GGUF",
-            filename: "Qwen3.5-2B-Q4_K_M.gguf",
-            size_mb: 1222,
-        },
-        LlmTier::Standard4B => TierModelSpec {
-            model_label: "Qwen3.5-4B",
-            hf_repo: "unsloth/Qwen3.5-4B-GGUF",
-            filename: "Qwen3.5-4B-Q4_K_M.gguf",
-            size_mb: 2614,
-        },
-        LlmTier::High9B => TierModelSpec {
-            model_label: "Qwen3.5-9B",
-            hf_repo: "unsloth/Qwen3.5-9B-GGUF",
-            filename: "Qwen3.5-9B-Q4_K_M.gguf",
-            size_mb: 5417,
-        },
-    }
-}
-
-pub fn llama_binary_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "llama-server.exe"
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        "llama-server"
-    }
-}
-
-pub const WHISPER_TURBO_HF_REPO: &str = "ggerganov/whisper.cpp";
-pub const WHISPER_TURBO_MODEL_FILENAME: &str = "ggml-large-v3-turbo-q5_0.bin";
-pub const WHISPER_TURBO_MODEL_MB: f64 = 547.4;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Qwen3AsrFileSpec {
-    pub rel_path: &'static str,
-    pub modelscope_path: &'static str,
-    pub size_mb: f64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Qwen3AsrModelSpec {
-    pub variant: &'static str,
-    pub dir_name: &'static str,
-    pub display_name: &'static str,
-    pub modelscope_repo: &'static str,
-    pub hf_repo: &'static str,
-    pub total_mb: f64,
-    pub max_total_len: i32,
-    pub max_new_tokens: i32,
-    pub files: &'static [Qwen3AsrFileSpec],
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Qwen3AsrDownloadProgress {
     pub variant: String,
@@ -152,63 +90,6 @@ pub struct Qwen3AsrDownloadProgress {
     pub finished: bool,
     pub failed: bool,
     pub error_message: Option<String>,
-}
-
-const QWEN3_ASR_06B_FILES: &[Qwen3AsrFileSpec] = &[
-    Qwen3AsrFileSpec { rel_path: "conv_frontend.onnx", modelscope_path: "model_0.6B/conv_frontend.onnx", size_mb: 42.1 },
-    Qwen3AsrFileSpec { rel_path: "encoder.int8.onnx", modelscope_path: "model_0.6B/encoder.int8.onnx", size_mb: 174.0 },
-    Qwen3AsrFileSpec { rel_path: "decoder.int8.onnx", modelscope_path: "model_0.6B/decoder.int8.onnx", size_mb: 720.9 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/vocab.json", modelscope_path: "tokenizer/vocab.json", size_mb: 2.6 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/merges.txt", modelscope_path: "tokenizer/merges.txt", size_mb: 1.6 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/tokenizer_config.json", modelscope_path: "tokenizer/tokenizer_config.json", size_mb: 0.02 },
-];
-
-const QWEN3_ASR_17B_FILES: &[Qwen3AsrFileSpec] = &[
-    Qwen3AsrFileSpec { rel_path: "conv_frontend.onnx", modelscope_path: "model_1.7B/conv_frontend.onnx", size_mb: 45.9 },
-    Qwen3AsrFileSpec { rel_path: "encoder.int8.onnx", modelscope_path: "model_1.7B/encoder.int8.onnx", size_mb: 299.7 },
-    Qwen3AsrFileSpec { rel_path: "decoder.int8.onnx", modelscope_path: "model_1.7B/decoder.int8.onnx", size_mb: 1943.1 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/vocab.json", modelscope_path: "tokenizer/vocab.json", size_mb: 2.6 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/merges.txt", modelscope_path: "tokenizer/merges.txt", size_mb: 1.6 },
-    Qwen3AsrFileSpec { rel_path: "tokenizer/tokenizer_config.json", modelscope_path: "tokenizer/tokenizer_config.json", size_mb: 0.02 },
-];
-
-pub fn qwen3_asr_spec(variant: &str) -> Option<Qwen3AsrModelSpec> {
-    match variant.trim().to_ascii_lowercase().as_str() {
-        "0.6b" | "06b" | "qwen3_asr_06b" => Some(Qwen3AsrModelSpec {
-            variant: "0.6b",
-            dir_name: "qwen3-asr-0.6b",
-            display_name: "Qwen3-ASR 0.6B (INT8)",
-            modelscope_repo: "zengshuishui/Qwen3-ASR-onnx",
-            hf_repo: "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-            total_mb: 941.2,
-            max_total_len: 512,
-            max_new_tokens: 128,
-            files: QWEN3_ASR_06B_FILES,
-        }),
-        "1.7b" | "17b" | "qwen3_asr_17b" => Some(Qwen3AsrModelSpec {
-            variant: "1.7b",
-            dir_name: "qwen3-asr-1.7b",
-            display_name: "Qwen3-ASR 1.7B (INT8)",
-            modelscope_repo: "zengshuishui/Qwen3-ASR-onnx",
-            hf_repo: "thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8",
-            total_mb: 2292.9,
-            max_total_len: 512,
-            max_new_tokens: 128,
-            files: QWEN3_ASR_17B_FILES,
-        }),
-        _ => None,
-    }
-}
-
-pub fn whisper_binary_name() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "whisper-server.exe"
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        "whisper-server"
-    }
 }
 
 pub fn whisper_windows_archive(use_cuda: bool) -> (&'static str, &'static str, f64) {
@@ -302,60 +183,6 @@ pub fn build_qnn_urls(
         }
         DownloadMirror::CnMirror | DownloadMirror::GithubOfficial => vec![official_url.to_string()],
     }
-}
-
-pub fn find_geniex_binary() -> Option<PathBuf> {
-    let exe_name = if cfg!(target_os = "windows") {
-        "geniex.exe"
-    } else {
-        "geniex"
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(exe_name);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let mut candidates = Vec::new();
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let local_pb = PathBuf::from(local);
-            candidates.push(local_pb.join("Programs").join("GenieX").join(exe_name));
-            candidates.push(
-                local_pb
-                    .join("Programs")
-                    .join("Qualcomm")
-                    .join("GenieX")
-                    .join(exe_name),
-            );
-            candidates.push(local_pb.join("GenieX").join(exe_name));
-        }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            let pf_pb = PathBuf::from(pf);
-            candidates.push(pf_pb.join("GenieX").join(exe_name));
-            candidates.push(pf_pb.join("Qualcomm").join("GenieX").join(exe_name));
-        }
-        if let Ok(profile) = std::env::var("USERPROFILE") {
-            candidates.push(
-                PathBuf::from(profile)
-                    .join(".geniex")
-                    .join("bin")
-                    .join(exe_name),
-            );
-        }
-        for cand in candidates {
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-
-    None
 }
 
 pub fn detect_snapdragon_chipset(
@@ -1018,86 +845,6 @@ pub fn run_tar_extract_fmt(
     Ok(())
 }
 
-pub fn ensure_executable_bit(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(path, perms);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-}
-
-#[cfg_attr(not(unix), allow(dead_code))]
-pub fn parse_versioned_dylib_name(fname: &str) -> Option<(&str, &str)> {
-    let base = fname.strip_suffix(".dylib")?;
-    let mut parts = base.rsplitn(4, '.');
-    let patch = parts.next()?;
-    let minor = parts.next()?;
-    let major = parts.next()?;
-    let stem = parts.next()?;
-    if stem.is_empty()
-        || [major, minor, patch]
-            .iter()
-            .any(|seg| seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    Some((stem, major))
-}
-
-pub fn ensure_macos_dylib_symlinks(bin_dir: &Path) {
-    #[cfg(unix)]
-    {
-        if let Ok(entries) = fs::read_dir(bin_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
-                };
-                if meta.is_dir() || meta.file_type().is_symlink() {
-                    continue;
-                }
-                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Some((stem, major)) = parse_versioned_dylib_name(fname) {
-                    let ver_alias = format!("{stem}.{major}.dylib");
-                    let ver_path = bin_dir.join(&ver_alias);
-                    if fs::symlink_metadata(&ver_path).is_err() {
-                        let _ = std::os::unix::fs::symlink(fname, &ver_path);
-                    }
-                    let unver_alias = format!("{stem}.dylib");
-                    let unver_path = bin_dir.join(&unver_alias);
-                    if fs::symlink_metadata(&unver_path).is_err() {
-                        let _ = std::os::unix::fs::symlink(&ver_alias, &unver_path);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = bin_dir;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("xattr")
-            .args(["-cr", bin_dir.to_string_lossy().as_ref()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 pub fn flatten_llama_dir(src_dir: &Path, dest_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
     let mut stack = vec![src_dir.to_path_buf()];
@@ -1246,6 +993,7 @@ pub fn move_matching_files_recursive(src_dir: &Path, dest_dir: &Path, names: &[&
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infra::paths::parse_versioned_dylib_name;
 
     #[test]
     fn mirror_url_builders_respect_selected_mirror() {

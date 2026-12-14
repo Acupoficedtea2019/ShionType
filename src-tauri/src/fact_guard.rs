@@ -1,4 +1,4 @@
-use crate::state::PunctuationStyle;
+use crate::domain::{strip_all_punctuation, PunctuationStyle};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1305,7 +1305,7 @@ pub fn safe_fallback(raw_text: &str, facts: &ProtectedFacts, style: PunctuationS
         }
     }
     match style {
-        PunctuationStyle::RawNoPunct => crate::llm::strip_all_punctuation(&cleaned),
+        PunctuationStyle::RawNoPunct => strip_all_punctuation(&cleaned),
         PunctuationStyle::CasualNoPeriod => {
             cleaned.trim_end_matches(['。', '.']).trim().to_string()
         }

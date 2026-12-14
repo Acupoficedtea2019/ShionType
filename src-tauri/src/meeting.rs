@@ -1,8 +1,9 @@
 use crate::asr::StreamingAsrEngine;
 use crate::audio::mix_interleaved_f32_to_16k_mono;
+use crate::domain::{DownloadMirror, MeetingMode, MeetingRecord, MeetingUtterance, RecordScope};
+use crate::infra::paths::resolve_workspace_or_exe_path;
 use crate::installer;
 use crate::llm;
-use crate::state::{DownloadMirror, MeetingMode, MeetingRecord, MeetingUtterance};
 use chrono::Local;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
@@ -523,13 +524,13 @@ impl MeetingRecorderHandle {
 }
 
 pub fn resolve_diarization_dir(asr_model_dir: &str) -> PathBuf {
-    let asr_path = crate::llm_server::resolve_workspace_or_exe_path(asr_model_dir);
+    let asr_path = resolve_workspace_or_exe_path(asr_model_dir);
     if asr_path.file_name().and_then(|s| s.to_str()) == Some("asr") {
         if let Some(parent) = asr_path.parent() {
             return parent.join("diarization");
         }
     }
-    crate::llm_server::resolve_workspace_or_exe_path("models/diarization")
+    resolve_workspace_or_exe_path("models/diarization")
 }
 
 fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
@@ -1001,10 +1002,10 @@ pub struct MeetingRecordSummary {
     pub markdown_path: String,
 }
 
-pub fn scoped_meetings_dir(meetings_dir: &Path, scope: crate::state::RecordScope) -> PathBuf {
+pub fn scoped_meetings_dir(meetings_dir: &Path, scope: RecordScope) -> PathBuf {
     match scope {
-        crate::state::RecordScope::Local => meetings_dir.join("local"),
-        crate::state::RecordScope::Cloud => meetings_dir.join("cloud"),
+        RecordScope::Local => meetings_dir.join("local"),
+        RecordScope::Cloud => meetings_dir.join("cloud"),
     }
 }
 
@@ -1024,14 +1025,14 @@ fn validate_meeting_id(id: &str) -> Result<&str, String> {
 
 fn resolve_existing_meeting_dir(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     id: &str,
 ) -> Option<PathBuf> {
     let scoped = scoped_meetings_dir(meetings_dir, scope).join(id);
     if scoped.is_dir() {
         return Some(scoped);
     }
-    if scope == crate::state::RecordScope::Local {
+    if scope == RecordScope::Local {
         let legacy = meetings_dir.join(id);
         if legacy.is_dir() && (legacy.join("record.shionmeet").is_file() || legacy.join("record.json").is_file()) {
             return Some(legacy);
@@ -1194,8 +1195,8 @@ pub fn migrate_plaintext_meetings_to_vault(
     meetings_dir: &Path,
     public_key: &[u8; 32],
 ) -> Result<(), String> {
-    let local_root = scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Local);
-    let cloud_root = scoped_meetings_dir(meetings_dir, crate::state::RecordScope::Cloud);
+    let local_root = scoped_meetings_dir(meetings_dir, RecordScope::Local);
+    let cloud_root = scoped_meetings_dir(meetings_dir, RecordScope::Cloud);
 
     // 1. Migrate scoped local/ and cloud/ meeting folders (records + WAV audio).
     for dir in [&local_root, &cloud_root] {
@@ -1261,7 +1262,7 @@ pub fn migrate_plaintext_meetings_to_vault(
 
 pub fn save_meeting_record_vault(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     logs_dir: &Path,
     record: &mut MeetingRecord,
 ) -> Result<(), String> {
@@ -1293,7 +1294,7 @@ fn load_meeting_from_dir(
 
 pub fn load_meeting_record_vault(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     logs_dir: &Path,
     vault: &crate::vault::VaultManager,
     id: &str,
@@ -1346,7 +1347,7 @@ fn collect_meeting_summaries_from_dir(
 
 pub fn list_meeting_records_vault(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     logs_dir: &Path,
     vault: &crate::vault::VaultManager,
 ) -> Result<Vec<MeetingRecordSummary>, String> {
@@ -1355,7 +1356,7 @@ pub fn list_meeting_records_vault(
     let mut items = Vec::new();
     let scoped = scoped_meetings_dir(meetings_dir, scope);
     collect_meeting_summaries_from_dir(&scoped, logs_dir, vault, &mut seen_ids, &mut items);
-    if scope == crate::state::RecordScope::Local {
+    if scope == RecordScope::Local {
         collect_meeting_summaries_from_dir(meetings_dir, logs_dir, vault, &mut seen_ids, &mut items);
     }
     items.sort_by(|a, b| b.id.cmp(&a.id));
@@ -1364,7 +1365,7 @@ pub fn list_meeting_records_vault(
 
 pub fn rename_speaker_in_record_vault(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     logs_dir: &Path,
     vault: &crate::vault::VaultManager,
     id: &str,
@@ -1392,7 +1393,7 @@ pub fn rename_speaker_in_record_vault(
 
 pub fn delete_meeting_record_scoped(
     meetings_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     logs_dir: &Path,
     vault: &crate::vault::VaultManager,
     id: &str,
@@ -1643,7 +1644,9 @@ mod tests {
         assert!(meetings_dir.join("20261212_100000").join("record.json").is_file());
 
         let mut mgr = crate::vault::VaultManager::new();
-        mgr.setup_pin_with_meetings(&logs_dir, Some(&meetings_dir), "AA1122", "AA1122")
+        mgr.setup_pin_with_hook(&logs_dir, "AA1122", "AA1122", |pk| {
+            migrate_plaintext_meetings_to_vault(&meetings_dir, pk)
+        })
             .unwrap();
         assert!(!meetings_dir.join("20261212_100000").join("record.json").exists());
         assert!(meetings_dir.join("20261212_100000").join("record.shionmeet").is_file());
@@ -1663,7 +1666,7 @@ mod tests {
         };
         save_meeting_record_vault(
             &meetings_dir,
-            crate::state::RecordScope::Cloud,
+            RecordScope::Cloud,
             &logs_dir,
             &mut cloud_rec,
         )
@@ -1677,7 +1680,7 @@ mod tests {
         // Must deny listing while locked.
         assert!(list_meeting_records_vault(
             &meetings_dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             &logs_dir,
             &mgr,
         )
@@ -1686,14 +1689,14 @@ mod tests {
         mgr.unlock(&logs_dir, "AA1122").unwrap();
         let local_list = list_meeting_records_vault(
             &meetings_dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             &logs_dir,
             &mgr,
         )
         .unwrap();
         let cloud_list = list_meeting_records_vault(
             &meetings_dir,
-            crate::state::RecordScope::Cloud,
+            RecordScope::Cloud,
             &logs_dir,
             &mgr,
         )
@@ -1742,14 +1745,16 @@ mod tests {
 
         // 2. Orphan root audio folder whose encrypted record lives under meetings/local/<id>/
         let orphan_root_dir = meetings_dir.join("20261213_100000");
-        let orphan_scoped_dir = scoped_meetings_dir(&meetings_dir, crate::state::RecordScope::Local)
+        let orphan_scoped_dir = scoped_meetings_dir(&meetings_dir, RecordScope::Local)
             .join("20261213_100000");
         fs::create_dir_all(&orphan_root_dir).unwrap();
         fs::create_dir_all(&orphan_scoped_dir).unwrap();
         write_demo_wav(&orphan_root_dir.join("mic.wav"), &legacy_samples);
 
         let mut mgr = crate::vault::VaultManager::new();
-        mgr.setup_pin_with_meetings(&logs_dir, Some(&meetings_dir), "AA1122", "AA1122")
+        mgr.setup_pin_with_hook(&logs_dir, "AA1122", "AA1122", |pk| {
+            migrate_plaintext_meetings_to_vault(&meetings_dir, pk)
+        })
             .unwrap();
 
         let mut orphan_rec = MeetingRecord {
@@ -1765,7 +1770,7 @@ mod tests {
         };
         save_meeting_record_vault(
             &meetings_dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             &logs_dir,
             &mut orphan_rec,
         )
@@ -1791,7 +1796,7 @@ mod tests {
 
         // 3. New meeting recording while vault is locked must encrypt directly into scoped dest_dir
         mgr.lock();
-        let new_dest = scoped_meetings_dir(&meetings_dir, crate::state::RecordScope::Cloud)
+        let new_dest = scoped_meetings_dir(&meetings_dir, RecordScope::Cloud)
             .join("20261214_010000");
         fs::create_dir_all(&new_dest).unwrap();
         let mic_tmp = new_dest.join("mic.wav");

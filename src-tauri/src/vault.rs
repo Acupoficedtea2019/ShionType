@@ -1,3 +1,4 @@
+use crate::domain::RecordScope;
 use crate::storage::{self, ConversionLogEntry};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -149,15 +150,15 @@ pub fn summaries_dir(logs_dir: &Path) -> PathBuf {
     logs_dir.join("summaries")
 }
 
-pub fn scoped_logs_dir(logs_dir: &Path, scope: crate::state::RecordScope) -> PathBuf {
+pub fn scoped_logs_dir(logs_dir: &Path, scope: RecordScope) -> PathBuf {
     match scope {
-        crate::state::RecordScope::Local => logs_dir.join("local"),
-        crate::state::RecordScope::Cloud => logs_dir.join("cloud"),
+        RecordScope::Local => logs_dir.join("local"),
+        RecordScope::Cloud => logs_dir.join("cloud"),
     }
 }
 
 #[allow(dead_code)]
-pub fn scoped_summaries_dir(logs_dir: &Path, scope: crate::state::RecordScope) -> PathBuf {
+pub fn scoped_summaries_dir(logs_dir: &Path, scope: RecordScope) -> PathBuf {
     summaries_dir(&scoped_logs_dir(logs_dir, scope))
 }
 
@@ -721,16 +722,19 @@ impl VaultManager {
         pin: &str,
         confirm_pin: &str,
     ) -> Result<VaultStatus, String> {
-        self.setup_pin_with_meetings(logs_dir, None, pin, confirm_pin)
+        self.setup_pin_with_hook(logs_dir, pin, confirm_pin, |_| Ok(()))
     }
 
-    pub fn setup_pin_with_meetings(
+    pub fn setup_pin_with_hook<F>(
         &mut self,
         logs_dir: &Path,
-        meetings_dir: Option<&Path>,
         pin: &str,
         confirm_pin: &str,
-    ) -> Result<VaultStatus, String> {
+        migrate_extra: F,
+    ) -> Result<VaultStatus, String>
+    where
+        F: FnOnce(&[u8; 32]) -> Result<(), String>,
+    {
         if is_vault_initialized(logs_dir) {
             return Err("隐私密码已存在，请直接使用验证解锁或修改密码".to_string());
         }
@@ -773,19 +777,17 @@ impl VaultManager {
         };
         save_meta(logs_dir, &meta)?;
 
-        // Migrate any pre-existing plaintext logs & plain summaries (legacy root, local/, cloud/) and meetings into encrypted format.
+        // Migrate any pre-existing plaintext logs & plain summaries (legacy root, local/, cloud/) and optional extra directories into encrypted format.
         migrate_plaintext_dir_to_vault(logs_dir, public.as_bytes())?;
-        let local_dir = scoped_logs_dir(logs_dir, crate::state::RecordScope::Local);
+        let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
         if local_dir.is_dir() {
             migrate_plaintext_dir_to_vault(&local_dir, public.as_bytes())?;
         }
-        let cloud_dir = scoped_logs_dir(logs_dir, crate::state::RecordScope::Cloud);
+        let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
         if cloud_dir.is_dir() {
             migrate_plaintext_dir_to_vault(&cloud_dir, public.as_bytes())?;
         }
-        if let Some(m_dir) = meetings_dir {
-            crate::meeting::migrate_plaintext_meetings_to_vault(m_dir, public.as_bytes())?;
-        }
+        migrate_extra(public.as_bytes())?;
 
         self.lock();
         self.unlocked_secret = Some(secret_bytes);
@@ -917,8 +919,8 @@ impl VaultManager {
         let _ = fs::remove_file(meta_path(logs_dir));
         for dir in [
             logs_dir.to_path_buf(),
-            scoped_logs_dir(logs_dir, crate::state::RecordScope::Local),
-            scoped_logs_dir(logs_dir, crate::state::RecordScope::Cloud),
+            scoped_logs_dir(logs_dir, RecordScope::Local),
+            scoped_logs_dir(logs_dir, RecordScope::Cloud),
         ] {
             if let Ok(read_dir) = fs::read_dir(&dir) {
                 for entry in read_dir.flatten() {
@@ -993,13 +995,13 @@ impl VaultManager {
     pub fn list_log_dates_scoped(
         &self,
         logs_dir: &Path,
-        scope: crate::state::RecordScope,
+        scope: RecordScope,
     ) -> Result<Vec<String>, String> {
         self.require_unlocked(logs_dir)?;
         let mut dates = BTreeSet::new();
         let scoped = scoped_logs_dir(logs_dir, scope);
         collect_dates_from_dir(&scoped, &mut dates);
-        if scope == crate::state::RecordScope::Local {
+        if scope == RecordScope::Local {
             collect_dates_from_dir(logs_dir, &mut dates);
         }
         Ok(dates.into_iter().rev().collect())
@@ -1019,13 +1021,13 @@ impl VaultManager {
     pub fn read_day_entries_scoped(
         &self,
         logs_dir: &Path,
-        scope: crate::state::RecordScope,
+        scope: RecordScope,
         date: &str,
     ) -> Result<Vec<StoredLogEntry>, String> {
         let date = validate_date_str(date)?;
         self.require_unlocked(logs_dir)?;
         let mut out = Vec::new();
-        if scope == crate::state::RecordScope::Local {
+        if scope == RecordScope::Local {
             out.extend(self.read_day_entries_from_dir(logs_dir, date)?);
         }
         let scoped = scoped_logs_dir(logs_dir, scope);
@@ -1082,7 +1084,7 @@ impl VaultManager {
     pub fn load_summary_decrypted_scoped(
         &self,
         logs_dir: &Path,
-        scope: crate::state::RecordScope,
+        scope: RecordScope,
         date: &str,
     ) -> Result<Option<Vec<u8>>, String> {
         let date = validate_date_str(date)?;
@@ -1091,7 +1093,7 @@ impl VaultManager {
         if let Some(bytes) = self.load_summary_from_dir(&scoped, date)? {
             return Ok(Some(bytes));
         }
-        if scope == crate::state::RecordScope::Local {
+        if scope == RecordScope::Local {
             return self.load_summary_from_dir(logs_dir, date);
         }
         Ok(None)
@@ -1125,7 +1127,7 @@ impl VaultManager {
     pub fn update_day_entry_scoped(
         &self,
         vault_root_dir: &Path,
-        scope: crate::state::RecordScope,
+        scope: RecordScope,
         date: &str,
         entry_id: &str,
         new_polished_text: &str,
@@ -1134,7 +1136,7 @@ impl VaultManager {
         self.require_unlocked(vault_root_dir)?;
 
         let mut candidate_dirs = vec![scoped_logs_dir(vault_root_dir, scope)];
-        if scope == crate::state::RecordScope::Local {
+        if scope == RecordScope::Local {
             candidate_dirs.push(vault_root_dir.to_path_buf());
         }
 
@@ -1213,7 +1215,7 @@ impl VaultManager {
     pub fn load_memory_decrypted_scoped(
         &self,
         vault_root_dir: &Path,
-        scope: crate::state::RecordScope,
+        scope: RecordScope,
     ) -> Result<Option<Vec<u8>>, String> {
         self.require_unlocked(vault_root_dir)?;
         let scoped = scoped_logs_dir(vault_root_dir, scope);
@@ -1382,7 +1384,7 @@ fn migrate_plaintext_dir_to_vault(logs_dir: &Path, public_key: &[u8; 32]) -> Res
 
 pub fn save_memory_encrypted_or_plain_scoped(
     vault_root_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     json_bytes: &[u8],
 ) -> Result<(), String> {
     let target_dir = scoped_logs_dir(vault_root_dir, scope);
@@ -1416,7 +1418,7 @@ pub fn append_encrypted_or_plain_log(
 
 pub fn append_encrypted_or_plain_log_scoped(
     vault_root_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     entry: &ConversionLogEntry,
 ) -> Result<(PathBuf, StoredLogEntry), String> {
     let target_dir = scoped_logs_dir(vault_root_dir, scope);
@@ -1459,7 +1461,7 @@ pub fn save_summary_encrypted_or_plain(
 
 pub fn save_summary_encrypted_or_plain_scoped(
     vault_root_dir: &Path,
-    scope: crate::state::RecordScope,
+    scope: RecordScope,
     date: &str,
     json_bytes: &[u8],
 ) -> Result<(), String> {
@@ -1636,13 +1638,13 @@ mod tests {
 
         let (local_path, stored_l) = append_encrypted_or_plain_log_scoped(
             &dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             &local_entry,
         )
         .unwrap();
         let (cloud_path, stored_c) = append_encrypted_or_plain_log_scoped(
             &dir,
-            crate::state::RecordScope::Cloud,
+            RecordScope::Cloud,
             &cloud_entry,
         )
         .unwrap();
@@ -1651,10 +1653,10 @@ mod tests {
         assert!(cloud_path.starts_with(dir.join("cloud")));
 
         let local_read = mgr
-            .read_day_entries_scoped(&dir, crate::state::RecordScope::Local, &stored_l.date)
+            .read_day_entries_scoped(&dir, RecordScope::Local, &stored_l.date)
             .unwrap();
         let cloud_read = mgr
-            .read_day_entries_scoped(&dir, crate::state::RecordScope::Cloud, &stored_c.date)
+            .read_day_entries_scoped(&dir, RecordScope::Cloud, &stored_c.date)
             .unwrap();
         assert_eq!(local_read.len(), 1);
         assert_eq!(local_read[0].polished_text, "本地私密日记内容。");
@@ -1688,10 +1690,10 @@ mod tests {
         )
         .unwrap();
         let local_dates = mgr
-            .list_log_dates_scoped(&dir, crate::state::RecordScope::Local)
+            .list_log_dates_scoped(&dir, RecordScope::Local)
             .unwrap();
         let cloud_dates = mgr
-            .list_log_dates_scoped(&dir, crate::state::RecordScope::Cloud)
+            .list_log_dates_scoped(&dir, RecordScope::Cloud)
             .unwrap();
         assert!(local_dates.contains(&legacy_date.to_string()));
         assert!(!cloud_dates.contains(&legacy_date.to_string()));
@@ -1776,13 +1778,13 @@ mod tests {
         };
         let (_p, stored) = append_encrypted_or_plain_log_scoped(
             &dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             &entry,
         )
         .unwrap();
         save_memory_encrypted_or_plain_scoped(
             &dir,
-            crate::state::RecordScope::Local,
+            RecordScope::Local,
             br#"{"schema_version":1,"style_profile":{"tone_summary":"test"}}"#,
         )
         .unwrap();
@@ -1794,7 +1796,7 @@ mod tests {
         assert!(!dir.join("local").join("personal_memory.json").is_file());
 
         let entries = mgr
-            .read_day_entries_scoped(&dir, crate::state::RecordScope::Local, &stored.date)
+            .read_day_entries_scoped(&dir, RecordScope::Local, &stored.date)
             .unwrap();
         assert_eq!(entries.len(), 1);
         let eid = entries[0].id.clone();
@@ -1802,7 +1804,7 @@ mod tests {
         let (before, updated) = mgr
             .update_day_entry_scoped(
                 &dir,
-                crate::state::RecordScope::Local,
+                RecordScope::Local,
                 &stored.date,
                 &eid,
                 "测试 ShionType。",
@@ -1813,12 +1815,12 @@ mod tests {
         assert!(updated.edited);
 
         let entries_after = mgr
-            .read_day_entries_scoped(&dir, crate::state::RecordScope::Local, &stored.date)
+            .read_day_entries_scoped(&dir, RecordScope::Local, &stored.date)
             .unwrap();
         assert_eq!(entries_after[0].polished_text, "测试 ShionType。");
 
         let mem_bytes = mgr
-            .load_memory_decrypted_scoped(&dir, crate::state::RecordScope::Local)
+            .load_memory_decrypted_scoped(&dir, RecordScope::Local)
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&mem_bytes).contains("tone_summary"));
