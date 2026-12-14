@@ -8,10 +8,11 @@ use tauri::{AppHandle, State};
 
 #[tauri::command]
 pub fn get_personal_memory(
+    app: AppHandle,
     state: State<'_, AppState>,
     scope: Option<RecordScope>,
 ) -> Result<PersonalMemoryStore, String> {
-    state.repo.get_personal_memory(scope)
+    state.repo.get_personal_memory(Some(&app), scope)
 }
 
 #[tauri::command]
@@ -160,6 +161,9 @@ pub fn update_personal_style_profile(
     scope: Option<RecordScope>,
     style_profile: PersonalStyleProfile,
 ) -> Result<PersonalMemoryStore, String> {
+    if !style_profile.auto_learn_enabled {
+        state.edit_learning.invalidate();
+    }
     state.repo.mutate_personal_memory(
         &app,
         scope,

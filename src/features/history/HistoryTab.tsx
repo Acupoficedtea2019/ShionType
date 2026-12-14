@@ -539,6 +539,96 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                     </div>
                   </div>
 
+                  {(() => {
+                    const dayExternalRules = (personalMemory?.correction_rules ?? []).filter(
+                      (r) =>
+                        r.source === "external_edit" &&
+                        r.status !== "dismissed" &&
+                        (r.captured_date === selectedDate ||
+                          (!r.captured_date && r.updated_at.startsWith(selectedDate))),
+                    );
+                    if (dayExternalRules.length === 0) return null;
+                    const hasAutoTomorrow = dayExternalRules.some(
+                      (r) => r.status === "pending" && r.auto_approve_eligible,
+                    );
+                    return (
+                      <div className="day-capture-strip">
+                        <div className="day-capture-head">
+                          <span>
+                            {wt.logs.externalCaptureTitle} ({dayExternalRules.length})
+                          </span>
+                          {hasAutoTomorrow && (
+                            <span className="day-capture-hint">
+                              {wt.logs.externalAutoTomorrowHint}
+                            </span>
+                          )}
+                        </div>
+                        <div className="capture-chip-row">
+                          {dayExternalRules.map((rule) => {
+                            const isAdopted = rule.status === "active";
+                            const tag = isAdopted
+                              ? rule.auto_approved
+                                ? wt.logs.captureAutoAdoptedTag
+                                : wt.logs.statusActive
+                              : rule.auto_approve_eligible
+                                ? wt.logs.captureAutoTag
+                                : wt.logs.captureManualTag;
+                            return (
+                              <span
+                                key={rule.id}
+                                className={`capture-chip ${isAdopted ? "adopted" : ""}`}
+                                title={rule.app_context_hint ?? undefined}
+                              >
+                                <span className="capture-chip-pair">
+                                  {rule.wrong} → <strong>{rule.right}</strong>
+                                </span>
+                                <span className="capture-chip-tag">{tag}</span>
+                                {rule.status === "pending" && (
+                                  <button
+                                    type="button"
+                                    className="capture-chip-btn accept"
+                                    title={wt.logs.captureAdoptTitle}
+                                    onClick={async () => {
+                                      const u = await ipc
+                                        .updateMemoryRuleStatus(
+                                          historyScope,
+                                          rule.id,
+                                          "active" as MemoryItemStatus,
+                                          false,
+                                        )
+                                        .catch(() => null);
+                                      if (u) setPersonalMemory(u);
+                                    }}
+                                  >
+                                    ✓
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="capture-chip-btn dismiss"
+                                  title={wt.logs.captureDismissTitle}
+                                  onClick={async () => {
+                                    const u = await ipc
+                                      .updateMemoryRuleStatus(
+                                        historyScope,
+                                        rule.id,
+                                        "dismissed" as MemoryItemStatus,
+                                        false,
+                                      )
+                                      .catch(() => null);
+                                    if (u) setPersonalMemory(u);
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {dayDetail.summary ? (
                     <>
                       {dayDetail.summary.keywords.length > 0 && (
@@ -959,7 +1049,13 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                             >
                               <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                                 <span className={`memory-status-pill ${rule.status}`}>
-                                  {rule.status === "active" ? wt.logs.statusActive : wt.logs.statusPending}
+                                  {rule.status === "active"
+                                    ? rule.auto_approved
+                                      ? wt.logs.captureAutoAdoptedTag
+                                      : wt.logs.statusActive
+                                    : rule.auto_approve_eligible
+                                      ? wt.logs.captureAutoTag
+                                      : wt.logs.statusPending}
                                 </span>
                                 <strong>{rule.wrong}</strong>
                                 <span style={{ color: "var(--muted)" }}>→</span>
@@ -1018,7 +1114,7 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                                         historyScope,
                                         rule.id,
                                         "dismissed" as MemoryItemStatus,
-                                        true,
+                                        rule.source !== "external_edit",
                                       )
                                       .catch(() => null);
                                     if (u) setPersonalMemory(u);

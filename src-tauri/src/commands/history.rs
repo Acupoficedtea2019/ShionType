@@ -21,11 +21,12 @@ pub fn get_history_timeline(
 
 #[tauri::command]
 pub fn get_day_review_detail(
+    app: AppHandle,
     state: State<'_, AppState>,
     date: String,
     scope: Option<RecordScope>,
 ) -> Result<DayReviewDetail, String> {
-    state.repo.get_day_review_detail(date, scope)
+    state.repo.get_day_review_detail(Some(&app), date, scope)
 }
 
 #[tauri::command]

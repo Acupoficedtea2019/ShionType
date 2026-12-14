@@ -438,6 +438,9 @@ export interface LearnedCorrectionRule {
   source: string;
   app_context_hint: string | null;
   updated_at: string;
+  captured_date?: string | null;
+  auto_approve_eligible?: boolean;
+  auto_approved?: boolean;
 }
 
 export interface DiscoveredTerm {

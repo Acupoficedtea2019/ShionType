@@ -23,6 +23,20 @@ pub struct LearnedCorrectionRule {
     pub source: String,
     pub app_context_hint: Option<String>,
     pub updated_at: String,
+    #[serde(default)]
+    pub captured_date: Option<String>,
+    #[serde(default)]
+    pub auto_approve_eligible: bool,
+    #[serde(default)]
+    pub auto_approved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternalCorrectionCandidate {
+    pub wrong: String,
+    pub right: String,
+    pub confidence: f32,
+    pub auto_approve_eligible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -530,6 +544,7 @@ pub fn upsert_correction_rule(
     } else {
         MemoryItemStatus::Pending
     };
+    let today_date = Local::now().format("%Y-%m-%d").to_string();
     let rule = LearnedCorrectionRule {
         id: slug_id("corr", &format!("{w_trim}_{r_trim}")),
         wrong: w_trim,
@@ -540,12 +555,129 @@ pub fn upsert_correction_rule(
         source: source.to_string(),
         app_context_hint: app_hint.map(str::to_string),
         updated_at: now,
+        captured_date: Some(today_date),
+        auto_approve_eligible: false,
+        auto_approved: false,
     };
     store.correction_rules.insert(0, rule.clone());
     if store.correction_rules.len() > 200 {
         store.correction_rules.truncate(200);
     }
     rule
+}
+
+pub fn record_external_edit_candidates(
+    store: &mut PersonalMemoryStore,
+    candidates: &[ExternalCorrectionCandidate],
+    app_context: Option<&str>,
+    captured_date: &str,
+) -> Vec<LearnedCorrectionRule> {
+    if !store.style_profile.auto_learn_enabled || candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let app_hint = app_context.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            classify_app_context(trimmed)
+                .map(|x| x.1)
+                .or_else(|| Some(trimmed.chars().take(36).collect()))
+        }
+    });
+    let now = now_ts();
+    let mut recorded = Vec::new();
+
+    for cand in candidates {
+        let w_trim = cand.wrong.trim();
+        let r_trim = cand.right.trim();
+        if w_trim.is_empty() || r_trim.is_empty() || w_trim == r_trim {
+            continue;
+        }
+
+        if let Some(existing) = store
+            .correction_rules
+            .iter_mut()
+            .find(|r| r.wrong.eq_ignore_ascii_case(w_trim))
+        {
+            if existing.status == MemoryItemStatus::Dismissed {
+                continue;
+            }
+            existing.right = r_trim.to_string();
+            existing.occurrences = existing.occurrences.saturating_add(1);
+            existing.confidence = existing.confidence.max(cand.confidence);
+            existing.captured_date = Some(captured_date.to_string());
+            existing.updated_at = now.clone();
+            if let Some(ref hint) = app_hint {
+                existing.app_context_hint = Some(hint.clone());
+            }
+            if existing.status == MemoryItemStatus::Pending
+                && (cand.auto_approve_eligible || existing.occurrences >= 2)
+            {
+                existing.auto_approve_eligible = true;
+            }
+            recorded.push(existing.clone());
+            continue;
+        }
+
+        let rule = LearnedCorrectionRule {
+            id: slug_id("corr", &format!("{w_trim}_{r_trim}")),
+            wrong: w_trim.to_string(),
+            right: r_trim.to_string(),
+            occurrences: 1,
+            confidence: cand.confidence,
+            status: MemoryItemStatus::Pending,
+            source: "external_edit".to_string(),
+            app_context_hint: app_hint.clone(),
+            updated_at: now.clone(),
+            captured_date: Some(captured_date.to_string()),
+            auto_approve_eligible: cand.auto_approve_eligible,
+            auto_approved: false,
+        };
+        store.correction_rules.insert(0, rule.clone());
+        recorded.push(rule);
+    }
+
+    if store.correction_rules.len() > 200 {
+        store.correction_rules.truncate(200);
+    }
+    if !recorded.is_empty() {
+        store.style_profile.total_edits_learned = store
+            .style_profile
+            .total_edits_learned
+            .saturating_add(recorded.len() as u32);
+        store.style_profile.updated_at = now;
+    }
+    recorded
+}
+
+pub fn auto_promote_expired_pending_rules(
+    store: &mut PersonalMemoryStore,
+    today_date: &str,
+) -> usize {
+    if !store.style_profile.auto_learn_enabled || today_date.trim().is_empty() {
+        return 0;
+    }
+    let now = now_ts();
+    let mut promoted = 0usize;
+    for rule in &mut store.correction_rules {
+        if rule.status == MemoryItemStatus::Pending
+            && rule.source == "external_edit"
+            && rule.auto_approve_eligible
+            && rule
+                .captured_date
+                .as_deref()
+                .is_some_and(|d| !d.is_empty() && d < today_date)
+        {
+            rule.status = MemoryItemStatus::Active;
+            rule.auto_approved = true;
+            rule.confidence = rule.confidence.max(0.90);
+            rule.updated_at = now.clone();
+            promoted += 1;
+        }
+    }
+    promoted
 }
 
 fn upsert_discovered_term(
@@ -1322,5 +1454,114 @@ mod tests {
                 .status,
             MemoryItemStatus::Active
         );
+    }
+
+    #[test]
+    fn external_candidates_respect_dismissed_and_promote_next_day_by_tier() {
+        let mut store = PersonalMemoryStore::default();
+        let cands = vec![
+            ExternalCorrectionCandidate {
+                wrong: "时英".to_string(),
+                right: "时音".to_string(),
+                confidence: 0.88,
+                auto_approve_eligible: true,
+            },
+            ExternalCorrectionCandidate {
+                wrong: "接口调整".to_string(),
+                right: "界面微调".to_string(),
+                confidence: 0.72,
+                auto_approve_eligible: false,
+            },
+            ExternalCorrectionCandidate {
+                wrong: "克劳德".to_string(),
+                right: "Claude".to_string(),
+                confidence: 0.91,
+                auto_approve_eligible: true,
+            },
+        ];
+
+        let added = record_external_edit_candidates(
+            &mut store,
+            &cands[..2],
+            Some("WeChat · ZhangSan"),
+            "2026-12-14",
+        );
+        assert_eq!(added.len(), 2);
+        assert!(store
+            .correction_rules
+            .iter()
+            .all(|r| r.status == MemoryItemStatus::Pending));
+
+        // Dismissed rule stays suppressed even if captured again
+        store
+            .correction_rules
+            .iter_mut()
+            .find(|r| r.wrong == "接口调整")
+            .unwrap()
+            .status = MemoryItemStatus::Dismissed;
+        let retry = record_external_edit_candidates(
+            &mut store,
+            &cands[1..2],
+            Some("WeChat · ZhangSan"),
+            "2026-12-14",
+        );
+        assert!(retry.is_empty());
+
+        // Same-day candidate stays Pending; yesterday's high-confidence promotes on rollover
+        let today_added = record_external_edit_candidates(
+            &mut store,
+            &cands[2..3],
+            Some("Cursor · main.rs"),
+            "2026-12-15",
+        );
+        assert_eq!(today_added.len(), 1);
+
+        let low_yesterday = vec![ExternalCorrectionCandidate {
+            wrong: "梳理".to_string(),
+            right: "整理".to_string(),
+            confidence: 0.72,
+            auto_approve_eligible: false,
+        }];
+        record_external_edit_candidates(&mut store, &low_yesterday, None, "2026-12-14");
+
+        let promoted = auto_promote_expired_pending_rules(&mut store, "2026-12-15");
+        assert_eq!(promoted, 1);
+
+        let shion = store
+            .correction_rules
+            .iter()
+            .find(|r| r.wrong == "时英")
+            .unwrap();
+        assert_eq!(shion.status, MemoryItemStatus::Active);
+        assert!(shion.auto_approved);
+
+        let claude = store
+            .correction_rules
+            .iter()
+            .find(|r| r.wrong == "克劳德")
+            .unwrap();
+        assert_eq!(claude.status, MemoryItemStatus::Pending);
+        assert!(!claude.auto_approved);
+
+        let low = store
+            .correction_rules
+            .iter()
+            .find(|r| r.wrong == "梳理")
+            .unwrap();
+        assert_eq!(low.status, MemoryItemStatus::Pending);
+
+        // Second occurrence upgrades low-confidence candidate to auto_approve_eligible
+        record_external_edit_candidates(&mut store, &low_yesterday, None, "2026-12-15");
+        assert!(store
+            .correction_rules
+            .iter()
+            .find(|r| r.wrong == "梳理")
+            .unwrap()
+            .auto_approve_eligible);
+
+        // Disabled auto_learn blocks both ingestion and auto-promotion
+        store.style_profile.auto_learn_enabled = false;
+        assert!(record_external_edit_candidates(&mut store, &cands[2..3], None, "2026-12-14").is_empty());
+        assert_eq!(auto_promote_expired_pending_rules(&mut store, "2026-12-16"), 0);
     }
 }

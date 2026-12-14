@@ -16,6 +16,9 @@ use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Ole::{
+    SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -26,8 +29,9 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ComboBoxControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_ValuePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
@@ -433,6 +437,143 @@ pub fn has_editable_focus() -> bool {
         }
 
         result.unwrap_or_else(|| is_terminal_window_class(&fg_class))
+    }
+}
+
+fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    hash
+}
+
+unsafe fn compute_uia_element_identity_hash(elem: &IUIAutomationElement) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if let Ok(rt_id) = elem.GetRuntimeId() {
+        if !rt_id.is_null() {
+            if let (Ok(lbound), Ok(ubound)) =
+                (SafeArrayGetLBound(rt_id, 1), SafeArrayGetUBound(rt_id, 1))
+            {
+                let count = (ubound - lbound).saturating_add(1).min(64);
+                for idx in 0..count {
+                    let mut val: i32 = 0;
+                    let elem_idx = lbound + idx;
+                    if SafeArrayGetElement(rt_id, &elem_idx, (&mut val as *mut i32).cast()).is_ok()
+                    {
+                        hash = fnv1a_extend(hash, &val.to_ne_bytes());
+                    }
+                }
+                let _ = SafeArrayDestroy(rt_id);
+                if count > 0 {
+                    return hash;
+                }
+            } else {
+                let _ = SafeArrayDestroy(rt_id);
+            }
+        }
+    }
+
+    if let Ok(hwnd) = elem.CurrentNativeWindowHandle() {
+        hash = fnv1a_extend(hash, &(hwnd.0 as usize).to_ne_bytes());
+    }
+    if let Ok(ctrl) = elem.CurrentControlType() {
+        hash = fnv1a_extend(hash, &ctrl.0.to_ne_bytes());
+    }
+    if let Ok(auto_id) = elem.CurrentAutomationId() {
+        hash = fnv1a_extend(hash, auto_id.to_string().as_bytes());
+    }
+    if let Ok(cls) = elem.CurrentClassName() {
+        hash = fnv1a_extend(hash, cls.to_string().as_bytes());
+    }
+    hash
+}
+
+pub fn read_focused_field_snapshot() -> Option<crate::platform::FocusedFieldSnapshot> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let fg_class = foreground_window_class_name(fg);
+        if is_non_editable_shell_class(&fg_class) || is_terminal_window_class(&fg_class) {
+            return None;
+        }
+
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = com_hr == S_OK || com_hr == S_FALSE;
+        let result = (|| -> Option<crate::platform::FocusedFieldSnapshot> {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let elem = uia.GetFocusedElement().ok()?;
+            let pid = elem.CurrentProcessId().ok()?;
+            if pid <= 0 || pid == std::process::id() as i32 {
+                return None;
+            }
+
+            let elem_hash = compute_uia_element_identity_hash(&elem);
+            let is_password = elem
+                .CurrentIsPassword()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let is_enabled = elem
+                .CurrentIsEnabled()
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let ctrl = elem.CurrentControlType().ok();
+            let value_pattern = elem
+                .GetCurrentPattern(UIA_ValuePatternId)
+                .ok()
+                .and_then(|u| u.cast::<IUIAutomationValuePattern>().ok());
+            let is_read_only = value_pattern
+                .as_ref()
+                .and_then(|vp| vp.CurrentIsReadOnly().ok())
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let has_text_edit = elem.GetCurrentPattern(UIA_TextEditPatternId).is_ok();
+            let role_allowed = matches!(
+                ctrl,
+                Some(c)
+                    if c == UIA_EditControlTypeId
+                        || c == UIA_DocumentControlTypeId
+                        || c == UIA_ComboBoxControlTypeId
+            ) || has_text_edit;
+            let editable = is_enabled && !is_read_only && role_allowed;
+
+            crate::platform::snapshot_from_field_guard(
+                (pid, elem_hash),
+                role_allowed,
+                is_password,
+                editable,
+                || {
+                    if let Some(vp) = &value_pattern {
+                        if let Ok(bstr) = vp.CurrentValue() {
+                            let s = bstr.to_string();
+                            if !s.is_empty() {
+                                return Some(s);
+                            }
+                        }
+                    }
+                    if let Ok(unk) = elem.GetCurrentPattern(UIA_TextPatternId) {
+                        if let Ok(tp) = unk.cast::<IUIAutomationTextPattern>() {
+                            if let Ok(range) = tp.DocumentRange() {
+                                if let Ok(bstr) = range.GetText(16_384) {
+                                    return Some(bstr.to_string());
+                                }
+                            }
+                        }
+                    }
+                    value_pattern
+                        .and_then(|vp| vp.CurrentValue().ok())
+                        .map(|b| b.to_string())
+                },
+            )
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        result
     }
 }
 

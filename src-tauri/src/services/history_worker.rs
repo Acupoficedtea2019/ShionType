@@ -10,12 +10,23 @@ pub fn spawn_idle_history_worker(app: AppHandle) {
         let mut last_local_buf_fp: Option<String> = None;
         let mut last_cloud_buf_fp: Option<String> = None;
         let mut last_emitted_sig = String::new();
+        let mut last_rollover_date = String::new();
         let mut retry_cooldowns: HashMap<(&'static str, String), (String, u32, Instant)> =
             HashMap::new();
 
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
             let st = app.state::<super::AppState>();
+            let today_rollover = chrono::Local::now().format("%Y-%m-%d").to_string();
+            if today_rollover != last_rollover_date && st.repo.is_vault_unlocked_or_uninitialized() {
+                let _ = st
+                    .repo
+                    .promote_expired_pending_rules(Some(&app), RecordScope::Local);
+                let _ = st
+                    .repo
+                    .promote_expired_pending_rules(Some(&app), RecordScope::Cloud);
+                last_rollover_date = today_rollover;
+            }
 
             let Ok((phase_busy, meeting_busy, local_ep_opt, cloud_ep_opt, history_prompt, setup_req)) =
                 st.bus.read_runtime(|rt| {

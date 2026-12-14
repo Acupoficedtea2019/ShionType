@@ -160,6 +160,7 @@ impl DictationService {
     ) -> Result<(u64, AppSnapshot), String> {
         let state = app.state::<super::AppState>();
         state.bus.mark_user_activity();
+        state.edit_learning.invalidate();
 
         if let Some((_, prev_rec)) = self
             .recorder
@@ -644,6 +645,7 @@ impl DictationService {
     ) -> Result<AudioStopResult, String> {
         let state = app.state::<super::AppState>();
         self.toggle_session_active.store(false, Ordering::SeqCst);
+        state.edit_learning.invalidate();
         let aborted_tok = self.operations.abort_current(|| {});
 
         let recorder = {
@@ -1069,6 +1071,7 @@ impl DictationService {
     ) -> Result<PolishResult, String> {
         let state = app.state::<super::AppState>();
         state.bus.mark_user_activity();
+        state.edit_learning.invalidate();
         let (endpoint, system_prompts, hotwords) = state.bus.write_runtime(|guard| {
             guard.phase = AppPhase::Polishing;
             guard.partial_text = raw_text.clone();
@@ -1517,6 +1520,7 @@ async fn commit_quick_segment(
             }
 
             let mut copied_fallback = false;
+            let mut delivered_into_field = false;
             let cleaned_was_empty = cleaned_text.is_empty();
             let delivery = if cleaned_was_empty {
                 "整理后为空跳过".to_string()
@@ -1586,6 +1590,7 @@ async fn commit_quick_segment(
                 match inject_res {
                     Ok(Ok(Ok((method, is_fallback)))) => {
                         copied_fallback = is_fallback;
+                        delivered_into_field = !is_fallback;
                         if snippet_used {
                             format!("口令展开 · {method}")
                         } else {
@@ -1603,6 +1608,7 @@ async fn commit_quick_segment(
             }
 
             let cleaned_chars = cleaned_text.chars().count();
+            let cleaned_for_observe = cleaned_text.clone();
             let delivery_for_log = delivery.clone();
             let log_entry = ConversionLogEntry {
                 mode_label: mode_label.to_string(),
@@ -1671,13 +1677,23 @@ async fn commit_quick_segment(
                 }
             };
 
-            if finish_session {
-                state.dictation.operations.finish(token, apply_completed);
+            let committed_active = if finish_session {
+                state.dictation.operations.finish(token, apply_completed)
             } else {
                 state
                     .dictation
                     .operations
-                    .update_if_active(token, apply_completed);
+                    .update_if_active(token, apply_completed)
+            };
+
+            if committed_active && delivered_into_field && !cleaned_was_empty && !token.is_aborted() {
+                state.edit_learning.start_observation(
+                    app.clone(),
+                    log_scope,
+                    cleaned_for_observe,
+                    app_context.clone(),
+                    token.clone(),
+                );
             }
         }
         PipelineOutcome::Failed {

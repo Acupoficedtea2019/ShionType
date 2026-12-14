@@ -131,7 +131,10 @@ extern "C" {
         is_external_representation: u8,
     ) -> *mut c_void;
     fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFHash(cf: *const c_void) -> c_ulong;
     fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(the_string: *const c_void) -> isize;
+    fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
     fn CFStringGetCString(
         the_string: *const c_void,
         buffer: *mut c_char,
@@ -156,6 +159,12 @@ extern "C" {
     fn AXIsProcessTrusted() -> u8;
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
     fn AXUIElementCreateSystemWide() -> *mut c_void;
+    fn AXUIElementGetPid(element: *mut c_void, pid: *mut i32) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: *mut c_void,
+        attribute: *mut c_void,
+        settable: *mut u8,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *mut c_void,
         attribute: *mut c_void,
@@ -596,6 +605,146 @@ pub fn has_editable_focus() -> bool {
             }
         }
         true
+    }
+}
+
+struct CfOwned(*mut c_void);
+
+impl CfOwned {
+    unsafe fn new(ptr: *mut c_void) -> Option<Self> {
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self(ptr))
+        }
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+unsafe fn ax_copy_attr_status(element: *mut c_void, attr_name: &str) -> (i32, Option<CfOwned>) {
+    let key = ax_cf_str(attr_name);
+    if key.is_null() {
+        return (-25200, None);
+    }
+    let key_guard = CfOwned(key);
+    let mut out: *mut c_void = ptr::null_mut();
+    let err = AXUIElementCopyAttributeValue(element, key_guard.as_ptr(), &mut out);
+    if err == 0 {
+        (0, CfOwned::new(out))
+    } else {
+        if !out.is_null() {
+            CFRelease(out);
+        }
+        (err, None)
+    }
+}
+
+unsafe fn read_cf_string_full(cf_obj: *mut c_void) -> Option<String> {
+    if cf_obj.is_null() || CFGetTypeID(cf_obj) != CFStringGetTypeID() {
+        return None;
+    }
+    let char_len = CFStringGetLength(cf_obj).clamp(0, 65_536);
+    let max_bytes = CFStringGetMaximumSizeForEncoding(char_len, K_CF_STRING_ENCODING_UTF8);
+    if max_bytes <= 0 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u8; (max_bytes as usize) + 1];
+    let ok = CFStringGetCString(
+        cf_obj,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as isize,
+        K_CF_STRING_ENCODING_UTF8,
+    ) != 0;
+    if !ok {
+        return None;
+    }
+    Some(
+        CStr::from_ptr(buf.as_ptr() as *const c_char)
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn allows_macos_learning_role(role: Option<&str>, subrole: Option<&str>) -> (bool, bool) {
+    if role == Some("AXSecureTextField") || subrole == Some("AXSecureTextField") {
+        return (false, true);
+    }
+    let allowed = matches!(
+        role,
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+    );
+    (allowed, false)
+}
+
+pub fn read_focused_field_snapshot() -> Option<crate::platform::FocusedFieldSnapshot> {
+    unsafe {
+        if AXIsProcessTrusted() == 0 {
+            return None;
+        }
+        let system = CfOwned::new(AXUIElementCreateSystemWide())?;
+        let (focus_err, focused_opt) = ax_copy_attr_status(system.as_ptr(), "AXFocusedUIElement");
+        if focus_err != 0 {
+            return None;
+        }
+        let focused = focused_opt?;
+
+        let mut pid: i32 = 0;
+        if AXUIElementGetPid(focused.as_ptr(), &mut pid) != 0
+            || pid <= 0
+            || pid == std::process::id() as i32
+        {
+            return None;
+        }
+        let elem_hash = CFHash(focused.as_ptr()) as u64;
+
+        let (role_err, role_obj) = ax_copy_attr_status(focused.as_ptr(), "AXRole");
+        if role_err != 0 && role_err != -25205 && role_err != -25212 {
+            return None;
+        }
+        let role = role_obj.and_then(|o| read_cf_string_full(o.as_ptr()));
+
+        let (subrole_err, subrole_obj) = ax_copy_attr_status(focused.as_ptr(), "AXSubrole");
+        if subrole_err != 0 && subrole_err != -25205 && subrole_err != -25212 {
+            return None;
+        }
+        let subrole = subrole_obj.and_then(|o| read_cf_string_full(o.as_ptr()));
+
+        let (role_allowed, is_secure) =
+            allows_macos_learning_role(role.as_deref(), subrole.as_deref());
+
+        let editable = if !is_secure && role_allowed {
+            let key = CfOwned::new(ax_cf_str("AXValue"))?;
+            let mut settable: u8 = 0;
+            AXUIElementIsAttributeSettable(focused.as_ptr(), key.as_ptr(), &mut settable) == 0
+                && settable != 0
+        } else {
+            false
+        };
+
+        crate::platform::snapshot_from_field_guard(
+            (pid, elem_hash),
+            role_allowed,
+            is_secure,
+            editable,
+            || {
+                let (val_err, val_obj) = ax_copy_attr_status(focused.as_ptr(), "AXValue");
+                if val_err != 0 {
+                    return None;
+                }
+                val_obj.and_then(|o| read_cf_string_full(o.as_ptr()))
+            },
+        )
     }
 }
 

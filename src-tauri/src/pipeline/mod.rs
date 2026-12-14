@@ -319,6 +319,9 @@ mod tests {
             app_context_hint: None,
             status: MemoryItemStatus::Active,
             updated_at: String::new(),
+            captured_date: None,
+            auto_approve_eligible: false,
+            auto_approved: false,
         });
         ctx.endpoint = dummy_endpoint(1);
         match TextPipeline::run(&mut ctx).await {

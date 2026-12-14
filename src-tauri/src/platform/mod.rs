@@ -756,6 +756,65 @@ pub fn paste_text_preserving_clipboard(text: &str, restore_delay_ms: u64) -> Res
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusedFieldSnapshot {
+    pub identity: (i32, u64),
+    pub value: String,
+    pub editable: bool,
+    pub secure: bool,
+}
+
+const MAX_FIELD_SNAPSHOT_CHARS: usize = 16_384;
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn snapshot_from_field_guard(
+    identity: (i32, u64),
+    role_allowed: bool,
+    secure: bool,
+    editable: bool,
+    read_value: impl FnOnce() -> Option<String>,
+) -> Option<FocusedFieldSnapshot> {
+    if secure {
+        return Some(FocusedFieldSnapshot {
+            identity,
+            value: String::new(),
+            editable: false,
+            secure: true,
+        });
+    }
+    if !role_allowed || !editable {
+        return Some(FocusedFieldSnapshot {
+            identity,
+            value: String::new(),
+            editable: false,
+            secure: false,
+        });
+    }
+    let raw = read_value()?;
+    let value: String = raw.chars().take(MAX_FIELD_SNAPSHOT_CHARS).collect();
+    Some(FocusedFieldSnapshot {
+        identity,
+        value,
+        editable: true,
+        secure: false,
+    })
+}
+
+pub fn read_focused_field_snapshot() -> Option<FocusedFieldSnapshot> {
+    #[cfg(target_os = "windows")]
+    {
+        return windows::read_focused_field_snapshot();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return macos::read_focused_field_snapshot();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 fn send_paste_shortcut() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -986,5 +1045,34 @@ mod tests {
                 key: "KeyA".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn field_snapshot_guard_never_reads_secure_readonly_or_unknown_fields() {
+        for (role_allowed, secure, editable) in [
+            (true, true, true),
+            (false, true, true),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let called = std::cell::Cell::new(false);
+            let snap = snapshot_from_field_guard((100, 99), role_allowed, secure, editable, || {
+                called.set(true);
+                Some("sensitive secret".to_string())
+            })
+            .unwrap();
+            assert!(!called.get());
+            assert!(snap.value.is_empty());
+            assert!(!snap.editable);
+            assert_eq!(snap.secure, secure);
+        }
+
+        let snap = snapshot_from_field_guard((100, 99), true, false, true, || {
+            Some("hello world".to_string())
+        })
+        .unwrap();
+        assert!(snap.editable);
+        assert!(!snap.secure);
+        assert_eq!(snap.value, "hello world");
     }
 }

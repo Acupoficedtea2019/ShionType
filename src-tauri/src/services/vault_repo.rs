@@ -7,13 +7,14 @@ use crate::history_projects::{
     DailyProjectSummary, DayReviewDetail, HistoryWorkerStatus, TimelineDayNode,
 };
 use crate::personal_memory::{
-    AppStyleProfile, EditLearnSummary, MemoryItemStatus, PersonalMemoryStore,
-    PersonalStyleProfile, ProjectMemory,
+    AppStyleProfile, EditLearnSummary, ExternalCorrectionCandidate, MemoryItemStatus,
+    PersonalMemoryStore, PersonalStyleProfile, ProjectMemory,
 };
 use crate::storage::{GlossaryImportResult, GlossaryImportTarget};
 use crate::{extensions, history_projects, llm, meeting, personal_memory, platform, secrets, storage, vault};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -98,6 +99,7 @@ pub fn apply_memory_mutation(
                 rule.status = status;
                 if status == MemoryItemStatus::Active {
                     rule.confidence = rule.confidence.max(0.95);
+                    rule.auto_approved = false;
                 }
                 rule.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
             }
@@ -206,6 +208,8 @@ pub struct VaultRepositoryService {
     vault: Mutex<vault::VaultManager>,
     personal_memory_local: Mutex<PersonalMemoryStore>,
     personal_memory_cloud: Mutex<PersonalMemoryStore>,
+    auto_learn_local: AtomicBool,
+    auto_learn_cloud: AtomicBool,
     today_plain_buffer: Mutex<TodayPlainBuffers>,
     history_worker_status: Mutex<HistoryWorkerStatus>,
     weather_cache: RwLock<Option<WeatherSnapshot>>,
@@ -220,6 +224,8 @@ impl VaultRepositoryService {
             vault: Mutex::new(vault::VaultManager::new()),
             personal_memory_local: Mutex::new(PersonalMemoryStore::default()),
             personal_memory_cloud: Mutex::new(PersonalMemoryStore::default()),
+            auto_learn_local: AtomicBool::new(true),
+            auto_learn_cloud: AtomicBool::new(true),
             today_plain_buffer: Mutex::new(TodayPlainBuffers {
                 local: (today.clone(), Vec::new()),
                 cloud: (today, Vec::new()),
@@ -227,6 +233,22 @@ impl VaultRepositoryService {
             history_worker_status: Mutex::new(HistoryWorkerStatus::idle("等待空闲时段整理")),
             weather_cache: RwLock::new(None),
         }
+    }
+
+    pub fn is_auto_learn_enabled(&self, scope: RecordScope) -> bool {
+        let flag = match scope {
+            RecordScope::Local => &self.auto_learn_local,
+            RecordScope::Cloud => &self.auto_learn_cloud,
+        };
+        flag.load(Ordering::SeqCst)
+    }
+
+    fn sync_auto_learn_flag(&self, scope: RecordScope, enabled: bool) {
+        let flag = match scope {
+            RecordScope::Local => &self.auto_learn_local,
+            RecordScope::Cloud => &self.auto_learn_cloud,
+        };
+        flag.store(enabled, Ordering::SeqCst);
     }
 
     pub fn logs_dir(&self) -> &Path {
@@ -274,6 +296,7 @@ impl VaultRepositoryService {
 
     fn apply_hydrated_memories(&self, pairs: [(RecordScope, PersonalMemoryStore); 2]) {
         for (scope, loaded) in pairs {
+            self.sync_auto_learn_flag(scope, loaded.style_profile.auto_learn_enabled);
             let target = match scope {
                 RecordScope::Local => &self.personal_memory_local,
                 RecordScope::Cloud => &self.personal_memory_cloud,
@@ -295,6 +318,8 @@ impl VaultRepositoryService {
             Self::load_decrypted_memory_pair(&v, &self.logs_dir)
         };
         self.apply_hydrated_memories(pairs);
+        let _ = self.promote_expired_pending_rules(None, RecordScope::Local);
+        let _ = self.promote_expired_pending_rules(None, RecordScope::Cloud);
     }
 
     pub fn clear_in_memory_personal_memories(&self) {
@@ -601,10 +626,14 @@ impl VaultRepositoryService {
 
     pub fn get_day_review_detail(
         &self,
+        app: Option<&AppHandle>,
         date: String,
         scope: Option<RecordScope>,
     ) -> Result<DayReviewDetail, String> {
         let scope = scope.unwrap_or(RecordScope::Local);
+        if self.is_vault_unlocked_or_uninitialized() {
+            let _ = self.promote_expired_pending_rules(app, scope);
+        }
         let vault = self
             .vault
             .lock()
@@ -697,15 +726,78 @@ impl VaultRepositoryService {
 
     fn persist_personal_memory_scope(
         &self,
-        app: &AppHandle,
+        app: Option<&AppHandle>,
         scope: RecordScope,
         store: &PersonalMemoryStore,
     ) -> Result<(), String> {
         let bytes =
             serde_json::to_vec(store).map_err(|e| format!("序列化个人记忆失败: {e}"))?;
         vault::save_memory_encrypted_or_plain_scoped(&self.logs_dir, scope, &bytes)?;
-        let _ = app.emit("personal-memory-updated", scope);
+        if let Some(app_handle) = app {
+            let _ = app_handle.emit("personal-memory-updated", scope);
+        }
         Ok(())
+    }
+
+    pub fn promote_expired_pending_rules(
+        &self,
+        app: Option<&AppHandle>,
+        scope: RecordScope,
+    ) -> usize {
+        if !self.is_vault_unlocked_or_uninitialized() {
+            return 0;
+        }
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let target = match scope {
+            RecordScope::Local => &self.personal_memory_local,
+            RecordScope::Cloud => &self.personal_memory_cloud,
+        };
+        let (promoted, snapshot) = {
+            let Ok(mut guard) = target.lock() else {
+                return 0;
+            };
+            let count = personal_memory::auto_promote_expired_pending_rules(&mut guard, &today);
+            if count == 0 {
+                return 0;
+            }
+            (count, guard.clone())
+        };
+        let _ = self.persist_personal_memory_scope(app, scope, &snapshot);
+        promoted
+    }
+
+    pub fn ingest_external_edit_candidates(
+        &self,
+        app: &AppHandle,
+        scope: RecordScope,
+        candidates: &[ExternalCorrectionCandidate],
+        app_context: Option<&str>,
+        captured_date: &str,
+    ) -> usize {
+        if !self.is_vault_unlocked_or_uninitialized() || candidates.is_empty() {
+            return 0;
+        }
+        let target = match scope {
+            RecordScope::Local => &self.personal_memory_local,
+            RecordScope::Cloud => &self.personal_memory_cloud,
+        };
+        let (recorded_count, snapshot) = {
+            let Ok(mut guard) = target.lock() else {
+                return 0;
+            };
+            let added = personal_memory::record_external_edit_candidates(
+                &mut guard,
+                candidates,
+                app_context,
+                captured_date,
+            );
+            if added.is_empty() {
+                return 0;
+            }
+            (added.len(), guard.clone())
+        };
+        let _ = self.persist_personal_memory_scope(Some(app), scope, &snapshot);
+        recorded_count
     }
 
     pub fn observe_entry(&self, app: &AppHandle, scope: RecordScope, entry: &StoredLogEntry) {
@@ -725,7 +817,7 @@ impl VaultRepositoryService {
             }
             guard.clone()
         };
-        let _ = self.persist_personal_memory_scope(app, scope, &updated_snapshot);
+        let _ = self.persist_personal_memory_scope(Some(app), scope, &updated_snapshot);
     }
 
     pub fn ingest_summary(
@@ -749,7 +841,7 @@ impl VaultRepositoryService {
             personal_memory::ingest_daily_summary(&mut guard, summary, entries);
             guard.clone()
         };
-        let _ = self.persist_personal_memory_scope(app, scope, &updated_snapshot);
+        let _ = self.persist_personal_memory_scope(Some(app), scope, &updated_snapshot);
     }
 
     pub fn edit_history_entry_and_learn(
@@ -786,7 +878,7 @@ impl VaultRepositoryService {
             let summary = personal_memory::learn_from_manual_edit(&mut guard, &before_entry, cleaned);
             (summary, guard.clone())
         };
-        self.persist_personal_memory_scope(app, scope, &mem_snapshot)?;
+        self.persist_personal_memory_scope(Some(app), scope, &mem_snapshot)?;
 
         Ok(EditHistoryEntryResult {
             entry: updated_entry,
@@ -797,10 +889,12 @@ impl VaultRepositoryService {
 
     pub fn get_personal_memory(
         &self,
+        app: Option<&AppHandle>,
         scope: Option<RecordScope>,
     ) -> Result<PersonalMemoryStore, String> {
         let scope = scope.unwrap_or(RecordScope::Local);
         self.ensure_memory_unlocked_if_vault()?;
+        let _ = self.promote_expired_pending_rules(app, scope);
         Ok(self.snapshot_personal_memory(scope))
     }
 
@@ -840,7 +934,7 @@ impl VaultRepositoryService {
             personal_memory::rebuild_from_history(&mut guard, &days);
             guard.clone()
         };
-        self.persist_personal_memory_scope(app, scope, &snapshot)?;
+        self.persist_personal_memory_scope(Some(app), scope, &snapshot)?;
         Ok(snapshot)
     }
 
@@ -863,7 +957,8 @@ impl VaultRepositoryService {
             apply_memory_mutation(&mut guard, mutation)?;
             guard.clone()
         };
-        self.persist_personal_memory_scope(app, scope, &snapshot)?;
+        self.sync_auto_learn_flag(scope, snapshot.style_profile.auto_learn_enabled);
+        self.persist_personal_memory_scope(Some(app), scope, &snapshot)?;
         Ok(snapshot)
     }
 
