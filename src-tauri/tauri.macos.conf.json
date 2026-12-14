@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "targets": ["dmg"],
+    "macOS": {
+      "entitlements": "entitlements.plist"
+    }
+  }
+}

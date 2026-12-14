@@ -36,25 +36,8 @@ ShionType-*-src.zip
 .vscode/
 .idea/
 
-# Per-platform build caches & release binaries
-platforms/*/node_modules
-platforms/*/node_modules/
-platforms/*/dist/
-platforms/*/src-tauri/target
-platforms/*/src-tauri/target/
-platforms/*/models
-platforms/*/models/
-platforms/*/drafts/
-platforms/*/logs/
-platforms/*/glossary/
-platforms/*/src-tauri/binaries/*.exe
-platforms/*/src-tauri/binaries/llama-server*
-platforms/*/releases/*.exe
-platforms/*/releases/*.dmg
-platforms/*/releases/*.zip
+# Package & Release Installers
 *.msi
-
-# Root release installers
 /releases/*.exe
 /releases/*.dmg
 /releases/*.zip

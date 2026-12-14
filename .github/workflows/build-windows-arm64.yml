@@ -12,9 +12,6 @@ permissions:
 jobs:
   build-windows-arm64:
     runs-on: windows-11-arm
-    defaults:
-      run:
-        working-directory: platforms/windows-arm64
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
@@ -24,7 +21,7 @@ jobs:
         with:
           node-version: "20"
           cache: npm
-          cache-dependency-path: platforms/windows-arm64/package-lock.json
+          cache-dependency-path: package-lock.json
 
       - name: Setup Rust ARM64 toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -34,7 +31,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: platforms/windows-arm64/src-tauri
+          workspaces: src-tauri
 
       - name: Cache sherpa-onnx static library
         uses: actions/cache@v4
@@ -81,6 +78,6 @@ jobs:
         with:
           name: ShionType-Windows-ARM64-Setup
           path: |
-            platforms/windows-arm64/src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe
-            platforms/windows-arm64/src-tauri/target/aarch64-pc-windows-msvc/release/shion-type.exe
+            src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe
+            src-tauri/target/aarch64-pc-windows-msvc/release/shion-type.exe
           if-no-files-found: error
