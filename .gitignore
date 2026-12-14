@@ -7,9 +7,10 @@ src-tauri/target
 src-tauri/target/
 
 # Local Models, Binaries & User Drafts
-models
-models/
-drafts/
+/models/
+/drafts/
+/src-tauri/models/
+/src-tauri/drafts/
 *.gguf
 *.onnx
 *.ort
@@ -18,8 +19,9 @@ src-tauri/binaries/*.exe
 src-tauri/binaries/llama-server*
 
 # Logs & Environment
-logs/
-glossary/
+/logs/
+/glossary/
+/src-tauri/logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
