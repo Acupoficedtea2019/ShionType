@@ -4,11 +4,49 @@ mod macos;
 mod windows;
 
 use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::time::Duration;
 
 static CLIPBOARD_OP_GEN: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_SUCCESS_COUNT: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_FAILURE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HotkeyDiagnosticsSnapshot {
+    pub accessibility_trusted: bool,
+    pub input_monitoring_granted: bool,
+    pub hotkey_hook_active: bool,
+    pub hotkey_hook_mode: String,
+    pub event_tap_enabled: bool,
+    pub mach_port_valid: bool,
+    pub received_keyboard_event: bool,
+    pub keyboard_event_count: u64,
+    pub last_keyboard_event_ms_ago: Option<u64>,
+    pub hotkey_match_count: u64,
+    pub dispatch_success_count: u64,
+    pub dispatch_failure_count: u64,
+    pub global_hotkeys_enabled: bool,
+    pub hotkey_capture_mode: bool,
+    pub last_rebuild_reason: String,
+    pub rebuild_count: u64,
+}
+
+pub fn record_hotkey_dispatch_result(ok: bool) {
+    if ok {
+        DISPATCH_SUCCESS_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        DISPATCH_FAILURE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn hotkey_dispatch_counts() -> (u64, u64) {
+    (
+        DISPATCH_SUCCESS_COUNT.load(Ordering::Relaxed),
+        DISPATCH_FAILURE_COUNT.load(Ordering::Relaxed),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -344,47 +382,375 @@ pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn is_accessibility_trusted() -> bool {
+pub fn hotkey_diagnostics(
+    global_hotkeys_enabled: bool,
+    hotkey_capture_mode: bool,
+) -> HotkeyDiagnosticsSnapshot {
     #[cfg(target_os = "macos")]
     {
-        return macos::is_accessibility_trusted();
+        return macos::hotkey_diagnostics(global_hotkeys_enabled, hotkey_capture_mode);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        true
+        let (dispatch_success_count, dispatch_failure_count) = hotkey_dispatch_counts();
+        HotkeyDiagnosticsSnapshot {
+            accessibility_trusted: true,
+            input_monitoring_granted: true,
+            hotkey_hook_active: true,
+            hotkey_hook_mode: "active".to_string(),
+            event_tap_enabled: true,
+            mach_port_valid: true,
+            received_keyboard_event: false,
+            keyboard_event_count: 0,
+            last_keyboard_event_ms_ago: None,
+            hotkey_match_count: 0,
+            dispatch_success_count,
+            dispatch_failure_count,
+            global_hotkeys_enabled,
+            hotkey_capture_mode,
+            last_rebuild_reason: "none".to_string(),
+            rebuild_count: 0,
+        }
     }
 }
 
-pub fn is_input_monitoring_granted() -> bool {
+pub fn request_hotkey_tap_rebuild(reason: &'static str) {
     #[cfg(target_os = "macos")]
     {
-        return macos::is_input_monitoring_granted();
+        macos::request_hotkey_tap_rebuild(reason);
     }
     #[cfg(not(target_os = "macos"))]
     {
-        true
+        let _ = reason;
     }
 }
 
-pub fn is_hotkey_hook_active() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        return macos::is_hotkey_hook_active();
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        true
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_L_CTL: u64 = 0x0000_0001;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) const NX_DEVICE_R_CTL: u64 = 0x0000_2000;
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_key_name_to_keycode(name: &str) -> Option<u16> {
+    match name.trim() {
+        "RightAlt" | "AltRight" | "RightOption" | "OptionRight" => Some(0x3D),
+        "LeftAlt" | "AltLeft" | "LeftOption" | "OptionLeft" => Some(0x3A),
+        "RightCtrl" | "ControlRight" => Some(0x3E),
+        "LeftCtrl" | "ControlLeft" => Some(0x3B),
+        "RightShift" | "ShiftRight" => Some(0x3C),
+        "LeftShift" | "ShiftLeft" => Some(0x38),
+        "LeftWin" | "MetaLeft" | "LeftCommand" | "CommandLeft" => Some(0x37),
+        "RightWin" | "MetaRight" | "RightCommand" | "CommandRight" => Some(0x36),
+        "CapsLock" => Some(0x39),
+        "Space" => Some(0x31),
+        "Tab" => Some(0x30),
+        "Backquote" => Some(0x32),
+        "Minus" => Some(0x1B),
+        "Equal" => Some(0x18),
+        "BracketLeft" => Some(0x21),
+        "BracketRight" => Some(0x1E),
+        "Backslash" => Some(0x2A),
+        "Semicolon" => Some(0x29),
+        "Quote" => Some(0x27),
+        "Comma" => Some(0x2B),
+        "Period" => Some(0x2F),
+        "Slash" => Some(0x2C),
+        "Insert" => Some(0x72),
+        "Delete" => Some(0x75),
+        "Home" => Some(0x73),
+        "End" => Some(0x77),
+        "PageUp" => Some(0x74),
+        "PageDown" => Some(0x79),
+        "F1" => Some(0x7A),
+        "F2" => Some(0x78),
+        "F3" => Some(0x63),
+        "F4" => Some(0x76),
+        "F5" => Some(0x60),
+        "F6" => Some(0x61),
+        "F7" => Some(0x62),
+        "F8" => Some(0x64),
+        "F9" => Some(0x65),
+        "F10" => Some(0x6D),
+        "F11" => Some(0x67),
+        "F12" => Some(0x6F),
+        "KeyA" | "A" => Some(0x00),
+        "KeyB" | "B" => Some(0x0B),
+        "KeyC" | "C" => Some(0x08),
+        "KeyD" | "D" => Some(0x02),
+        "KeyE" | "E" => Some(0x0E),
+        "KeyF" | "F" => Some(0x03),
+        "KeyG" | "G" => Some(0x05),
+        "KeyH" | "H" => Some(0x04),
+        "KeyI" | "I" => Some(0x22),
+        "KeyJ" | "J" => Some(0x26),
+        "KeyK" | "K" => Some(0x28),
+        "KeyL" | "L" => Some(0x25),
+        "KeyM" | "M" => Some(0x2E),
+        "KeyN" | "N" => Some(0x2D),
+        "KeyO" | "O" => Some(0x1F),
+        "KeyP" | "P" => Some(0x23),
+        "KeyQ" | "Q" => Some(0x0C),
+        "KeyR" | "R" => Some(0x0F),
+        "KeyS" | "S" => Some(0x01),
+        "KeyT" | "T" => Some(0x11),
+        "KeyU" | "U" => Some(0x20),
+        "KeyV" | "V" => Some(0x09),
+        "KeyW" | "W" => Some(0x0D),
+        "KeyX" | "X" => Some(0x07),
+        "KeyY" | "Y" => Some(0x10),
+        "KeyZ" | "Z" => Some(0x06),
+        "Digit0" | "0" => Some(0x1D),
+        "Digit1" | "1" => Some(0x12),
+        "Digit2" | "2" => Some(0x13),
+        "Digit3" | "3" => Some(0x14),
+        "Digit4" | "4" => Some(0x15),
+        "Digit5" | "5" => Some(0x17),
+        "Digit6" | "6" => Some(0x16),
+        "Digit7" | "7" => Some(0x1A),
+        "Digit8" | "8" => Some(0x1C),
+        "Digit9" | "9" => Some(0x19),
+        "ArrowLeft" => Some(0x7B),
+        "ArrowRight" => Some(0x7C),
+        "ArrowDown" => Some(0x7D),
+        "ArrowUp" => Some(0x7E),
+        "Numpad0" => Some(0x52),
+        "Numpad1" => Some(0x53),
+        "Numpad2" => Some(0x54),
+        "Numpad3" => Some(0x55),
+        "Numpad4" => Some(0x56),
+        "Numpad5" => Some(0x57),
+        "Numpad6" => Some(0x58),
+        "Numpad7" => Some(0x59),
+        "Numpad8" => Some(0x5B),
+        "Numpad9" => Some(0x5C),
+        _ => None,
     }
 }
 
-pub fn hotkey_hook_mode() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        return macos::hotkey_hook_mode();
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_modifier_flag_mask(modifier: &str) -> u64 {
+    match modifier.trim() {
+        "Alt" | "Option" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        "Ctrl" | "Control" => K_CG_EVENT_FLAG_MASK_CONTROL,
+        "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
+        "Win" | "Super" | "Cmd" | "Command" | "Meta" => K_CG_EVENT_FLAG_MASK_COMMAND,
+        _ => 0,
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        "active"
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_intrinsic_modifier_mask(keycode: u16) -> u64 {
+    match keycode {
+        0x3D | 0x3A => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        0x3E | 0x3B => K_CG_EVENT_FLAG_MASK_CONTROL,
+        0x3C | 0x38 => K_CG_EVENT_FLAG_MASK_SHIFT,
+        0x37 | 0x36 => K_CG_EVENT_FLAG_MASK_COMMAND,
+        _ => 0,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_modifier_keycode_is_down(keycode: u16, flags: u64) -> Option<bool> {
+    let check_pair = |dev_bit: u64, pair_mask: u64, generic_mask: u64| -> bool {
+        if (flags & pair_mask) != 0 {
+            (flags & dev_bit) != 0
+        } else {
+            (flags & generic_mask) != 0
+        }
+    };
+    match keycode {
+        0x3D => Some(check_pair(
+            NX_DEVICE_R_ALT,
+            NX_DEVICE_L_ALT | NX_DEVICE_R_ALT,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        )),
+        0x3A => Some(check_pair(
+            NX_DEVICE_L_ALT,
+            NX_DEVICE_L_ALT | NX_DEVICE_R_ALT,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        )),
+        0x3E => Some(check_pair(
+            NX_DEVICE_R_CTL,
+            NX_DEVICE_L_CTL | NX_DEVICE_R_CTL,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        )),
+        0x3B => Some(check_pair(
+            NX_DEVICE_L_CTL,
+            NX_DEVICE_L_CTL | NX_DEVICE_R_CTL,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+        )),
+        0x3C => Some(check_pair(
+            NX_DEVICE_R_SHIFT,
+            NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+        )),
+        0x38 => Some(check_pair(
+            NX_DEVICE_L_SHIFT,
+            NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+        )),
+        0x37 => Some(check_pair(
+            NX_DEVICE_L_CMD,
+            NX_DEVICE_L_CMD | NX_DEVICE_R_CMD,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+        )),
+        0x36 => Some(check_pair(
+            NX_DEVICE_R_CMD,
+            NX_DEVICE_L_CMD | NX_DEVICE_R_CMD,
+            K_CG_EVENT_FLAG_MASK_COMMAND,
+        )),
+        0x39 => Some((flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_matches_binding(keycode: u16, flags: u64, binding: &HotkeyBinding) -> bool {
+    if binding.key.trim().is_empty() {
+        return false;
+    }
+    let Some(target) = macos_key_name_to_keycode(&binding.key) else {
+        return false;
+    };
+    if keycode != target {
+        return false;
+    }
+    let mut required_mask = 0u64;
+    for m in &binding.modifiers {
+        let mask = macos_modifier_flag_mask(m.as_str());
+        if mask == 0 {
+            return false;
+        }
+        required_mask |= mask;
+    }
+    if (flags & required_mask) != required_mask {
+        return false;
+    }
+    const TRACKED_MODS: u64 = K_CG_EVENT_FLAG_MASK_SHIFT
+        | K_CG_EVENT_FLAG_MASK_CONTROL
+        | K_CG_EVENT_FLAG_MASK_ALTERNATE
+        | K_CG_EVENT_FLAG_MASK_COMMAND;
+    let allowed_mask = required_mask | macos_intrinsic_modifier_mask(keycode);
+    (flags & TRACKED_MODS & !allowed_mask) == 0
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TapHealthAction {
+    Keep,
+    ReenableInPlace,
+    ProbeUpgrade(&'static str),
+    Rebuild(&'static str),
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) struct TapHealthTracker {
+    prev_ax_trusted: bool,
+    prev_input_granted: bool,
+    consecutive_disabled: u32,
+    probe_elapsed_ms: u64,
+    probe_backoff_secs: u64,
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+impl TapHealthTracker {
+    pub(crate) fn new(ax_trusted: bool, input_granted: bool) -> Self {
+        Self {
+            prev_ax_trusted: ax_trusted,
+            prev_input_granted: input_granted,
+            consecutive_disabled: 0,
+            probe_elapsed_ms: 0,
+            probe_backoff_secs: 30,
+        }
+    }
+
+    pub(crate) fn reset_probe_backoff(&mut self) {
+        self.probe_elapsed_ms = 0;
+        self.probe_backoff_secs = 30;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn on_tick(
+        &mut self,
+        elapsed_since_last_tick_ms: u64,
+        ax_trusted: bool,
+        input_granted: bool,
+        port_valid: bool,
+        tap_enabled: bool,
+        is_listen_only: bool,
+        manual_rebuild: bool,
+        disabled_hits: u32,
+    ) -> TapHealthAction {
+        let ax_newly_granted = !self.prev_ax_trusted && ax_trusted;
+        let input_newly_granted = !self.prev_input_granted && input_granted;
+        self.prev_ax_trusted = ax_trusted;
+        self.prev_input_granted = input_granted;
+
+        let slept = elapsed_since_last_tick_ms > 6_000;
+        if is_listen_only {
+            self.probe_elapsed_ms = self
+                .probe_elapsed_ms
+                .saturating_add(elapsed_since_last_tick_ms.min(600_000));
+        }
+
+        if manual_rebuild {
+            self.reset_probe_backoff();
+            return TapHealthAction::Rebuild("manual_recheck");
+        }
+        if !port_valid {
+            return TapHealthAction::Rebuild("mach_port_invalid");
+        }
+        if slept && (!tap_enabled || disabled_hits > 0) {
+            return TapHealthAction::Rebuild("sleep_wake_recover");
+        }
+        if !tap_enabled {
+            self.consecutive_disabled = self.consecutive_disabled.saturating_add(1);
+            if self.consecutive_disabled == 1 {
+                return TapHealthAction::ReenableInPlace;
+            }
+            return TapHealthAction::Rebuild("tap_disabled_recover_failed");
+        }
+        self.consecutive_disabled = 0;
+
+        if slept {
+            return TapHealthAction::ReenableInPlace;
+        }
+        if is_listen_only && ax_trusted {
+            if ax_newly_granted || input_newly_granted {
+                self.reset_probe_backoff();
+                return TapHealthAction::ProbeUpgrade("permission_granted");
+            }
+            if self.probe_elapsed_ms >= self.probe_backoff_secs * 1000 {
+                self.probe_elapsed_ms = 0;
+                self.probe_backoff_secs = (self.probe_backoff_secs * 2).min(300);
+                return TapHealthAction::ProbeUpgrade("active_upgrade_probe_ok");
+            }
+        }
+
+        TapHealthAction::Keep
     }
 }
 
@@ -1074,5 +1440,141 @@ mod tests {
         assert!(snap.editable);
         assert!(!snap.secure);
         assert_eq!(snap.value, "hello world");
+    }
+
+    #[test]
+    fn macos_modifier_keys_and_bindings_handle_solo_right_option_and_combos() {
+        assert_eq!(
+            macos_modifier_keycode_is_down(0x3D, NX_DEVICE_R_ALT | K_CG_EVENT_FLAG_MASK_ALTERNATE),
+            Some(true)
+        );
+        assert_eq!(
+            macos_modifier_keycode_is_down(0x3D, NX_DEVICE_L_ALT | K_CG_EVENT_FLAG_MASK_ALTERNATE),
+            Some(false)
+        );
+        assert_eq!(
+            macos_modifier_keycode_is_down(0x3D, K_CG_EVENT_FLAG_MASK_ALTERNATE),
+            Some(true)
+        );
+        assert_eq!(macos_modifier_keycode_is_down(0x3D, 0), Some(false));
+
+        let hold_right_alt = HotkeyBinding {
+            modifiers: vec![],
+            key: "RightAlt".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x3D,
+            NX_DEVICE_R_ALT | K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            &hold_right_alt
+        ));
+        assert!(!macos_matches_binding(
+            0x3D,
+            NX_DEVICE_R_ALT | K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_COMMAND,
+            &hold_right_alt
+        ));
+
+        let toggle = HotkeyBinding {
+            modifiers: vec!["Ctrl".to_string(), "Shift".to_string()],
+            key: "Space".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x31,
+            K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_SHIFT,
+            &toggle
+        ));
+        assert!(!macos_matches_binding(
+            0x31,
+            K_CG_EVENT_FLAG_MASK_CONTROL,
+            &toggle
+        ));
+
+        let review = HotkeyBinding {
+            modifiers: vec!["Alt".to_string(), "Shift".to_string()],
+            key: "Space".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x31,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_SHIFT,
+            &review
+        ));
+
+        let meeting_off = HotkeyBinding {
+            modifiers: vec!["Alt".to_string()],
+            key: "Digit1".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x12,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICE_L_ALT,
+            &meeting_off
+        ));
+
+        let meeting_on = HotkeyBinding {
+            modifiers: vec!["Alt".to_string()],
+            key: "Digit2".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x13,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            &meeting_on
+        ));
+    }
+
+    #[test]
+    fn macos_tap_health_tracker_avoids_thrashing_and_handles_recovery() {
+        let mut tracker = TapHealthTracker::new(true, true);
+        for _ in 0..10 {
+            assert_eq!(
+                tracker.on_tick(2_000, true, true, true, true, true, false, 0),
+                TapHealthAction::Keep
+            );
+        }
+        for _ in 0..4 {
+            assert_eq!(
+                tracker.on_tick(2_000, true, true, true, true, true, false, 0),
+                TapHealthAction::Keep
+            );
+        }
+        assert_eq!(
+            tracker.on_tick(2_000, true, true, true, true, true, false, 0),
+            TapHealthAction::ProbeUpgrade("active_upgrade_probe_ok")
+        );
+        for _ in 0..15 {
+            assert_eq!(
+                tracker.on_tick(2_000, true, true, true, true, true, false, 0),
+                TapHealthAction::Keep
+            );
+        }
+
+        let mut perm_tracker = TapHealthTracker::new(false, false);
+        assert_eq!(
+            perm_tracker.on_tick(2_000, false, false, true, true, true, false, 0),
+            TapHealthAction::Keep
+        );
+        assert_eq!(
+            perm_tracker.on_tick(2_000, true, false, true, true, true, false, 0),
+            TapHealthAction::ProbeUpgrade("permission_granted")
+        );
+
+        assert_eq!(
+            perm_tracker.on_tick(2_000, true, true, true, false, false, false, 0),
+            TapHealthAction::ReenableInPlace
+        );
+        assert_eq!(
+            perm_tracker.on_tick(2_000, true, true, true, false, false, false, 0),
+            TapHealthAction::Rebuild("tap_disabled_recover_failed")
+        );
+
+        assert_eq!(
+            perm_tracker.on_tick(2_000, true, true, false, true, false, false, 0),
+            TapHealthAction::Rebuild("mach_port_invalid")
+        );
+        assert_eq!(
+            perm_tracker.on_tick(15_000, true, true, true, false, false, false, 1),
+            TapHealthAction::Rebuild("sleep_wake_recover")
+        );
+        assert_eq!(
+            perm_tracker.on_tick(2_000, true, true, true, true, true, true, 0),
+            TapHealthAction::Rebuild("manual_recheck")
+        );
     }
 }

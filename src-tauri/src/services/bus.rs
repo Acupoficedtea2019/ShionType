@@ -11,6 +11,29 @@ use tauri::menu::MenuItem;
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildInfo {
+    pub version: String,
+    pub git_commit_sha: String,
+    pub build_time_utc: String,
+    pub bundle_id: String,
+    pub signing_mode: String,
+}
+
+pub fn current_build_info() -> BuildInfo {
+    BuildInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        git_commit_sha: option_env!("SHION_GIT_SHA").unwrap_or("unknown").to_string(),
+        build_time_utc: option_env!("SHION_BUILD_TIME")
+            .unwrap_or("unknown")
+            .to_string(),
+        bundle_id: "com.shiontype.desktop".to_string(),
+        signing_mode: option_env!("SHION_SIGNING_MODE")
+            .unwrap_or("local")
+            .to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSnapshot {
     pub phase: AppPhase,
     pub active_trigger_mode: Option<TriggerMode>,
@@ -33,6 +56,7 @@ pub struct AppSnapshot {
     pub meeting: MeetingLiveState,
     pub cloud_api_key_encrypted: bool,
     pub cloud_api_key_masked: String,
+    pub build_info: BuildInfo,
 }
 
 pub struct RuntimeState {
@@ -112,6 +136,7 @@ impl RuntimeState {
             meeting: self.meeting.clone(),
             cloud_api_key_encrypted: has_cloud_key,
             cloud_api_key_masked: masked_preview,
+            build_info: current_build_info(),
         }
     }
 }
@@ -366,11 +391,48 @@ impl AppEventBus {
                 }
             }
         }
+        if cfg!(target_os = "macos") {
+            let (global_enabled, capture_mode) = self.hotkey_diag_flags();
+            let d = platform::hotkey_diagnostics(global_enabled, capture_mode);
+            let bi = current_build_info();
+            sections.push(format!(
+                "=== macos_hotkey_diag ===\nversion={} sha={} build_time={} signing={} bundle_id={}\nax={} input={} mode={} active={} tap_enabled={} port_valid={}\nkbd_seen={} kbd_events={} last_evt_ms_ago={:?} matches={} dispatch_ok={} dispatch_fail={}\nglobal_enabled={} capture_mode={} rebuilds={} last_rebuild={}",
+                bi.version,
+                bi.git_commit_sha,
+                bi.build_time_utc,
+                bi.signing_mode,
+                bi.bundle_id,
+                d.accessibility_trusted,
+                d.input_monitoring_granted,
+                d.hotkey_hook_mode,
+                d.hotkey_hook_active,
+                d.event_tap_enabled,
+                d.mach_port_valid,
+                d.received_keyboard_event,
+                d.keyboard_event_count,
+                d.last_keyboard_event_ms_ago,
+                d.hotkey_match_count,
+                d.dispatch_success_count,
+                d.dispatch_failure_count,
+                d.global_hotkeys_enabled,
+                d.hotkey_capture_mode,
+                d.rebuild_count,
+                d.last_rebuild_reason,
+            ));
+        }
         if sections.is_empty() {
             "暂无诊断日志".to_string()
         } else {
             sections.join("\n\n")
         }
+    }
+
+    pub fn hotkey_diag_flags(&self) -> (bool, bool) {
+        let global_enabled = self
+            .read_runtime(|rt| rt.config.hotkeys_enabled)
+            .unwrap_or(false);
+        let capture_mode = self.hotkey_capture_mode.load(Ordering::Relaxed);
+        (global_enabled, capture_mode)
     }
 
     pub fn set_hotkey_capture_mode(&self, enabled: bool) {

@@ -110,17 +110,59 @@ pub struct MacosPermissionStatus {
     pub hotkey_hook_active: bool,
     pub microphone_status: String,
     pub hotkey_hook_mode: String,
+    pub event_tap_enabled: bool,
+    pub mach_port_valid: bool,
+    pub received_keyboard_event: bool,
+    pub keyboard_event_count: u64,
+    pub last_keyboard_event_ms_ago: Option<u64>,
+    pub hotkey_match_count: u64,
+    pub dispatch_success_count: u64,
+    pub dispatch_failure_count: u64,
+    pub global_hotkeys_enabled: bool,
+    pub hotkey_capture_mode: bool,
+    pub last_rebuild_reason: String,
+    pub rebuild_count: u64,
+    pub bundle_id: String,
+    pub signing_mode: String,
+    pub git_commit_sha: String,
+    pub build_time_utc: String,
 }
 
 #[tauri::command]
-pub fn check_macos_permissions() -> MacosPermissionStatus {
+pub fn check_macos_permissions(
+    state: State<'_, AppState>,
+    force_rebuild: Option<bool>,
+) -> MacosPermissionStatus {
+    if force_rebuild == Some(true) {
+        platform::request_hotkey_tap_rebuild("manual_recheck");
+        std::thread::sleep(std::time::Duration::from_millis(320));
+    }
+    let (global_hotkeys_enabled, hotkey_capture_mode) = state.bus.hotkey_diag_flags();
+    let diag = platform::hotkey_diagnostics(global_hotkeys_enabled, hotkey_capture_mode);
+    let build = bus::current_build_info();
     MacosPermissionStatus {
         is_macos: cfg!(target_os = "macos"),
-        accessibility_trusted: platform::is_accessibility_trusted(),
-        input_monitoring_granted: platform::is_input_monitoring_granted(),
-        hotkey_hook_active: platform::is_hotkey_hook_active(),
+        accessibility_trusted: diag.accessibility_trusted,
+        input_monitoring_granted: diag.input_monitoring_granted,
+        hotkey_hook_active: diag.hotkey_hook_active,
         microphone_status: platform::microphone_permission_status().to_string(),
-        hotkey_hook_mode: platform::hotkey_hook_mode().to_string(),
+        hotkey_hook_mode: diag.hotkey_hook_mode,
+        event_tap_enabled: diag.event_tap_enabled,
+        mach_port_valid: diag.mach_port_valid,
+        received_keyboard_event: diag.received_keyboard_event,
+        keyboard_event_count: diag.keyboard_event_count,
+        last_keyboard_event_ms_ago: diag.last_keyboard_event_ms_ago,
+        hotkey_match_count: diag.hotkey_match_count,
+        dispatch_success_count: diag.dispatch_success_count,
+        dispatch_failure_count: diag.dispatch_failure_count,
+        global_hotkeys_enabled: diag.global_hotkeys_enabled,
+        hotkey_capture_mode: diag.hotkey_capture_mode,
+        last_rebuild_reason: diag.last_rebuild_reason,
+        rebuild_count: diag.rebuild_count,
+        bundle_id: build.bundle_id,
+        signing_mode: build.signing_mode,
+        git_commit_sha: build.git_commit_sha,
+        build_time_utc: build.build_time_utc,
     }
 }
 

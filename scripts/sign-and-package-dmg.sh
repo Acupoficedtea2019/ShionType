@@ -14,7 +14,6 @@ fi
 
 APP_PATH="src-tauri/target/${TARGET}/release/bundle/macos/ShionType.app"
 DMG_DIR="src-tauri/target/${TARGET}/release/bundle/dmg"
-DMG_PATH="${DMG_DIR}/ShionType_${VERSION}_${ARCH_LABEL}.dmg"
 ENTITLEMENTS="src-tauri/entitlements.plist"
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/shiontype-dmg-stage.XXXXXX")"
 KEYCHAIN_NAME="shion-build-$$.keychain-db"
@@ -41,15 +40,35 @@ xattr -cr "$APP_PATH"
 
 INFO_PLIST="$APP_PATH/Contents/Info.plist"
 if [ -f "$INFO_PLIST" ]; then
-  echo "==> Verifying Info.plist privacy usage descriptions..."
+  BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST" 2>/dev/null || echo 'MISSING')"
+  echo "==> Verifying Info.plist privacy usage descriptions & provenance (Bundle ID: $BUNDLE_ID)..."
+  if [ "$BUNDLE_ID" != "com.shiontype.desktop" ]; then
+    echo "error: unexpected CFBundleIdentifier '$BUNDLE_ID' (expected com.shiontype.desktop)" >&2
+    exit 1
+  fi
   if ! /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'ShionType needs microphone access for offline speech-to-text transcription. / ShionType 需要使用麦克风采集语音并完全在本地进行语音转文字。'" "$INFO_PLIST"
   fi
   if ! /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string 'ShionType needs Accessibility access to insert transcribed text into your active app. / ShionType 需要通过辅助功能向目标应用输入框自动输入整理后的文字。'" "$INFO_PLIST"
   fi
+  GIT_SHA_VAL="${SHION_GIT_SHA:-${GITHUB_SHA:-unknown}}"
+  GIT_SHA_VAL="${GIT_SHA_VAL:0:7}"
+  BUILD_TIME_VAL="${SHION_BUILD_TIME:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+  if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+    SIGNING_META="developer_id"
+  else
+    SIGNING_META="adhoc"
+  fi
+  /usr/libexec/PlistBuddy -c "Delete :ShionGitCommit" "$INFO_PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :ShionGitCommit string '${GIT_SHA_VAL}'" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :ShionBuildTime" "$INFO_PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :ShionBuildTime string '${BUILD_TIME_VAL}'" "$INFO_PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :ShionSigningMode" "$INFO_PLIST" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :ShionSigningMode string '${SIGNING_META}'" "$INFO_PLIST"
   echo "    NSMicrophoneUsageDescription: $(/usr/libexec/PlistBuddy -c 'Print :NSMicrophoneUsageDescription' "$INFO_PLIST" 2>/dev/null || echo 'MISSING')"
   echo "    NSAppleEventsUsageDescription: $(/usr/libexec/PlistBuddy -c 'Print :NSAppleEventsUsageDescription' "$INFO_PLIST" 2>/dev/null || echo 'MISSING')"
+  echo "    ShionGitCommit=${GIT_SHA_VAL} ShionBuildTime=${BUILD_TIME_VAL} ShionSigningMode=${SIGNING_META}"
 else
   echo "warning: Info.plist not found at $INFO_PLIST" >&2
 fi
@@ -118,9 +137,11 @@ echo "==> Staging DMG contents..."
 cp -R "$APP_PATH" "$STAGE_DIR/ShionType.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
+DMG_PATH="${DMG_DIR}/ShionType_${VERSION}_${ARCH_LABEL}_${SIGNING_MODE}.dmg"
+
 if [ "$SIGNING_MODE" = "adhoc" ]; then
   cat > "$STAGE_DIR/首次打开指引-macOS.txt" <<'EOF'
-ShionType macOS 安装与首次打开说明
+ShionType macOS 安装、首次打开与覆盖更新权限指引
 ========================================
 
 1. 请将左侧 ShionType.app 拖拽到右侧 Applications（应用程序）文件夹中安装。
@@ -133,13 +154,30 @@ ShionType macOS 安装与首次打开说明
 
   xattr -cr /Applications/ShionType.app
 
+3. 覆盖安装后如果全局热键、输入监控或麦克风失效（Ad-hoc 构建每次签名 CDHash 都会变化，
+   macOS TCC 会保留旧版本失效授权）：
+   方式 A（图形界面）：打开「系统设置 → 隐私与安全性 → 辅助功能 / 输入监控 / 麦克风」，
+   选中旧的 ShionType 并点击左下角「-」减号彻底移除，再点击「+」重新添加
+   /Applications/ShionType.app。
+   方式 B（终端一键重置）：执行以下命令后重启 ShionType 并重新勾选授权：
+
+  tccutil reset Accessibility com.shiontype.desktop && tccutil reset ListenEvent com.shiontype.desktop
+
 ----------------------------------------
-First Launch Guide (English)
+First Launch & Upgrade Guide (English)
 1. Drag ShionType.app into Applications.
 2. This open-source community build is deeply Ad-hoc signed without paid Apple notarization.
    If macOS Gatekeeper warns that the app is damaged/unverified, run once in Terminal:
 
   xattr -cr /Applications/ShionType.app
+
+3. After an overwrite upgrade, macOS TCC may keep stale CDHash entries for Ad-hoc builds,
+   causing global hotkeys to stop receiving events even though switches appear ON:
+   Remove old ShionType entries via '-' in System Settings -> Privacy & Security
+   (Accessibility / Input Monitoring / Microphone) and re-add /Applications/ShionType.app,
+   or run:
+
+  tccutil reset Accessibility com.shiontype.desktop && tccutil reset ListenEvent com.shiontype.desktop
 EOF
 fi
 
@@ -170,10 +208,12 @@ fi
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### macOS Packaging Summary (v${VERSION}, ${TARGET})"
+    echo "- Bundle ID: \`com.shiontype.desktop\`"
+    echo "- Git SHA: \`${SHION_GIT_SHA:-${GITHUB_SHA:-unknown}}\`"
     echo "- Signing mode: \`${SIGNING_MODE}\`"
     echo "- Artifact: \`$(basename "$DMG_PATH")\`"
     if [ "$SIGNING_MODE" = "adhoc" ]; then
-      echo "- Gatekeeper note (macOS 15–27): Bundle passed strict \`codesign --verify --deep --strict\`. Users on downloaded community builds should run \`xattr -cr /Applications/ShionType.app\` once after dragging to \`/Applications\`."
+      echo "- Gatekeeper & TCC upgrade note: Bundle passed strict \`codesign --verify --deep --strict\`. Run \`xattr -cr /Applications/ShionType.app\` on first install; on overwrite upgrade also reset stale Ad-hoc TCC entries (\`tccutil reset Accessibility com.shiontype.desktop && tccutil reset ListenEvent com.shiontype.desktop\`)."
     fi
   } >> "$GITHUB_STEP_SUMMARY"
 fi

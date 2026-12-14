@@ -425,12 +425,14 @@ impl TranscriptionCoordinator {
         Self { tx }
     }
 
-    pub fn send_input(&self, input: CoordinatorInput) {
-        let _ = self.tx.send(CoordinatorCommand::Input {
-            input,
-            snapshot_reply: None,
-            stop_reply: None,
-        });
+    pub fn send_input(&self, input: CoordinatorInput) -> bool {
+        self.tx
+            .send(CoordinatorCommand::Input {
+                input,
+                snapshot_reply: None,
+                stop_reply: None,
+            })
+            .is_ok()
     }
 
     pub fn send_for_snapshot(&self, input: CoordinatorInput) -> Result<AppSnapshot, String> {

@@ -179,6 +179,14 @@ export interface DraftSegment {
   raw_text: string;
 }
 
+export interface BuildInfo {
+  version: string;
+  git_commit_sha: string;
+  build_time_utc: string;
+  bundle_id: string;
+  signing_mode: string;
+}
+
 export interface AppSnapshot {
   phase: AppPhase;
   active_trigger_mode: TriggerMode | null;
@@ -201,6 +209,7 @@ export interface AppSnapshot {
   meeting: MeetingLiveState;
   cloud_api_key_encrypted?: boolean;
   cloud_api_key_masked?: string;
+  build_info?: BuildInfo;
 }
 
 export interface AudioDeviceInfo {
@@ -354,6 +363,22 @@ export interface MacosPermissionStatus {
   hotkey_hook_active: boolean;
   microphone_status: string;
   hotkey_hook_mode: string;
+  event_tap_enabled: boolean;
+  mach_port_valid: boolean;
+  received_keyboard_event: boolean;
+  keyboard_event_count: number;
+  last_keyboard_event_ms_ago: number | null;
+  hotkey_match_count: number;
+  dispatch_success_count: number;
+  dispatch_failure_count: number;
+  global_hotkeys_enabled: boolean;
+  hotkey_capture_mode: boolean;
+  last_rebuild_reason: string;
+  rebuild_count: number;
+  bundle_id: string;
+  signing_mode: string;
+  git_commit_sha: string;
+  build_time_utc: string;
 }
 
 export interface VaultStatus {

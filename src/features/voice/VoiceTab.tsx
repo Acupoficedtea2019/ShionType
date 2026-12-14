@@ -160,6 +160,8 @@ export function VoiceTab() {
         (!macPerm.accessibility_trusted ||
           !macPerm.input_monitoring_granted ||
           !macPerm.hotkey_hook_active ||
+          !macPerm.event_tap_enabled ||
+          !macPerm.mach_port_valid ||
           macPerm.microphone_status !== "authorized") && (
           <div className="wx-card">
             <div className="wx-row">
@@ -617,6 +619,90 @@ export function VoiceTab() {
           />
         </div>
       </div>
+
+      {macPerm?.is_macos && (
+        <details className="wx-advanced" style={{ marginBottom: 14 }}>
+          <summary>{wt.voice.macDiagTitle}</summary>
+          <div className="wx-advanced-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="memory-check-grid">
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagAx}</span>
+                <strong>{macPerm.accessibility_trusted ? "✓" : "✕"}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagInput}</span>
+                <strong>{macPerm.input_monitoring_granted ? "✓" : "✕"}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagMode}</span>
+                <strong>{macPerm.hotkey_hook_mode}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagTapEnabled}</span>
+                <strong>{macPerm.event_tap_enabled ? "✓" : "✕"}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagPortValid}</span>
+                <strong>{macPerm.mach_port_valid ? "✓" : "✕"}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagKbdSeen}</span>
+                <strong>
+                  {macPerm.received_keyboard_event
+                    ? `✓ (${macPerm.keyboard_event_count})`
+                    : "✕ (0)"}
+                </strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagMatchCount}</span>
+                <strong>{macPerm.hotkey_match_count}</strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagDispatch}</span>
+                <strong>
+                  {macPerm.dispatch_success_count} / {macPerm.dispatch_failure_count}
+                </strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagSwitches}</span>
+                <strong>
+                  {macPerm.global_hotkeys_enabled ? "ON" : "OFF"} /{" "}
+                  {macPerm.hotkey_capture_mode ? "CAP" : "IDLE"}
+                </strong>
+              </div>
+              <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+                <span>{wt.voice.macDiagRebuild}</span>
+                <strong>
+                  {macPerm.last_rebuild_reason} ({macPerm.rebuild_count})
+                </strong>
+              </div>
+            </div>
+            <div className="wx-row-actions">
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={() => void refreshMacPerm(false)}
+              >
+                {wt.voice.macPermRecheck}
+              </button>
+              <button
+                type="button"
+                className="wx-btn primary"
+                onClick={() => void refreshMacPerm(true)}
+              >
+                {wt.voice.macPermRebuild}
+              </button>
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={handleCopyDiagnostics}
+              >
+                {wt.voice.copyDiagBtn}
+              </button>
+            </div>
+          </div>
+        </details>
+      )}
 
       <div className="wx-card">
         <div className="wx-row">

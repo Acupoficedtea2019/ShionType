@@ -63,6 +63,19 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --release --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
 
+      - name: Export build provenance metadata
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          echo "SHION_GIT_SHA=${GITHUB_SHA:0:7}" >> "${GITHUB_ENV}"
+          echo "SHION_BUILD_TIME=$(date -u '+%Y-%m-%d %H:%M UTC')" >> "${GITHUB_ENV}"
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            echo "SHION_SIGNING_MODE=developer_id" >> "${GITHUB_ENV}"
+          else
+            echo "SHION_SIGNING_MODE=adhoc" >> "${GITHUB_ENV}"
+          fi
+
       - name: Build ShionType .app bundle
         run: npm run tauri build -- --target aarch64-apple-darwin --bundles app
 

@@ -15,6 +15,7 @@ import type { OverlayStyle, UiLanguage } from "../../types";
 export function AppearanceTab() {
   const {
     cfg,
+    snapshot,
     msg,
     wt,
     systemLang,
@@ -301,6 +302,40 @@ export function AppearanceTab() {
           />
         </div>
       </div>
+
+      {snapshot?.build_info && (
+        <div className="wx-card-pad" style={{ marginTop: 14, gap: 10 }}>
+          <div className="wx-row-title">{wt.appearance.aboutTitle}</div>
+          <div className="memory-check-grid">
+            <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+              <span>{wt.appearance.versionLabel}</span>
+              <strong>v{snapshot.build_info.version}</strong>
+            </div>
+            <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+              <span>{wt.appearance.commitLabel}</span>
+              <strong>{snapshot.build_info.git_commit_sha}</strong>
+            </div>
+            <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+              <span>{wt.appearance.buildTimeLabel}</span>
+              <strong>{snapshot.build_info.build_time_utc}</strong>
+            </div>
+            <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+              <span>{wt.appearance.bundleIdLabel}</span>
+              <strong>{snapshot.build_info.bundle_id}</strong>
+            </div>
+            <div className="memory-check-item" style={{ justifyContent: "space-between", cursor: "default" }}>
+              <span>{wt.appearance.signingLabel}</span>
+              <strong>
+                {snapshot.build_info.signing_mode === "developer_id"
+                  ? wt.appearance.signingDevId
+                  : snapshot.build_info.signing_mode === "adhoc"
+                    ? wt.appearance.signingAdhoc
+                    : wt.appearance.signingLocal}
+              </strong>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

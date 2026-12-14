@@ -1258,66 +1258,52 @@ impl DictationService {
                 TriggerMode::Review => coord.send_input(CoordinatorInput::ExplicitStart {
                     trigger: TriggerMode::Review,
                 }),
-            }
+            };
         }
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
-    pub fn dispatch_hotkey_action(&self, app: &AppHandle, action: HotkeyAction) {
+    pub fn dispatch_hotkey_action(&self, app: &AppHandle, action: HotkeyAction) -> bool {
         let st = app.state::<super::AppState>();
         let now = Instant::now();
         match action {
-            HotkeyAction::HoldDown => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::HoldDown {
-                        received_at: now,
-                        external: true,
-                    });
-                }
-            }
-            HotkeyAction::HoldUp => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::HoldUp { received_at: now });
-                }
-            }
-            HotkeyAction::ToggleTrigger => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::TogglePress {
-                        received_at: now,
-                        external: true,
-                    });
-                }
-            }
-            HotkeyAction::ToggleConfirmEnd => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::ToggleConfirmEnd);
-                }
-            }
-            HotkeyAction::CancelListening => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::Cancel);
-                }
-            }
-            HotkeyAction::ReviewToggle => {
-                if let Ok(coord) = self.coordinator() {
-                    coord.send_input(CoordinatorInput::ReviewToggle);
-                }
-            }
+            HotkeyAction::HoldDown => self
+                .coordinator()
+                .is_ok_and(|c| c.send_input(CoordinatorInput::HoldDown {
+                    received_at: now,
+                    external: true,
+                })),
+            HotkeyAction::HoldUp => self
+                .coordinator()
+                .is_ok_and(|c| c.send_input(CoordinatorInput::HoldUp { received_at: now })),
+            HotkeyAction::ToggleTrigger => self.coordinator().is_ok_and(|c| {
+                c.send_input(CoordinatorInput::TogglePress {
+                    received_at: now,
+                    external: true,
+                })
+            }),
+            HotkeyAction::ToggleConfirmEnd => self
+                .coordinator()
+                .is_ok_and(|c| c.send_input(CoordinatorInput::ToggleConfirmEnd)),
+            HotkeyAction::CancelListening => self
+                .coordinator()
+                .is_ok_and(|c| c.send_input(CoordinatorInput::Cancel)),
+            HotkeyAction::ReviewToggle => self
+                .coordinator()
+                .is_ok_and(|c| c.send_input(CoordinatorInput::ReviewToggle)),
             HotkeyAction::MeetingOfflineToggle => {
                 st.meeting.handle_meeting_hotkey(app, MeetingMode::OfflineMic);
+                true
             }
             HotkeyAction::MeetingOnlineToggle => {
                 st.meeting.handle_meeting_hotkey(app, MeetingMode::OnlineDual);
+                true
             }
-            HotkeyAction::Captured(binding) => {
-                let _ = app.emit("hotkey-captured", binding);
-            }
+            HotkeyAction::Captured(binding) => app.emit("hotkey-captured", binding).is_ok(),
             HotkeyAction::CapturePreview(mods) => {
-                let _ = app.emit("hotkey-capture-preview", mods);
+                app.emit("hotkey-capture-preview", mods).is_ok()
             }
-            HotkeyAction::CaptureCancelled => {
-                let _ = app.emit("hotkey-capture-cancelled", ());
-            }
+            HotkeyAction::CaptureCancelled => app.emit("hotkey-capture-cancelled", ()).is_ok(),
         }
     }
 }

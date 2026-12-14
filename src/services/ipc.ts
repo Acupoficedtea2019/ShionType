@@ -94,7 +94,11 @@ export const ipc = {
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
   toggleManualListening: () => invoke<AppSnapshot>("toggle_manual_listening"),
   cancelListening: () => invoke<AppSnapshot>("cancel_listening"),
-  checkMacosPermissions: () => invoke<MacosPermissionStatus>("check_macos_permissions"),
+  checkMacosPermissions: (forceRebuild?: boolean) =>
+    invoke<MacosPermissionStatus>(
+      "check_macos_permissions",
+      forceRebuild === undefined ? {} : { forceRebuild },
+    ),
   openMacosPrivacySettings: (kind: MacosPrivacyKind) =>
     invoke<void>("open_macos_privacy_settings", { kind }),
 

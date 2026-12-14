@@ -1,15 +1,18 @@
+use crate::domain::{epoch_ms_now, HotkeyBinding, HotkeyRuntimeConfig};
 use crate::platform::{
-    compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
+    compute_overlay_anchor_pos, hotkey_dispatch_counts, macos_key_name_to_keycode,
+    macos_matches_binding, macos_modifier_flag_mask, macos_modifier_keycode_is_down,
+    CaptureOutcome, HotkeyAction, HotkeyCaptureState, HotkeyDiagnosticsSnapshot, LogicalRect,
+    TapHealthAction, TapHealthTracker, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_SHIFT,
 };
-use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_ulong};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{LogicalPosition, Position};
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
@@ -32,21 +35,6 @@ const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const SYNTHETIC_EVENT_TAG: i64 = 0x4F53_5449;
-
-const K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT: u64 = 0x0001_0000;
-const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
-const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
-const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
-const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
-
-const NX_DEVICE_L_CTL: u64 = 0x0000_0001;
-const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
-const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
-const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
-const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
-const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
-const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
-const NX_DEVICE_R_CTL: u64 = 0x0000_2000;
 
 const K_VK_RETURN: u16 = 0x24;
 const K_VK_ESCAPE: u16 = 0x35;
@@ -105,8 +93,9 @@ extern "C" {
         user_info: *mut c_void,
     ) -> *mut c_void;
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
-    fn CGPreflightListenEventAccess() -> bool;
-    fn CGRequestListenEventAccess() -> bool;
+    fn CGEventTapIsEnabled(tap: *mut c_void) -> u8;
+    fn CGPreflightListenEventAccess() -> u8;
+    fn CGRequestListenEventAccess() -> u8;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -115,6 +104,7 @@ extern "C" {
     static kCFBooleanTrue: *const c_void;
     static kCFTypeDictionaryKeyCallBacks: u8;
     static kCFTypeDictionaryValueCallBacks: u8;
+    fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFDictionaryCreate(
         allocator: *const c_void,
         keys: *const *const c_void,
@@ -142,6 +132,8 @@ extern "C" {
         encoding: u32,
     ) -> u8;
     fn CFRelease(cf: *mut c_void);
+    fn CFMachPortIsValid(port: *mut c_void) -> u8;
+    fn CFMachPortInvalidate(port: *mut c_void);
     fn CFMachPortCreateRunLoopSource(
         allocator: *mut c_void,
         port: *mut c_void,
@@ -149,6 +141,20 @@ extern "C" {
     ) -> *mut c_void;
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopTimerCreate(
+        allocator: *const c_void,
+        fire_date: f64,
+        interval: f64,
+        flags: c_ulong,
+        order: isize,
+        callout: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        context: *const c_void,
+    ) -> *mut c_void;
+    fn CFRunLoopAddTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRemoveTimer(rl: *mut c_void, timer: *mut c_void, mode: *const c_void);
+    fn CFRunLoopTimerInvalidate(timer: *mut c_void);
+    fn CFRunLoopWakeUp(rl: *mut c_void);
     fn CFRunLoopRun();
     fn CFRunLoopStop(rl: *mut c_void);
 }
@@ -806,7 +812,7 @@ pub fn is_hotkey_binding_currently_pressed(binding: &HotkeyBinding) -> bool {
     if binding.key.trim().is_empty() {
         return false;
     }
-    let Some(main_kc) = key_name_to_mac_keycode(&binding.key) else {
+    let Some(main_kc) = macos_key_name_to_keycode(&binding.key) else {
         return false;
     };
     unsafe {
@@ -846,20 +852,83 @@ pub fn is_accessibility_trusted() -> bool {
 }
 
 pub fn is_input_monitoring_granted() -> bool {
-    unsafe { CGPreflightListenEventAccess() }
+    unsafe { CGPreflightListenEventAccess() != 0 }
 }
 
-pub fn is_hotkey_hook_active() -> bool {
-    HOTKEY_HOOK_ACTIVE.load(Ordering::Relaxed)
-}
-
-pub fn hotkey_hook_mode() -> &'static str {
+fn hotkey_hook_mode() -> &'static str {
     match HOTKEY_HOOK_MODE.load(Ordering::Relaxed) {
         1 => "active_session",
         2 => "active_hid",
         3 => "listen_only_session",
         4 => "listen_only_hid",
         _ => "inactive",
+    }
+}
+
+pub fn hotkey_diagnostics(
+    global_hotkeys_enabled: bool,
+    hotkey_capture_mode: bool,
+) -> HotkeyDiagnosticsSnapshot {
+    let ax = is_accessibility_trusted();
+    let input = is_input_monitoring_granted();
+
+    if let Ok(guard) = TAP_INSPECT_LOCK.lock() {
+        let ptr_addr = *guard;
+        if ptr_addr != 0 {
+            let tap = ptr_addr as *mut c_void;
+            unsafe {
+                let valid = CFMachPortIsValid(tap) != 0;
+                let enabled = valid && CGEventTapIsEnabled(tap) != 0;
+                MACH_PORT_VALID.store(valid, Ordering::SeqCst);
+                EVENT_TAP_ENABLED.store(enabled, Ordering::SeqCst);
+            }
+        } else {
+            MACH_PORT_VALID.store(false, Ordering::SeqCst);
+            EVENT_TAP_ENABLED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let port_valid = MACH_PORT_VALID.load(Ordering::Relaxed);
+    let tap_enabled = EVENT_TAP_ENABLED.load(Ordering::Relaxed);
+    let kbd_count = KEYBOARD_EVENT_COUNT.load(Ordering::Relaxed);
+    let last_evt_ms = LAST_KEYBOARD_EVENT_EPOCH_MS.load(Ordering::Relaxed);
+    let last_evt_ago = if last_evt_ms > 0 {
+        Some(epoch_ms_now().saturating_sub(last_evt_ms))
+    } else {
+        None
+    };
+    let (dispatch_success_count, dispatch_failure_count) = hotkey_dispatch_counts();
+
+    HotkeyDiagnosticsSnapshot {
+        accessibility_trusted: ax,
+        input_monitoring_granted: input,
+        hotkey_hook_active: tap_enabled && port_valid,
+        hotkey_hook_mode: hotkey_hook_mode().to_string(),
+        event_tap_enabled: tap_enabled,
+        mach_port_valid: port_valid,
+        received_keyboard_event: kbd_count > 0,
+        keyboard_event_count: kbd_count,
+        last_keyboard_event_ms_ago: last_evt_ago,
+        hotkey_match_count: HOTKEY_MATCH_COUNT.load(Ordering::Relaxed),
+        dispatch_success_count,
+        dispatch_failure_count: dispatch_failure_count
+            .saturating_add(CALLBACK_SEND_FAIL_COUNT.load(Ordering::Relaxed)),
+        global_hotkeys_enabled,
+        hotkey_capture_mode,
+        last_rebuild_reason: reason_str(LAST_REBUILD_REASON.load(Ordering::Relaxed)).to_string(),
+        rebuild_count: REBUILD_COUNT.load(Ordering::Relaxed),
+    }
+}
+
+pub fn request_hotkey_tap_rebuild(reason: &'static str) {
+    PENDING_REBUILD_REASON.store(reason_code(reason), Ordering::SeqCst);
+    MANUAL_REBUILD_REQUESTED.store(true, Ordering::SeqCst);
+    let rl = ACTIVE_RUN_LOOP.load(Ordering::SeqCst);
+    if !rl.is_null() {
+        unsafe {
+            CFRunLoopStop(rl);
+            CFRunLoopWakeUp(rl);
+        }
     }
 }
 
@@ -1054,102 +1123,6 @@ pub fn select_left_chars(count: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub fn key_name_to_mac_keycode(name: &str) -> Option<u16> {
-    match name.trim() {
-        "RightAlt" | "AltRight" => Some(0x3D),
-        "LeftAlt" | "AltLeft" => Some(0x3A),
-        "RightCtrl" | "ControlRight" => Some(0x3E),
-        "LeftCtrl" | "ControlLeft" => Some(0x3B),
-        "RightShift" | "ShiftRight" => Some(0x3C),
-        "LeftShift" | "ShiftLeft" => Some(0x38),
-        "LeftWin" | "MetaLeft" => Some(0x37),
-        "RightWin" | "MetaRight" => Some(0x36),
-        "CapsLock" => Some(0x39),
-        "Space" => Some(0x31),
-        "Tab" => Some(0x30),
-        "Backquote" => Some(0x32),
-        "Minus" => Some(0x1B),
-        "Equal" => Some(0x18),
-        "BracketLeft" => Some(0x21),
-        "BracketRight" => Some(0x1E),
-        "Backslash" => Some(0x2A),
-        "Semicolon" => Some(0x29),
-        "Quote" => Some(0x27),
-        "Comma" => Some(0x2B),
-        "Period" => Some(0x2F),
-        "Slash" => Some(0x2C),
-        "Insert" => Some(0x72),
-        "Delete" => Some(0x75),
-        "Home" => Some(0x73),
-        "End" => Some(0x77),
-        "PageUp" => Some(0x74),
-        "PageDown" => Some(0x79),
-        "F1" => Some(0x7A),
-        "F2" => Some(0x78),
-        "F3" => Some(0x63),
-        "F4" => Some(0x76),
-        "F5" => Some(0x60),
-        "F6" => Some(0x61),
-        "F7" => Some(0x62),
-        "F8" => Some(0x64),
-        "F9" => Some(0x65),
-        "F10" => Some(0x6D),
-        "F11" => Some(0x67),
-        "F12" => Some(0x6F),
-        "KeyA" | "A" => Some(0x00),
-        "KeyB" | "B" => Some(0x0B),
-        "KeyC" | "C" => Some(0x08),
-        "KeyD" | "D" => Some(0x02),
-        "KeyE" | "E" => Some(0x0E),
-        "KeyF" | "F" => Some(0x03),
-        "KeyG" | "G" => Some(0x05),
-        "KeyH" | "H" => Some(0x04),
-        "KeyI" | "I" => Some(0x22),
-        "KeyJ" | "J" => Some(0x26),
-        "KeyK" | "K" => Some(0x28),
-        "KeyL" | "L" => Some(0x25),
-        "KeyM" | "M" => Some(0x2E),
-        "KeyN" | "N" => Some(0x2D),
-        "KeyO" | "O" => Some(0x1F),
-        "KeyP" | "P" => Some(0x23),
-        "KeyQ" | "Q" => Some(0x0C),
-        "KeyR" | "R" => Some(0x0F),
-        "KeyS" | "S" => Some(0x01),
-        "KeyT" | "T" => Some(0x11),
-        "KeyU" | "U" => Some(0x20),
-        "KeyV" | "V" => Some(0x09),
-        "KeyW" | "W" => Some(0x0D),
-        "KeyX" | "X" => Some(0x07),
-        "KeyY" | "Y" => Some(0x10),
-        "KeyZ" | "Z" => Some(0x06),
-        "Digit0" | "0" => Some(0x1D),
-        "Digit1" | "1" => Some(0x12),
-        "Digit2" | "2" => Some(0x13),
-        "Digit3" | "3" => Some(0x14),
-        "Digit4" | "4" => Some(0x15),
-        "Digit5" | "5" => Some(0x17),
-        "Digit6" | "6" => Some(0x16),
-        "Digit7" | "7" => Some(0x1A),
-        "Digit8" | "8" => Some(0x1C),
-        "Digit9" | "9" => Some(0x19),
-        "ArrowLeft" => Some(0x7B),
-        "ArrowRight" => Some(0x7C),
-        "ArrowDown" => Some(0x7D),
-        "ArrowUp" => Some(0x7E),
-        "Numpad0" => Some(0x52),
-        "Numpad1" => Some(0x53),
-        "Numpad2" => Some(0x54),
-        "Numpad3" => Some(0x55),
-        "Numpad4" => Some(0x56),
-        "Numpad5" => Some(0x57),
-        "Numpad6" => Some(0x58),
-        "Numpad7" => Some(0x59),
-        "Numpad8" => Some(0x5B),
-        "Numpad9" => Some(0x5C),
-        _ => None,
-    }
-}
-
 pub fn mac_keycode_to_key_name(keycode: u16) -> Option<String> {
     let name = match keycode {
         0x3D => "RightAlt",
@@ -1249,28 +1222,7 @@ pub fn mac_keycode_to_key_name(keycode: u16) -> Option<String> {
 }
 
 fn modifier_flag_mask(modifier: &str) -> u64 {
-    match modifier {
-        "Alt" => K_CG_EVENT_FLAG_MASK_ALTERNATE,
-        "Ctrl" => K_CG_EVENT_FLAG_MASK_CONTROL,
-        "Shift" => K_CG_EVENT_FLAG_MASK_SHIFT,
-        "Win" | "Super" => K_CG_EVENT_FLAG_MASK_COMMAND,
-        _ => 0,
-    }
-}
-
-fn modifier_keycode_is_down(keycode: u16, flags: u64) -> Option<bool> {
-    match keycode {
-        0x3D => Some((flags & NX_DEVICE_R_ALT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0),
-        0x3A => Some((flags & NX_DEVICE_L_ALT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_ALTERNATE) != 0),
-        0x3E => Some((flags & NX_DEVICE_R_CTL) != 0 || (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0),
-        0x3B => Some((flags & NX_DEVICE_L_CTL) != 0 || (flags & K_CG_EVENT_FLAG_MASK_CONTROL) != 0),
-        0x3C => Some((flags & NX_DEVICE_R_SHIFT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0),
-        0x38 => Some((flags & NX_DEVICE_L_SHIFT) != 0 || (flags & K_CG_EVENT_FLAG_MASK_SHIFT) != 0),
-        0x37 => Some((flags & NX_DEVICE_L_CMD) != 0 || (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0),
-        0x36 => Some((flags & NX_DEVICE_R_CMD) != 0 || (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0),
-        0x39 => Some((flags & K_CG_EVENT_FLAG_MASK_ALPHA_SHIFT) != 0),
-        _ => None,
-    }
+    macos_modifier_flag_mask(modifier)
 }
 
 fn is_modifier_keycode(keycode: u16) -> bool {
@@ -1278,22 +1230,6 @@ fn is_modifier_keycode(keycode: u16) -> bool {
         keycode,
         0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E
     )
-}
-
-fn matches_binding(keycode: u16, flags: u64, binding: &HotkeyBinding) -> bool {
-    if binding.key.trim().is_empty() {
-        return false;
-    }
-    let Some(target) = key_name_to_mac_keycode(&binding.key) else {
-        return false;
-    };
-    if keycode != target {
-        return false;
-    }
-    binding.modifiers.iter().all(|m| {
-        let mask = modifier_flag_mask(m.as_str());
-        mask != 0 && (flags & mask) != 0
-    })
 }
 
 struct HookSharedState {
@@ -1311,20 +1247,93 @@ struct HookSharedState {
     tap_port: AtomicPtr<c_void>,
 }
 
+impl HookSharedState {
+    fn reset_held_keys(&self) {
+        self.suppress_keycode_until_up.store(0, Ordering::SeqCst);
+        self.hold_held.store(false, Ordering::SeqCst);
+        self.toggle_key_held.store(false, Ordering::SeqCst);
+        self.review_held.store(false, Ordering::SeqCst);
+        self.meeting_offline_held.store(false, Ordering::SeqCst);
+        self.meeting_online_held.store(false, Ordering::SeqCst);
+    }
+}
+
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
-static HOTKEY_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static TAP_INSPECT_LOCK: Mutex<usize> = Mutex::new(0);
+static ACTIVE_RUN_LOOP: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+static EVENT_TAP_ENABLED: AtomicBool = AtomicBool::new(false);
+static MACH_PORT_VALID: AtomicBool = AtomicBool::new(false);
 static HOTKEY_HOOK_MODE: AtomicU8 = AtomicU8::new(0);
-#[allow(dead_code)]
 static HOTKEY_HOOK_LISTEN_ONLY: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_KEYBOARD_EVENT_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+static HOTKEY_MATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static CALLBACK_SEND_FAIL_COUNT: AtomicU64 = AtomicU64::new(0);
+static REBUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_REBUILD_REASON: AtomicU8 = AtomicU8::new(0);
+static PENDING_REBUILD_REASON: AtomicU8 = AtomicU8::new(0);
+static CALLBACK_DISABLED_HITS: AtomicU32 = AtomicU32::new(0);
+static MANUAL_REBUILD_REQUESTED: AtomicBool = AtomicBool::new(false);
+static HEALTH_MONITOR_STATE: Mutex<Option<(TapHealthTracker, Instant)>> = Mutex::new(None);
+
+fn reason_code(reason: &str) -> u8 {
+    match reason {
+        "initial_start" => 1,
+        "permission_wait" => 2,
+        "permission_granted" => 3,
+        "tap_disabled_timeout" => 4,
+        "tap_disabled_user_input" => 5,
+        "tap_disabled_recover_failed" => 6,
+        "mach_port_invalid" => 7,
+        "sleep_wake_recover" => 8,
+        "active_upgrade_probe_ok" => 9,
+        "manual_recheck" => 10,
+        "runloop_exited_unexpectedly" => 11,
+        _ => 0,
+    }
+}
+
+fn reason_str(code: u8) -> &'static str {
+    match code {
+        1 => "initial_start",
+        2 => "permission_wait",
+        3 => "permission_granted",
+        4 => "tap_disabled_timeout",
+        5 => "tap_disabled_user_input",
+        6 => "tap_disabled_recover_failed",
+        7 => "mach_port_invalid",
+        8 => "sleep_wake_recover",
+        9 => "active_upgrade_probe_ok",
+        10 => "manual_recheck",
+        11 => "runloop_exited_unexpectedly",
+        _ => "none",
+    }
+}
 
 pub fn reset_hotkey_capture_state() {
     if let Some(shared) = HOOK_STATE.get() {
         if let Ok(mut st) = shared.capture_state.lock() {
             st.reset();
         }
-        shared.suppress_keycode_until_up.store(0, Ordering::SeqCst);
-        shared.hold_held.store(false, Ordering::SeqCst);
-        shared.toggle_key_held.store(false, Ordering::SeqCst);
+        shared.reset_held_keys();
+    }
+}
+
+#[inline]
+fn record_and_send_action(shared: &HookSharedState, action: HotkeyAction) {
+    HOTKEY_MATCH_COUNT.fetch_add(1, Ordering::Relaxed);
+    if shared.event_tx.send(action).is_err() {
+        CALLBACK_SEND_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn consume_or_pass(event: *mut c_void, listen_only: bool) -> *mut c_void {
+    if listen_only {
+        event
+    } else {
+        ptr::null_mut()
     }
 }
 
@@ -1341,10 +1350,40 @@ unsafe extern "C" fn cg_event_callback(
     if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
         || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
     {
+        CALLBACK_DISABLED_HITS.fetch_add(1, Ordering::Relaxed);
         let tap = shared.tap_port.load(Ordering::Relaxed);
+        let mut valid = false;
+        let mut enabled = false;
         if !tap.is_null() {
-            CGEventTapEnable(tap, true);
+            valid = CFMachPortIsValid(tap) != 0;
+            if valid {
+                CGEventTapEnable(tap, true);
+                enabled = CGEventTapIsEnabled(tap) != 0;
+            }
         }
+        MACH_PORT_VALID.store(valid, Ordering::SeqCst);
+        EVENT_TAP_ENABLED.store(enabled, Ordering::SeqCst);
+        let disable_reason = if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT {
+            "tap_disabled_timeout"
+        } else {
+            "tap_disabled_user_input"
+        };
+        if !valid {
+            PENDING_REBUILD_REASON.store(reason_code("mach_port_invalid"), Ordering::SeqCst);
+            CFRunLoopStop(CFRunLoopGetCurrent());
+        } else if !enabled {
+            PENDING_REBUILD_REASON.store(
+                reason_code("tap_disabled_recover_failed"),
+                Ordering::SeqCst,
+            );
+            CFRunLoopStop(CFRunLoopGetCurrent());
+        } else {
+            LAST_REBUILD_REASON.store(reason_code(disable_reason), Ordering::Relaxed);
+        }
+        return event;
+    }
+
+    if event.is_null() {
         return event;
     }
 
@@ -1358,13 +1397,17 @@ unsafe extern "C" fn cg_event_callback(
     let (is_down, is_up) = match event_type {
         K_CG_EVENT_KEY_DOWN => (true, false),
         K_CG_EVENT_KEY_UP => (false, true),
-        K_CG_EVENT_FLAGS_CHANGED => match modifier_keycode_is_down(keycode, flags) {
+        K_CG_EVENT_FLAGS_CHANGED => match macos_modifier_keycode_is_down(keycode, flags) {
             Some(true) => (true, false),
             Some(false) => (false, true),
             None => return event,
         },
         _ => return event,
     };
+
+    KEYBOARD_EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
+    LAST_KEYBOARD_EVENT_EPOCH_MS.store(epoch_ms_now(), Ordering::Relaxed);
+    let listen_only = HOTKEY_HOOK_LISTEN_ONLY.load(Ordering::Relaxed);
 
     if shared.capture_mode.load(Ordering::Relaxed) {
         if let Some(key_name) = mac_keycode_to_key_name(keycode) {
@@ -1396,18 +1439,18 @@ unsafe extern "C" fn cg_event_callback(
         if is_modifier_keycode(keycode) {
             return event;
         }
-        return ptr::null_mut();
+        return consume_or_pass(event, listen_only);
     }
 
     let suppressed = shared.suppress_keycode_until_up.load(Ordering::Relaxed);
     if suppressed != 0 && suppressed == (keycode as u32 + 1) {
         if is_down {
-            return ptr::null_mut();
+            return consume_or_pass(event, listen_only);
         }
         if is_up {
             shared.suppress_keycode_until_up.store(0, Ordering::SeqCst);
             if !is_modifier_keycode(keycode) {
-                return ptr::null_mut();
+                return consume_or_pass(event, listen_only);
             }
         }
     }
@@ -1418,22 +1461,22 @@ unsafe extern "C" fn cg_event_callback(
 
     if is_up {
         if let Some(ref tb) = cfg.toggle_binding {
-            if key_name_to_mac_keycode(&tb.key) == Some(keycode) {
+            if macos_key_name_to_keycode(&tb.key) == Some(keycode) {
                 shared.toggle_key_held.store(false, Ordering::SeqCst);
             }
         }
         if let Some(ref rb) = cfg.review_binding {
-            if key_name_to_mac_keycode(&rb.key) == Some(keycode) {
+            if macos_key_name_to_keycode(&rb.key) == Some(keycode) {
                 shared.review_held.store(false, Ordering::SeqCst);
             }
         }
         if let Some(ref mo) = cfg.meeting_offline_binding {
-            if key_name_to_mac_keycode(&mo.key) == Some(keycode) {
+            if macos_key_name_to_keycode(&mo.key) == Some(keycode) {
                 shared.meeting_offline_held.store(false, Ordering::SeqCst);
             }
         }
         if let Some(ref mon) = cfg.meeting_online_binding {
-            if key_name_to_mac_keycode(&mon.key) == Some(keycode) {
+            if macos_key_name_to_keycode(&mon.key) == Some(keycode) {
                 shared.meeting_online_held.store(false, Ordering::SeqCst);
             }
         }
@@ -1442,12 +1485,12 @@ unsafe extern "C" fn cg_event_callback(
     if shared.hold_held.load(Ordering::Relaxed) {
         if is_down && keycode == K_VK_ESCAPE {
             shared.hold_held.store(false, Ordering::SeqCst);
-            let _ = shared.event_tx.send(HotkeyAction::CancelListening);
-            return ptr::null_mut();
+            record_and_send_action(shared, HotkeyAction::CancelListening);
+            return consume_or_pass(event, listen_only);
         }
 
         if let Some(ref hold_hk) = cfg.hold_binding {
-            let trigger_match = key_name_to_mac_keycode(&hold_hk.key) == Some(keycode);
+            let trigger_match = macos_key_name_to_keycode(&hold_hk.key) == Some(keycode);
             let mod_released = hold_hk.modifiers.iter().any(|m| {
                 let mask = modifier_flag_mask(m.as_str());
                 mask != 0 && (flags & mask) == 0
@@ -1455,15 +1498,15 @@ unsafe extern "C" fn cg_event_callback(
 
             if (is_up && trigger_match) || mod_released {
                 shared.hold_held.store(false, Ordering::SeqCst);
-                let _ = shared.event_tx.send(HotkeyAction::HoldUp);
+                record_and_send_action(shared, HotkeyAction::HoldUp);
                 if trigger_match && !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
                 return event;
             }
 
             if is_down && trigger_match && !is_modifier_keycode(keycode) {
-                return ptr::null_mut();
+                return consume_or_pass(event, listen_only);
             }
         } else {
             shared.hold_held.store(false, Ordering::SeqCst);
@@ -1472,20 +1515,20 @@ unsafe extern "C" fn cg_event_callback(
 
     if shared.toggle_active.load(Ordering::Relaxed) {
         if is_down && keycode == K_VK_RETURN {
-            let _ = shared.event_tx.send(HotkeyAction::ToggleConfirmEnd);
-            return ptr::null_mut();
+            record_and_send_action(shared, HotkeyAction::ToggleConfirmEnd);
+            return consume_or_pass(event, listen_only);
         }
         if is_down && keycode == K_VK_ESCAPE {
-            let _ = shared.event_tx.send(HotkeyAction::CancelListening);
-            return ptr::null_mut();
+            record_and_send_action(shared, HotkeyAction::CancelListening);
+            return consume_or_pass(event, listen_only);
         }
         if is_down {
             if let Some(ref toggle_hk) = cfg.toggle_binding {
-                if matches_binding(keycode, flags, toggle_hk) {
+                if macos_matches_binding(keycode, flags, toggle_hk) {
                     if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
-                        let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
+                        record_and_send_action(shared, HotkeyAction::ToggleTrigger);
                     }
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
             }
         }
@@ -1497,12 +1540,12 @@ unsafe extern "C" fn cg_event_callback(
 
     if cfg.toggle_enabled && is_down {
         if let Some(ref toggle_hk) = cfg.toggle_binding {
-            if matches_binding(keycode, flags, toggle_hk) {
+            if macos_matches_binding(keycode, flags, toggle_hk) {
                 if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
+                    record_and_send_action(shared, HotkeyAction::ToggleTrigger);
                 }
                 if !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
                 return event;
             }
@@ -1511,12 +1554,12 @@ unsafe extern "C" fn cg_event_callback(
 
     if cfg.hold_enabled && is_down {
         if let Some(ref hold_hk) = cfg.hold_binding {
-            if matches_binding(keycode, flags, hold_hk) {
+            if macos_matches_binding(keycode, flags, hold_hk) {
                 if !shared.hold_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::HoldDown);
+                    record_and_send_action(shared, HotkeyAction::HoldDown);
                 }
                 if !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
                 return event;
             }
@@ -1525,12 +1568,12 @@ unsafe extern "C" fn cg_event_callback(
 
     if is_down {
         if let Some(ref review_hk) = cfg.review_binding {
-            if matches_binding(keycode, flags, review_hk) {
+            if macos_matches_binding(keycode, flags, review_hk) {
                 if !shared.review_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::ReviewToggle);
+                    record_and_send_action(shared, HotkeyAction::ReviewToggle);
                 }
                 if !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
             }
         }
@@ -1538,28 +1581,130 @@ unsafe extern "C" fn cg_event_callback(
 
     if cfg.meeting_enabled && is_down {
         if let Some(ref mo) = cfg.meeting_offline_binding {
-            if matches_binding(keycode, flags, mo) {
+            if macos_matches_binding(keycode, flags, mo) {
                 if !shared.meeting_offline_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::MeetingOfflineToggle);
+                    record_and_send_action(shared, HotkeyAction::MeetingOfflineToggle);
                 }
                 if !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
             }
         }
         if let Some(ref mon) = cfg.meeting_online_binding {
-            if matches_binding(keycode, flags, mon) {
+            if macos_matches_binding(keycode, flags, mon) {
                 if !shared.meeting_online_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::MeetingOnlineToggle);
+                    record_and_send_action(shared, HotkeyAction::MeetingOnlineToggle);
                 }
                 if !is_modifier_keycode(keycode) {
-                    return ptr::null_mut();
+                    return consume_or_pass(event, listen_only);
                 }
             }
         }
     }
 
     event
+}
+
+unsafe fn probe_active_tap_available(mask: u64) -> bool {
+    for tap_loc in [K_CG_SESSION_EVENT_TAP, K_CG_HID_EVENT_TAP] {
+        let probe = CGEventTapCreate(
+            tap_loc,
+            K_CG_HEAD_INSERT_EVENT_TAP,
+            K_CG_EVENT_TAP_OPTION_DEFAULT,
+            mask,
+            cg_event_callback,
+            ptr::null_mut(),
+        );
+        if !probe.is_null() {
+            let valid = CFMachPortIsValid(probe) != 0;
+            CGEventTapEnable(probe, false);
+            CFMachPortInvalidate(probe);
+            CFRelease(probe);
+            if valid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe extern "C" fn health_timer_callback(_timer: *mut c_void, _info: *mut c_void) {
+    let Some(shared) = HOOK_STATE.get() else {
+        return;
+    };
+    let tap = shared.tap_port.load(Ordering::Relaxed);
+    if tap.is_null() {
+        PENDING_REBUILD_REASON.store(reason_code("mach_port_invalid"), Ordering::SeqCst);
+        CFRunLoopStop(CFRunLoopGetCurrent());
+        return;
+    }
+
+    let port_valid = CFMachPortIsValid(tap) != 0;
+    let tap_enabled = port_valid && CGEventTapIsEnabled(tap) != 0;
+    MACH_PORT_VALID.store(port_valid, Ordering::SeqCst);
+    EVENT_TAP_ENABLED.store(tap_enabled, Ordering::SeqCst);
+
+    let ax_trusted = is_accessibility_trusted();
+    let input_granted = is_input_monitoring_granted();
+    let is_listen_only = HOTKEY_HOOK_LISTEN_ONLY.load(Ordering::Relaxed);
+    let manual_rebuild = MANUAL_REBUILD_REQUESTED.swap(false, Ordering::SeqCst);
+    let disabled_hits = CALLBACK_DISABLED_HITS.swap(0, Ordering::Relaxed);
+
+    let action = {
+        let Ok(mut guard) = HEALTH_MONITOR_STATE.lock() else {
+            return;
+        };
+        let (tracker, last_tick) = guard
+            .get_or_insert_with(|| (TapHealthTracker::new(ax_trusted, input_granted), Instant::now()));
+        let now = Instant::now();
+        let elapsed_ms = now.duration_since(*last_tick).as_millis() as u64;
+        *last_tick = now;
+        tracker.on_tick(
+            elapsed_ms,
+            ax_trusted,
+            input_granted,
+            port_valid,
+            tap_enabled,
+            is_listen_only,
+            manual_rebuild,
+            disabled_hits,
+        )
+    };
+
+    match action {
+        TapHealthAction::Keep => {}
+        TapHealthAction::ReenableInPlace => {
+            CGEventTapEnable(tap, true);
+            let now_valid = CFMachPortIsValid(tap) != 0;
+            let now_enabled = now_valid && CGEventTapIsEnabled(tap) != 0;
+            MACH_PORT_VALID.store(now_valid, Ordering::SeqCst);
+            EVENT_TAP_ENABLED.store(now_enabled, Ordering::SeqCst);
+            if !now_valid || !now_enabled {
+                PENDING_REBUILD_REASON.store(
+                    reason_code(if !now_valid {
+                        "mach_port_invalid"
+                    } else {
+                        "tap_disabled_recover_failed"
+                    }),
+                    Ordering::SeqCst,
+                );
+                CFRunLoopStop(CFRunLoopGetCurrent());
+            }
+        }
+        TapHealthAction::ProbeUpgrade(reason) => {
+            let mask = (1_u64 << K_CG_EVENT_KEY_DOWN)
+                | (1_u64 << K_CG_EVENT_KEY_UP)
+                | (1_u64 << K_CG_EVENT_FLAGS_CHANGED);
+            if probe_active_tap_available(mask) {
+                PENDING_REBUILD_REASON.store(reason_code(reason), Ordering::SeqCst);
+                CFRunLoopStop(CFRunLoopGetCurrent());
+            }
+        }
+        TapHealthAction::Rebuild(reason) => {
+            PENDING_REBUILD_REASON.store(reason_code(reason), Ordering::SeqCst);
+            CFRunLoopStop(CFRunLoopGetCurrent());
+        }
+    }
 }
 
 pub fn start_hotkey_hook(
@@ -1583,112 +1728,190 @@ pub fn start_hotkey_hook(
         tap_port: AtomicPtr::new(ptr::null_mut()),
     });
 
-    std::thread::spawn(|| unsafe {
-        let mask = (1_u64 << K_CG_EVENT_KEY_DOWN)
-            | (1_u64 << K_CG_EVENT_KEY_UP)
-            | (1_u64 << K_CG_EVENT_FLAGS_CHANGED);
-        let mut warned_missing_perm = false;
+    if HOOK_THREAD_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    LAST_REBUILD_REASON.store(reason_code("initial_start"), Ordering::SeqCst);
 
-        loop {
-            let candidates = [
-                (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 1_u8, false),
-                (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 2_u8, false),
-                (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 3_u8, true),
-                (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 4_u8, true),
-            ];
-            let mut tap: *mut c_void = ptr::null_mut();
-            let mut hook_mode = 0_u8;
-            let mut is_listen_only = false;
-            for (tap_loc, opt, mode_code, listen_only) in candidates {
-                let candidate = CGEventTapCreate(
-                    tap_loc,
-                    K_CG_HEAD_INSERT_EVENT_TAP,
-                    opt,
-                    mask,
-                    cg_event_callback,
-                    ptr::null_mut(),
-                );
-                if !candidate.is_null() {
-                    tap = candidate;
-                    hook_mode = mode_code;
-                    is_listen_only = listen_only;
-                    break;
-                }
-            }
+    let _ = std::thread::Builder::new()
+        .name("shion-macos-hotkey-tap".to_string())
+        .spawn(|| unsafe {
+            let mask = (1_u64 << K_CG_EVENT_KEY_DOWN)
+                | (1_u64 << K_CG_EVENT_KEY_UP)
+                | (1_u64 << K_CG_EVENT_FLAGS_CHANGED);
+            let mut warned_missing_perm = false;
 
-            if tap.is_null() {
-                HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
-                HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
-                HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
-                if !warned_missing_perm {
-                    warned_missing_perm = true;
-                    eprintln!("warning: CGEventTapCreate failed; waiting for Accessibility / Input Monitoring permission and retrying every 2s.");
-                }
-                std::thread::sleep(Duration::from_secs(2));
-                continue;
-            }
-
-            warned_missing_perm = false;
-            if let Some(shared) = HOOK_STATE.get() {
-                shared.tap_port.store(tap, Ordering::SeqCst);
-            }
-            let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
-            if source.is_null() {
-                HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
-                if let Some(shared) = HOOK_STATE.get() {
-                    shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
-                }
-                CFRelease(tap);
-                std::thread::sleep(Duration::from_secs(1));
-                continue;
-            }
-
-            let run_loop = CFRunLoopGetCurrent();
-            CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-            CGEventTapEnable(tap, true);
-            HOTKEY_HOOK_ACTIVE.store(true, Ordering::SeqCst);
-            HOTKEY_HOOK_MODE.store(hook_mode, Ordering::SeqCst);
-            HOTKEY_HOOK_LISTEN_ONLY.store(is_listen_only, Ordering::SeqCst);
-
-            let stop_watcher = Arc::new(AtomicBool::new(false));
-            let watcher_handle = if is_listen_only {
-                let stop_flag = Arc::clone(&stop_watcher);
-                let rl_addr = run_loop as usize;
-                Some(std::thread::spawn(move || {
-                    while !stop_flag.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_secs(2));
-                        if stop_flag.load(Ordering::Relaxed) {
+            loop {
+                let candidates = [
+                    (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 1_u8, false),
+                    (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_DEFAULT, 2_u8, false),
+                    (K_CG_SESSION_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 3_u8, true),
+                    (K_CG_HID_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, 4_u8, true),
+                ];
+                let mut tap: *mut c_void = ptr::null_mut();
+                let mut hook_mode = 0_u8;
+                let mut is_listen_only = false;
+                for (tap_loc, opt, mode_code, listen_only) in candidates {
+                    let candidate = CGEventTapCreate(
+                        tap_loc,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        opt,
+                        mask,
+                        cg_event_callback,
+                        ptr::null_mut(),
+                    );
+                    if !candidate.is_null() {
+                        if CFMachPortIsValid(candidate) != 0 {
+                            tap = candidate;
+                            hook_mode = mode_code;
+                            is_listen_only = listen_only;
                             break;
                         }
-                        unsafe {
-                            if AXIsProcessTrusted() != 0 {
-                                CFRunLoopStop(rl_addr as *mut c_void);
-                                break;
-                            }
-                        }
+                        CFMachPortInvalidate(candidate);
+                        CFRelease(candidate);
                     }
-                }))
-            } else {
-                None
-            };
+                }
 
-            CFRunLoopRun();
+                if tap.is_null() {
+                    EVENT_TAP_ENABLED.store(false, Ordering::SeqCst);
+                    MACH_PORT_VALID.store(false, Ordering::SeqCst);
+                    HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
+                    HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
+                    LAST_REBUILD_REASON.store(reason_code("permission_wait"), Ordering::SeqCst);
+                    if !warned_missing_perm {
+                        warned_missing_perm = true;
+                        eprintln!("warning: CGEventTapCreate failed; waiting for Accessibility / Input Monitoring permission.");
+                    }
+                    for _ in 0..10 {
+                        if MANUAL_REBUILD_REQUESTED.swap(false, Ordering::SeqCst) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    continue;
+                }
 
-            stop_watcher.store(true, Ordering::SeqCst);
-            if let Some(handle) = watcher_handle {
-                let _ = handle.join();
+                warned_missing_perm = false;
+                let source = CFMachPortCreateRunLoopSource(ptr::null_mut(), tap, 0);
+                if source.is_null() {
+                    EVENT_TAP_ENABLED.store(false, Ordering::SeqCst);
+                    MACH_PORT_VALID.store(false, Ordering::SeqCst);
+                    HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
+                    CFMachPortInvalidate(tap);
+                    CFRelease(tap);
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+
+                if let Ok(mut guard) = TAP_INSPECT_LOCK.lock() {
+                    *guard = tap as usize;
+                }
+                if let Some(shared) = HOOK_STATE.get() {
+                    shared.tap_port.store(tap, Ordering::SeqCst);
+                }
+
+                let run_loop = CFRunLoopGetCurrent();
+                CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+
+                let verified_valid = CFMachPortIsValid(tap) != 0;
+                let verified_enabled = verified_valid && CGEventTapIsEnabled(tap) != 0;
+                MACH_PORT_VALID.store(verified_valid, Ordering::SeqCst);
+                EVENT_TAP_ENABLED.store(verified_enabled, Ordering::SeqCst);
+                HOTKEY_HOOK_MODE.store(if verified_enabled { hook_mode } else { 0 }, Ordering::SeqCst);
+                HOTKEY_HOOK_LISTEN_ONLY.store(is_listen_only, Ordering::SeqCst);
+
+                if !verified_valid || !verified_enabled {
+                    LAST_REBUILD_REASON.store(
+                        reason_code(if !verified_valid {
+                            "mach_port_invalid"
+                        } else {
+                            "tap_disabled_recover_failed"
+                        }),
+                        Ordering::SeqCst,
+                    );
+                    if let Ok(mut guard) = TAP_INSPECT_LOCK.lock() {
+                        *guard = 0;
+                    }
+                    if let Some(shared) = HOOK_STATE.get() {
+                        shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
+                        shared.reset_held_keys();
+                    }
+                    CGEventTapEnable(tap, false);
+                    CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
+                    CFMachPortInvalidate(tap);
+                    CFRelease(source);
+                    CFRelease(tap);
+                    REBUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+
+                if let Ok(mut guard) = HEALTH_MONITOR_STATE.lock() {
+                    *guard = Some((
+                        TapHealthTracker::new(is_accessibility_trusted(), is_input_monitoring_granted()),
+                        Instant::now(),
+                    ));
+                }
+                let fire_at = CFAbsoluteTimeGetCurrent() + 2.0;
+                let timer = CFRunLoopTimerCreate(
+                    ptr::null(),
+                    fire_at,
+                    2.0,
+                    0,
+                    0,
+                    health_timer_callback,
+                    ptr::null(),
+                );
+                if !timer.is_null() {
+                    CFRunLoopAddTimer(run_loop, timer, kCFRunLoopCommonModes);
+                }
+
+                MANUAL_REBUILD_REQUESTED.store(false, Ordering::SeqCst);
+                CALLBACK_DISABLED_HITS.store(0, Ordering::SeqCst);
+                ACTIVE_RUN_LOOP.store(run_loop, Ordering::SeqCst);
+
+                CFRunLoopRun();
+
+                ACTIVE_RUN_LOOP.store(ptr::null_mut(), Ordering::SeqCst);
+                if !timer.is_null() {
+                    CFRunLoopTimerInvalidate(timer);
+                    CFRunLoopRemoveTimer(run_loop, timer, kCFRunLoopCommonModes);
+                    CFRelease(timer);
+                }
+
+                if let Ok(mut guard) = TAP_INSPECT_LOCK.lock() {
+                    *guard = 0;
+                }
+                if let Some(shared) = HOOK_STATE.get() {
+                    shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
+                    shared.reset_held_keys();
+                }
+
+                CGEventTapEnable(tap, false);
+                CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
+                CFMachPortInvalidate(tap);
+                CFRelease(source);
+                CFRelease(tap);
+
+                EVENT_TAP_ENABLED.store(false, Ordering::SeqCst);
+                MACH_PORT_VALID.store(false, Ordering::SeqCst);
+                HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
+                HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
+
+                let reason = PENDING_REBUILD_REASON.swap(0, Ordering::SeqCst);
+                LAST_REBUILD_REASON.store(
+                    if reason == 0 {
+                        reason_code("runloop_exited_unexpectedly")
+                    } else {
+                        reason
+                    },
+                    Ordering::SeqCst,
+                );
+                REBUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(250));
             }
-            HOTKEY_HOOK_ACTIVE.store(false, Ordering::SeqCst);
-            HOTKEY_HOOK_MODE.store(0, Ordering::SeqCst);
-            HOTKEY_HOOK_LISTEN_ONLY.store(false, Ordering::SeqCst);
-            if let Some(shared) = HOOK_STATE.get() {
-                shared.tap_port.store(ptr::null_mut(), Ordering::SeqCst);
-            }
-            CFRelease(source);
-            CFRelease(tap);
-            std::thread::sleep(Duration::from_millis(250));
-        }
-    });
+        });
 }
 
 pub fn detect_system_language() -> &'static str {

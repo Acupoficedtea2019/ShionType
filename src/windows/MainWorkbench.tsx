@@ -252,7 +252,11 @@ function WorkbenchShell({
           <span
             className="wx-version-badge"
             data-tauri-drag-region
-            title={`ShionType v${pkg.displayVersion || pkg.version}`}
+            title={
+              snapshot?.build_info
+                ? `ShionType v${pkg.displayVersion || pkg.version} (${snapshot.build_info.git_commit_sha} · ${snapshot.build_info.build_time_utc} · ${snapshot.build_info.signing_mode})`
+                : `ShionType v${pkg.displayVersion || pkg.version}`
+            }
           >
             v{pkg.displayVersion || pkg.version}
           </span>

@@ -176,9 +176,9 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     setDevices(devs);
   }, []);
 
-  const refreshMacPerm = useCallback(async () => {
+  const refreshMacPerm = useCallback(async (forceRebuild?: boolean) => {
     if (!IS_MAC) return;
-    const perm = await ipc.checkMacosPermissions().catch(() => null);
+    const perm = await ipc.checkMacosPermissions(forceRebuild).catch(() => null);
     if (perm) setMacPerm(perm);
   }, []);
 
@@ -531,6 +531,8 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       !macPerm.accessibility_trusted ||
       !macPerm.input_monitoring_granted ||
       !macPerm.hotkey_hook_active ||
+      !macPerm.event_tap_enabled ||
+      !macPerm.mach_port_valid ||
       macPerm.microphone_status !== "authorized");
 
   useEffect(() => {

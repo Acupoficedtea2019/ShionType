@@ -334,10 +334,11 @@ fn start_hotkey_listeners(
         let hk_app = app.handle().clone();
         std::thread::spawn(move || {
             while let Ok(action) = hk_rx.recv() {
-                hk_app
+                let ok = hk_app
                     .state::<AppState>()
                     .dictation
                     .dispatch_hotkey_action(&hk_app, action);
+                platform::record_hotkey_dispatch_result(ok);
             }
         });
     }
