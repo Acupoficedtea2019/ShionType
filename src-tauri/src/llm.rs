@@ -1623,15 +1623,34 @@ fn quick_punctuation_rule(style: PunctuationStyle) -> Option<&'static str> {
     }
 }
 
+pub fn normalize_quick_clean_output(
+    text: &str,
+    effective_template: PolishTemplate,
+    style: PunctuationStyle,
+    prev_context: Option<&str>,
+    raw_trimmed: &str,
+) -> String {
+    let mut s = text.to_string();
+    if effective_template == PolishTemplate::QuickClean {
+        s = sanitize_quick_output(&s);
+        s = strip_repeated_context_with_raw(&s, prev_context, raw_trimmed);
+        if style == PunctuationStyle::CasualNoPeriod {
+            s = strip_trailing_period(&s);
+        }
+    }
+    s
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn polish_text_via_endpoint_with_memory(
+pub async fn request_polish_draft(
     endpoint: &LlmEndpoint,
-    template: PolishTemplate,
+    effective_template: PolishTemplate,
     style: PunctuationStyle,
     hotwords: &[String],
     prev_context: Option<&str>,
     app_context: Option<&str>,
     personal_memory_hint: Option<&str>,
+    protected_facts_block: Option<&str>,
     raw_text: &str,
     prompts: &SystemPromptConfig,
 ) -> Result<PolishResult, String> {
@@ -1640,11 +1659,6 @@ pub async fn polish_text_via_endpoint_with_memory(
         return Err("待整理文本为空".to_string());
     }
 
-    let facts = crate::fact_guard::extract_protected_facts(trimmed);
-    let facts_block = facts.render_prompt_block();
-    let facts_opt = (!facts_block.is_empty()).then_some(facts_block.as_str());
-
-    let effective_template = resolve_effective_template(template, trimmed, app_context);
     let defaults = default_system_prompts();
     let system_prompt = if effective_template == PolishTemplate::QuickClean {
         if prompts.quick_clean.trim().is_empty() {
@@ -1679,7 +1693,7 @@ pub async fn polish_text_via_endpoint_with_memory(
         prev_context,
         app_context,
         personal_memory_hint,
-        facts_opt,
+        protected_facts_block,
         trimmed,
     );
     let input_chars = trimmed.chars().count() as u32;
@@ -1695,7 +1709,7 @@ pub async fn polish_text_via_endpoint_with_memory(
     } else {
         30
     };
-    let (mut cleaned_text, mut duration_ms, model_used) = send_completion_via_endpoint(
+    let (cleaned_text, duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_content,
@@ -1706,44 +1720,107 @@ pub async fn polish_text_via_endpoint_with_memory(
     )
     .await?;
 
-    let post_normalize = |text: &str| -> String {
-        let mut s = text.to_string();
-        if effective_template == PolishTemplate::QuickClean {
-            s = sanitize_quick_output(&s);
-            s = strip_repeated_context_with_raw(&s, prev_context, trimmed);
-            if style == PunctuationStyle::CasualNoPeriod {
-                s = strip_trailing_period(&s);
-            }
-        }
-        crate::fact_guard::try_deterministic_identifier_repair(&facts, &s)
-    };
+    let normalized =
+        normalize_quick_clean_output(&cleaned_text, effective_template, style, prev_context, trimmed);
 
-    cleaned_text = post_normalize(&cleaned_text);
+    Ok(PolishResult {
+        cleaned_text: normalized,
+        duration_ms,
+        model: model_used,
+    })
+}
+
+pub async fn request_fact_guard_repair(
+    endpoint: &LlmEndpoint,
+    raw_input: &str,
+    draft_text: &str,
+    violations_formatted: &str,
+    effective_template: PolishTemplate,
+    style: PunctuationStyle,
+    prev_context: Option<&str>,
+) -> Result<(String, u64), String> {
+    let trimmed = raw_input.trim();
+    let input_chars = trimmed.chars().count() as u32;
+    let repair_prompt = "你是严格的事实时真校对修复器。只修复 <draft> 中违背 <violations> 的事实偏差（金额/百分比/小数/日期/时间/数量/否定限制/文件名标识符/口述纠错），其余顺滑润色尽量保留。直接输出修复后的最终文本，不要解释。";
+    let repair_user = format!(
+        "<input>\n{trimmed}\n</input>\n<draft>\n{draft_text}\n</draft>\n<violations>\n{violations_formatted}\n</violations>"
+    );
+    let repair_max_tokens = Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024));
+    let (rep_text, rep_ms, _) = send_completion_via_endpoint(
+        endpoint,
+        repair_prompt,
+        &repair_user,
+        0.0,
+        repair_max_tokens,
+        if endpoint.is_cloud { 15 } else { 12 },
+        None,
+    )
+    .await?;
+    Ok((
+        normalize_quick_clean_output(&rep_text, effective_template, style, prev_context, trimmed),
+        rep_ms,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn polish_text_via_endpoint_with_memory(
+    endpoint: &LlmEndpoint,
+    template: PolishTemplate,
+    style: PunctuationStyle,
+    hotwords: &[String],
+    prev_context: Option<&str>,
+    app_context: Option<&str>,
+    personal_memory_hint: Option<&str>,
+    raw_text: &str,
+    prompts: &SystemPromptConfig,
+) -> Result<PolishResult, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("待整理文本为空".to_string());
+    }
+
+    let facts = crate::fact_guard::extract_protected_facts(trimmed);
+    let facts_block = facts.render_prompt_block();
+    let facts_opt = (!facts_block.is_empty()).then_some(facts_block.as_str());
+
+    let effective_template = resolve_effective_template(template, trimmed, app_context);
+    let draft = request_polish_draft(
+        endpoint,
+        effective_template,
+        style,
+        hotwords,
+        prev_context,
+        app_context,
+        personal_memory_hint,
+        facts_opt,
+        trimmed,
+        prompts,
+    )
+    .await?;
+
+    let mut duration_ms = draft.duration_ms;
+    let model_used = draft.model;
+    let mut cleaned_text =
+        crate::fact_guard::try_deterministic_identifier_repair(&facts, &draft.cleaned_text);
 
     if !facts.is_empty() {
         let report = crate::fact_guard::verify_output(&facts, &cleaned_text);
         if !report.is_ok() {
-            let repair_prompt = "你是严格的事实时真校对修复器。只修复 <draft> 中违背 <violations> 的事实偏差（金额/百分比/小数/日期/时间/数量/否定限制/文件名标识符/口述纠错），其余顺滑润色尽量保留。直接输出修复后的最终文本，不要解释。";
-            let repair_user = format!(
-                "<input>\n{trimmed}\n</input>\n<draft>\n{cleaned_text}\n</draft>\n<violations>\n{}\n</violations>",
-                report.format_violations()
-            );
-            let repair_max_tokens = Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024));
-            let repaired_res = send_completion_via_endpoint(
-                endpoint,
-                repair_prompt,
-                &repair_user,
-                0.0,
-                repair_max_tokens,
-                if endpoint.is_cloud { 15 } else { 12 },
-                None,
-            )
-            .await;
-
             let mut repaired_accepted = false;
-            if let Ok((rep_text, rep_ms, _)) = repaired_res {
+            if let Ok((rep_text, rep_ms)) = request_fact_guard_repair(
+                endpoint,
+                trimmed,
+                &cleaned_text,
+                &report.format_violations(),
+                effective_template,
+                style,
+                prev_context,
+            )
+            .await
+            {
                 duration_ms = duration_ms.saturating_add(rep_ms);
-                let normalized_rep = post_normalize(&rep_text);
+                let normalized_rep =
+                    crate::fact_guard::try_deterministic_identifier_repair(&facts, &rep_text);
                 if crate::fact_guard::verify_output(&facts, &normalized_rep).is_ok() {
                     cleaned_text = normalized_rep;
                     repaired_accepted = true;

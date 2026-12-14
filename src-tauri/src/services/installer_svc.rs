@@ -1,0 +1,1476 @@
+use super::bus::AppEventBus;
+use crate::domain::{AsrEngineMode, DownloadMirror, EngineSource, LlmBackend};
+use crate::whisper_server::WhisperDownloadProgress;
+use crate::{asr, infra, installer, llm, secrets, storage, whisper_server};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager};
+
+pub struct AssetInstallerService {
+    setup_cancel: Arc<AtomicBool>,
+    setup_running: Arc<AtomicBool>,
+    whisper_download_cancel: Arc<AtomicBool>,
+    whisper_download_running: Arc<AtomicBool>,
+    qwen3_asr_download_cancel: Arc<AtomicBool>,
+    qwen3_asr_download_running: Arc<AtomicBool>,
+}
+
+impl Default for AssetInstallerService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AssetInstallerService {
+    pub fn new() -> Self {
+        Self {
+            setup_cancel: Arc::new(AtomicBool::new(false)),
+            setup_running: Arc::new(AtomicBool::new(false)),
+            whisper_download_cancel: Arc::new(AtomicBool::new(false)),
+            whisper_download_running: Arc::new(AtomicBool::new(false)),
+            qwen3_asr_download_cancel: Arc::new(AtomicBool::new(false)),
+            qwen3_asr_download_running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_setup_running(&self) -> bool {
+        self.setup_running.load(Ordering::Relaxed)
+    }
+
+    pub fn setup_cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.setup_cancel)
+    }
+
+    pub async fn detect_system_hardware(
+        &self,
+        bus: &AppEventBus,
+    ) -> Result<installer::SystemHardwareInfo, String> {
+        let current_root = bus.read_runtime(|rt| rt.config.models_root_dir.clone())?;
+        tauri::async_runtime::spawn_blocking(move || installer::detect_system_hardware(&current_root))
+            .await
+            .map_err(|e| format!("hardware probe task failed: {e}"))
+    }
+
+    pub fn cancel_setup_install(&self) {
+        self.setup_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_whisper_install(&self) {
+        self.whisper_download_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub fn cancel_qwen3_asr_install(&self) {
+        self.qwen3_asr_download_cancel.store(true, Ordering::SeqCst);
+    }
+
+    pub async fn start_setup_install(
+        &self,
+        app: AppHandle,
+        request: installer::SetupRequest,
+    ) -> Result<(), String> {
+        if self
+            .setup_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("安装任务正在进行中".to_string());
+        }
+        self.setup_cancel.store(false, Ordering::SeqCst);
+
+        let cancel_flag = Arc::clone(&self.setup_cancel);
+        let running_flag = Arc::clone(&self.setup_running);
+        let app_clone = app.clone();
+        let is_cloud_setup = request.engine_source == EngineSource::Cloud;
+
+        tauri::async_runtime::spawn(async move {
+            let mut steps = initial_setup_steps(is_cloud_setup);
+            if let Err((idx, msg)) =
+                run_setup_pipeline(&app_clone, &request, &cancel_flag, &mut steps).await
+            {
+                fail_step(&app_clone, &mut steps, idx, msg);
+            }
+            running_flag.store(false, Ordering::SeqCst);
+        });
+
+        Ok(())
+    }
+
+    pub async fn install_whisper_turbo(&self, app: AppHandle, bus: &AppEventBus) -> Result<(), String> {
+        if self
+            .whisper_download_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Whisper 模型包正在下载中，请稍候".to_string());
+        }
+        self.whisper_download_cancel.store(false, Ordering::SeqCst);
+
+        let cfg = bus.read_runtime(|rt| rt.config.clone())?;
+        let cancel_flag = Arc::clone(&self.whisper_download_cancel);
+        let running_flag = Arc::clone(&self.whisper_download_running);
+        let app_clone = app.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let root = whisper_server::resolve_whisper_root(&cfg);
+            let (bin_path, model_path) = whisper_server::resolve_whisper_paths(&cfg);
+            let bin_dir = bin_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.join("bin").join("whisper-server"));
+            let use_cuda = cfg.llm_backend == LlmBackend::Cuda || cfg!(target_os = "macos");
+
+            let tmp_dir = root.join("tmp");
+            let mirror_cfg = crate::infra::assets::MirrorConfig::new(
+                cfg.download_mirror,
+                cfg.custom_mirror_base.clone(),
+            );
+            if let Err(e) = crate::infra::assets::AssetManager::ensure_whisper_turbo_bundle(
+                &mirror_cfg,
+                use_cuda,
+                &bin_path,
+                &bin_dir,
+                &model_path,
+                &tmp_dir,
+                &cancel_flag,
+                |stage, pct, dl, tot, speed, detail| {
+                    emit_whisper_download_progress(
+                        &app_clone, stage, pct, dl, tot, speed, detail, false, false, None,
+                    );
+                },
+            )
+            .await
+            {
+                emit_whisper_download_progress(
+                    &app_clone,
+                    "error",
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    &e,
+                    false,
+                    true,
+                    Some(e.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            emit_whisper_download_progress(
+                &app_clone,
+                "starting",
+                96.0,
+                installer::WHISPER_TURBO_MODEL_MB,
+                installer::WHISPER_TURBO_MODEL_MB,
+                0.0,
+                "正在启动 Whisper-Large-v3-Turbo 识别服务...",
+                false,
+                false,
+                None,
+            );
+
+            let st = app_clone.state::<super::AppState>();
+            let bin_str = bin_path.to_string_lossy().to_string();
+            let model_str = model_path.to_string_lossy().to_string();
+            let whisper_url = st
+                .bus
+                .write_runtime(|rt| {
+                    rt.config.whisper_binary_path = bin_str;
+                    rt.config.whisper_model_path = model_str;
+                    rt.config.asr_engine_mode = AsrEngineMode::WhisperTurbo;
+                    let _ = storage::save_config(st.bus.data_dir(), &rt.config);
+                    rt.config.whisper_server_url.clone()
+                })
+                .unwrap_or_else(|_| cfg.whisper_server_url.clone());
+
+            match st
+                .engines
+                .restart_whisper_sidecar(&bin_path, &model_path, &whisper_url, use_cuda)
+            {
+                Ok(()) => {
+                    let _ = st.bus.write_runtime(|rt| {
+                        rt.whisper_server_running = true;
+                        rt.whisper_ready = false;
+                    });
+                    st.bus.emit_snapshot(&app_clone);
+                    super::supervisor::EngineSupervisor::spawn_whisper_readiness_watcher(
+                        app_clone.clone(),
+                        whisper_url,
+                    );
+                    emit_whisper_download_progress(
+                        &app_clone,
+                        "done",
+                        100.0,
+                        installer::WHISPER_TURBO_MODEL_MB,
+                        installer::WHISPER_TURBO_MODEL_MB,
+                        0.0,
+                        "Whisper-Large-v3-Turbo 安装并启动成功",
+                        true,
+                        false,
+                        None,
+                    );
+                }
+                Err(e) => {
+                    emit_whisper_download_progress(
+                        &app_clone,
+                        "error",
+                        96.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        &e,
+                        false,
+                        true,
+                        Some(e.clone()),
+                    );
+                }
+            }
+            running_flag.store(false, Ordering::SeqCst);
+        });
+
+        Ok(())
+    }
+
+    pub async fn install_qwen3_asr(
+        &self,
+        app: AppHandle,
+        bus: &AppEventBus,
+        variant: String,
+    ) -> Result<(), String> {
+        let Some(spec) = installer::qwen3_asr_spec(&variant) else {
+            return Err(format!("不支持的 Qwen3-ASR 规格: {variant}"));
+        };
+
+        if self
+            .qwen3_asr_download_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("Qwen3-ASR 模型正在下载中，请稍候".to_string());
+        }
+        self.qwen3_asr_download_cancel.store(false, Ordering::SeqCst);
+
+        let (asr_dir_raw, mirror, custom_mirror_base) = bus.read_runtime(|rt| {
+            (
+                rt.config.asr_model_dir.clone(),
+                rt.config.download_mirror,
+                rt.config.custom_mirror_base.clone(),
+            )
+        })?;
+
+        let cancel_flag = Arc::clone(&self.qwen3_asr_download_cancel);
+        let running_flag = Arc::clone(&self.qwen3_asr_download_running);
+        let app_clone = app.clone();
+
+        tauri::async_runtime::spawn(async move {
+            let asr_dir = infra::paths::resolve_workspace_or_exe_path(&asr_dir_raw);
+            let dest_dir = asr_dir.join(spec.dir_name);
+            if let Err(e) = std::fs::create_dir_all(dest_dir.join("tokenizer")) {
+                let msg = format!("创建 Qwen3-ASR 目录失败: {e}");
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    0.0,
+                    0.0,
+                    spec.total_mb,
+                    0.0,
+                    &msg,
+                    false,
+                    true,
+                    Some(msg.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            let mirror_cfg = crate::infra::assets::MirrorConfig::new(mirror, custom_mirror_base);
+            if let Err(e) = crate::infra::assets::AssetManager::ensure_qwen3_asr_bundle(
+                &mirror_cfg,
+                &spec,
+                &dest_dir,
+                &cancel_flag,
+                |pct, dl, tot, speed, detail| {
+                    emit_qwen3_download_progress(
+                        &app_clone, spec.variant, pct, dl, tot, speed, detail, false, false, None,
+                    );
+                },
+            )
+            .await
+            {
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    0.0,
+                    0.0,
+                    spec.total_mb,
+                    0.0,
+                    &e,
+                    false,
+                    true,
+                    Some(e.clone()),
+                );
+                running_flag.store(false, Ordering::SeqCst);
+                return;
+            }
+
+            emit_qwen3_download_progress(
+                &app_clone,
+                spec.variant,
+                97.0,
+                spec.total_mb,
+                spec.total_mb,
+                0.0,
+                format!("正在加载 {} 识别引擎...", spec.display_name),
+                false,
+                false,
+                None,
+            );
+
+            let target_mode = if spec.variant == "1.7b" {
+                AsrEngineMode::Qwen3Asr17B
+            } else {
+                AsrEngineMode::Qwen3Asr06B
+            };
+
+            let st = app_clone.state::<super::AppState>();
+            st.engines.stop_whisper_sidecar();
+            let (asr_lang, hotwords) = st
+                .bus
+                .write_runtime(|rt| {
+                    rt.config.asr_engine_mode = target_mode;
+                    rt.asr_loaded = false;
+                    rt.whisper_server_running = false;
+                    rt.whisper_ready = false;
+                    let _ = storage::save_config(st.bus.data_dir(), &rt.config);
+                    (rt.config.asr_language.clone(), rt.config.hotwords.clone())
+                })
+                .unwrap_or_default();
+            st.engines.invalidate_asr();
+            st.bus.emit_snapshot(&app_clone);
+
+            let app_load = app_clone.clone();
+            let dir_for_load = asr_dir_raw.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                let st_l = app_load.state::<super::AppState>();
+                st_l.engines
+                    .ensure_asr_loaded(&app_load, &st_l.bus, &dir_for_load, &asr_lang, target_mode, &hotwords)
+                    .is_some()
+            })
+            .await
+            .unwrap_or(false);
+
+            if loaded {
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    100.0,
+                    spec.total_mb,
+                    spec.total_mb,
+                    0.0,
+                    format!("{} 已安装并激活使用", spec.display_name),
+                    true,
+                    false,
+                    None,
+                );
+            } else {
+                let err = format!(
+                    "{} 权重已下载到 {}，但加载识别器失败，请点击重载或检查内存空间",
+                    spec.display_name,
+                    dest_dir.display()
+                );
+                emit_qwen3_download_progress(
+                    &app_clone,
+                    spec.variant,
+                    97.0,
+                    spec.total_mb,
+                    spec.total_mb,
+                    0.0,
+                    &err,
+                    false,
+                    true,
+                    Some(err.clone()),
+                );
+            }
+
+            running_flag.store(false, Ordering::SeqCst);
+        });
+
+        Ok(())
+    }
+}
+
+fn emit_setup_state(
+    app: &AppHandle,
+    steps: &[installer::SetupStepProgress],
+    current_step_id: &str,
+    finished: bool,
+    failed: bool,
+    error_message: Option<String>,
+) {
+    let total_weight = steps.len().max(1) as f64 * 100.0;
+    let sum_pct: f64 = steps.iter().map(|s| s.percent.clamp(0.0, 100.0)).sum();
+    let overall_percent = ((sum_pct / total_weight) * 100.0).clamp(0.0, 100.0);
+    let _ = app.emit(
+        "setup-progress",
+        installer::SetupProgressEvent {
+            overall_percent,
+            current_step_id: current_step_id.to_string(),
+            steps: steps.to_vec(),
+            finished,
+            failed,
+            error_message,
+        },
+    );
+}
+
+fn fail_step(
+    app: &AppHandle,
+    steps: &mut [installer::SetupStepProgress],
+    idx: usize,
+    err: String,
+) {
+    steps[idx].status = "error".to_string();
+    steps[idx].detail = err.clone();
+    emit_setup_state(app, steps, &steps[idx].id.clone(), true, true, Some(err));
+}
+
+fn emit_whisper_download_progress(
+    app: &AppHandle,
+    stage: &str,
+    percent: f64,
+    downloaded_mb: f64,
+    total_mb: f64,
+    speed_mb_s: f64,
+    detail: impl Into<String>,
+    finished: bool,
+    failed: bool,
+    error_message: Option<String>,
+) {
+    let _ = app.emit(
+        "whisper-download-progress",
+        WhisperDownloadProgress {
+            stage: stage.to_string(),
+            percent: percent.clamp(0.0, 100.0),
+            downloaded_mb,
+            total_mb,
+            speed_mb_s,
+            detail: detail.into(),
+            finished,
+            failed,
+            error_message,
+        },
+    );
+}
+
+fn emit_qwen3_download_progress(
+    app: &AppHandle,
+    variant: &str,
+    percent: f64,
+    downloaded_mb: f64,
+    total_mb: f64,
+    speed_mb_s: f64,
+    detail: impl Into<String>,
+    finished: bool,
+    failed: bool,
+    error_message: Option<String>,
+) {
+    let _ = app.emit(
+        "qwen3-asr-download-progress",
+        installer::Qwen3AsrDownloadProgress {
+            variant: variant.to_string(),
+            percent: percent.clamp(0.0, 100.0),
+            downloaded_mb,
+            total_mb,
+            speed_mb_s,
+            detail: detail.into(),
+            finished,
+            failed,
+            error_message,
+        },
+    );
+}
+
+fn initial_setup_steps(is_cloud_setup: bool) -> Vec<installer::SetupStepProgress> {
+    vec![
+        installer::SetupStepProgress {
+            id: "env".to_string(),
+            title: "环境与目录初始化".to_string(),
+            status: "active".to_string(),
+            detail: "正在检查系统架构与磁盘目录...".to_string(),
+            percent: 0.0,
+            downloaded_mb: 0.0,
+            total_mb: 0.0,
+            speed_mb_s: 0.0,
+        },
+        installer::SetupStepProgress {
+            id: "llama".to_string(),
+            title: if is_cloud_setup {
+                "本地推理引擎 (按需免下载)".to_string()
+            } else {
+                "llama.cpp 推理引擎".to_string()
+            },
+            status: "pending".to_string(),
+            detail: if is_cloud_setup {
+                "云端引擎模式默认跳过"
+            } else {
+                "等待开始"
+            }
+            .to_string(),
+            percent: 0.0,
+            downloaded_mb: 0.0,
+            total_mb: 0.0,
+            speed_mb_s: 0.0,
+        },
+        installer::SetupStepProgress {
+            id: "asr".to_string(),
+            title: "前置语音识别双引擎 (必装)".to_string(),
+            status: "pending".to_string(),
+            detail: "等待开始".to_string(),
+            percent: 0.0,
+            downloaded_mb: 0.0,
+            total_mb: 0.0,
+            speed_mb_s: 0.0,
+        },
+        installer::SetupStepProgress {
+            id: "llm".to_string(),
+            title: if is_cloud_setup {
+                "云端大模型 API 配置".to_string()
+            } else {
+                "Qwen3.5 大语言模型".to_string()
+            },
+            status: "pending".to_string(),
+            detail: "等待开始".to_string(),
+            percent: 0.0,
+            downloaded_mb: 0.0,
+            total_mb: 0.0,
+            speed_mb_s: 0.0,
+        },
+        installer::SetupStepProgress {
+            id: "verify".to_string(),
+            title: "全链路适配自检".to_string(),
+            status: "pending".to_string(),
+            detail: "等待开始".to_string(),
+            percent: 0.0,
+            downloaded_mb: 0.0,
+            total_mb: 0.0,
+            speed_mb_s: 0.0,
+        },
+    ]
+}
+
+async fn run_setup_pipeline(
+    app: &AppHandle,
+    request: &installer::SetupRequest,
+    cancel_flag: &AtomicBool,
+    steps: &mut [installer::SetupStepProgress],
+) -> Result<(), (usize, String)> {
+    let is_cloud_setup = request.engine_source == EngineSource::Cloud;
+    let is_qnn = !is_cloud_setup && request.backend == LlmBackend::QnnNpu;
+
+    // Step 1: Environment & directory check
+    emit_setup_state(app, steps, "env", false, false, None);
+    let arch_supported = if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
+        matches!(std::env::consts::ARCH, "aarch64" | "x86_64")
+    } else {
+        std::env::consts::ARCH == "x86_64"
+    };
+    if !arch_supported {
+        return Err((0, format!("当前版本暂不支持 {} 架构", std::env::consts::ARCH)));
+    }
+    let models_dir = PathBuf::from(request.models_dir.trim());
+    if request.models_dir.trim().is_empty() {
+        return Err((0, "请先选择有效的模型存放目录".to_string()));
+    }
+
+    let llama_dir = models_dir.join("bin").join("llama-server");
+    let asr_dir = models_dir.join("asr");
+    let sv_dir = asr_dir.join("sense-voice");
+    let llm_dir = models_dir.join("llm");
+    let tmp_dir = models_dir.join("_tmp");
+
+    std::fs::create_dir_all(&llama_dir)
+        .and_then(|_| std::fs::create_dir_all(&sv_dir))
+        .and_then(|_| std::fs::create_dir_all(&llm_dir))
+        .and_then(|_| std::fs::create_dir_all(&tmp_dir))
+        .map_err(|e| (0, format!("创建安装目录失败: {e}")))?;
+
+    steps[0].status = "done".to_string();
+    steps[0].percent = 100.0;
+    steps[0].detail = format!("目录已就绪：{}", models_dir.display());
+    emit_setup_state(app, steps, "llama", false, false, None);
+
+    // Step 2: Runtime installation
+    let llama_bin_name = installer::llama_binary_name();
+    let llama_exe = llama_dir.join(llama_bin_name);
+    let resolved_geniex_exe = install_setup_runtime(
+        app,
+        request,
+        is_cloud_setup,
+        is_qnn,
+        &models_dir,
+        &llama_dir,
+        &llama_exe,
+        llama_bin_name,
+        &tmp_dir,
+        cancel_flag,
+        steps,
+    )
+    .await?;
+    emit_setup_state(app, steps, "asr", false, false, None);
+
+    // Step 3: Mandatory ASR bundles
+    install_setup_asr(app, request, &asr_dir, &sv_dir, cancel_flag, steps).await?;
+    emit_setup_state(app, steps, "llm", false, false, None);
+
+    // Step 4: LLM / QNN / Cloud setup
+    let spec = installer::tier_spec(request.tier);
+    let (active_model_label, active_model_path) = install_setup_llm_model(
+        app,
+        request,
+        is_cloud_setup,
+        is_qnn,
+        &models_dir,
+        &llm_dir,
+        &tmp_dir,
+        resolved_geniex_exe.as_ref(),
+        &spec,
+        cancel_flag,
+        steps,
+    )
+    .await?;
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    emit_setup_state(app, steps, "verify", false, false, None);
+
+    // Step 5: Persist config + reload ASR + start & verify LLM
+    verify_setup_and_persist(
+        app,
+        request,
+        is_cloud_setup,
+        is_qnn,
+        &models_dir,
+        &asr_dir,
+        &llama_exe,
+        resolved_geniex_exe,
+        active_model_label,
+        active_model_path,
+        spec.model_label,
+        cancel_flag,
+        steps,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_setup_runtime(
+    app: &AppHandle,
+    request: &installer::SetupRequest,
+    is_cloud_setup: bool,
+    is_qnn: bool,
+    models_dir: &Path,
+    llama_dir: &Path,
+    llama_exe: &Path,
+    llama_bin_name: &str,
+    tmp_dir: &Path,
+    cancel_flag: &AtomicBool,
+    steps: &mut [installer::SetupStepProgress],
+) -> Result<Option<PathBuf>, (usize, String)> {
+    steps[1].status = "active".to_string();
+    let mut resolved_geniex_exe: Option<PathBuf> = None;
+
+    if is_cloud_setup {
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].detail = "云端模式已跳过本地推理引擎下载".to_string();
+        return Ok(None);
+    }
+
+    if is_qnn {
+        steps[1].title = "骁龙 NPU 推理引擎 (GenieX / QNN)".to_string();
+        emit_setup_state(app, steps, "llama", false, false, None);
+
+        if let Some(found) = installer::find_geniex_binary() {
+            resolved_geniex_exe = Some(found);
+            steps[1].status = "done".to_string();
+            steps[1].percent = 100.0;
+            steps[1].detail = "检测到已安装的 GenieX QNN 运行时，跳过安装".to_string();
+            return Ok(resolved_geniex_exe);
+        }
+
+        let offline_candidates = [
+            models_dir
+                .join("bin")
+                .join("geniex")
+                .join(installer::GENIEX_INSTALLER_FILENAME),
+            models_dir.join(installer::GENIEX_INSTALLER_FILENAME),
+        ];
+        let existing_installer = offline_candidates.into_iter().find(|p| p.is_file());
+        let (installer_exe, remove_after_install) = if let Some(path) = existing_installer {
+            (path, false)
+        } else if request.mirror == DownloadMirror::LocalOffline {
+            return Err((
+                1,
+                format!(
+                    "未检测到 GenieX，请先安装 {} 或在终端执行: winget install --id Qualcomm.GenieX.CLI",
+                    installer::GENIEX_INSTALLER_FILENAME
+                ),
+            ));
+        } else {
+            let dl_dest = tmp_dir.join(installer::GENIEX_INSTALLER_FILENAME);
+            let urls = installer::build_github_urls(
+                request.mirror,
+                &request.custom_mirror_base,
+                installer::GENIEX_INSTALLER_URL,
+                installer::GENIEX_INSTALLER_FILENAME,
+            );
+            steps[1].detail = format!("正在下载 {}...", installer::GENIEX_INSTALLER_FILENAME);
+            emit_setup_state(app, steps, "llama", false, false, None);
+
+            installer::download_file_resumable(
+                &urls,
+                &dl_dest,
+                installer::GENIEX_INSTALLER_MB,
+                cancel_flag,
+                |pct, dl_mb, tot_mb, speed| {
+                    steps[1].percent = pct * 0.85;
+                    steps[1].downloaded_mb = dl_mb;
+                    steps[1].total_mb = tot_mb;
+                    steps[1].speed_mb_s = speed;
+                    steps[1].detail = format!(
+                        "正在下载 {} ({:.1}/{:.1} MB)",
+                        installer::GENIEX_INSTALLER_FILENAME, dl_mb, tot_mb
+                    );
+                    emit_setup_state(app, steps, "llama", false, false, None);
+                },
+            )
+            .await
+            .map_err(|e| (1, e))?;
+            (dl_dest, true)
+        };
+
+        steps[1].percent = 90.0;
+        steps[1].speed_mb_s = 0.0;
+        steps[1].detail = "正在运行高通 GenieX 安装程序，请在弹出的窗口中完成安装...".to_string();
+        emit_setup_state(app, steps, "llama", false, false, None);
+
+        let installer_clone = installer_exe.clone();
+        let install_res = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(&installer_clone).status()
+        })
+        .await;
+
+        match install_res {
+            Ok(Ok(status)) if status.success() => {}
+            Ok(Ok(status)) => {
+                return Err((
+                    1,
+                    format!(
+                        "GenieX 安装程序未完成（退出码 {status}）。如遇 SmartScreen 拦截请点“更多信息 → 仍要运行”，或执行 winget install --id Qualcomm.GenieX.CLI"
+                    ),
+                ));
+            }
+            Ok(Err(e)) => return Err((1, format!("无法启动 GenieX 安装程序: {e}"))),
+            Err(e) => return Err((1, format!("等待 GenieX 安装任务失败: {e}"))),
+        }
+
+        if remove_after_install {
+            let _ = std::fs::remove_file(&installer_exe);
+        }
+
+        let Some(found) = installer::find_geniex_binary() else {
+            return Err((
+                1,
+                "安装程序已退出，但未找到 geniex.exe。请确认安装完成或手动运行 winget install --id Qualcomm.GenieX.CLI 后重试".to_string(),
+            ));
+        };
+        resolved_geniex_exe = Some(found);
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].detail = "GenieX 骁龙 NPU 引擎安装完成".to_string();
+        return Ok(resolved_geniex_exe);
+    }
+
+    installer::ensure_macos_dylib_symlinks(llama_dir);
+    let llama_backend_ready = if cfg!(target_os = "macos") {
+        llama_exe.is_file()
+            && (llama_dir.join("libllama-common.1.dylib").exists()
+                || llama_dir.join("libllama.1.dylib").exists())
+    } else {
+        match request.backend {
+            LlmBackend::Cuda => llama_exe.is_file() && llama_dir.join("ggml-cuda.dll").is_file(),
+            LlmBackend::OpenCl => llama_exe.is_file() && llama_dir.join("ggml-opencl.dll").is_file(),
+            LlmBackend::Vulkan => llama_exe.is_file() && llama_dir.join("ggml-vulkan.dll").is_file(),
+            LlmBackend::Metal | LlmBackend::Cpu | LlmBackend::QnnNpu => llama_exe.is_file(),
+        }
+    };
+
+    if llama_backend_ready {
+        installer::ensure_executable_bit(llama_exe);
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].detail = "检测到已适配的 llama-server，跳过下载".to_string();
+    } else if request.mirror == DownloadMirror::LocalOffline {
+        if !llama_exe.is_file() {
+            return Err((1, format!("离线目录中未找到 {}", llama_exe.display())));
+        }
+        installer::ensure_executable_bit(llama_exe);
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].detail = "已复用本地 llama-server".to_string();
+    } else if cfg!(target_os = "macos") {
+        let (fname, gh_url, mb_hint) = installer::macos_llama_archive(std::env::consts::ARCH);
+        let tar_dest = tmp_dir.join(fname);
+        let urls = installer::build_github_urls(
+            request.mirror,
+            &request.custom_mirror_base,
+            gh_url,
+            fname,
+        );
+        steps[1].detail = format!("正在下载 {fname}...");
+        emit_setup_state(app, steps, "llama", false, false, None);
+
+        installer::download_file_resumable(&urls, &tar_dest, mb_hint, cancel_flag, |pct, dl_mb, tot_mb, speed| {
+            steps[1].percent = pct * 0.90;
+            steps[1].downloaded_mb = dl_mb;
+            steps[1].total_mb = tot_mb;
+            steps[1].speed_mb_s = speed;
+            steps[1].detail = format!("正在下载 {fname} ({:.1}/{:.1} MB)", dl_mb, tot_mb);
+            emit_setup_state(app, steps, "llama", false, false, None);
+        })
+        .await
+        .map_err(|e| (1, e))?;
+
+        steps[1].detail = format!("正在解压 {fname}...");
+        emit_setup_state(app, steps, "llama", false, false, None);
+        let llama_extract = tmp_dir.join("llama_extract");
+        installer::run_tar_extract_fmt(&tar_dest, &llama_extract, installer::ArchiveFormat::TarGz)
+            .and_then(|_| installer::flatten_llama_dir(&llama_extract, llama_dir))
+            .map_err(|e| (1, e))?;
+        let _ = std::fs::remove_file(&tar_dest);
+        let _ = std::fs::remove_dir_all(&llama_extract);
+
+        if !llama_exe.is_file() {
+            return Err((1, format!("解压后未找到 {llama_bin_name}")));
+        }
+        installer::ensure_executable_bit(llama_exe);
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].speed_mb_s = 0.0;
+        steps[1].detail = "llama.cpp (Apple Silicon / Metal) 就绪".to_string();
+    } else {
+        for stale_dll in ["ggml-cuda.dll", "ggml-vulkan.dll", "ggml-opencl.dll"] {
+            let _ = std::fs::remove_file(llama_dir.join(stale_dll));
+        }
+        let archives = installer::windows_llama_archives(std::env::consts::ARCH, request.backend);
+        let total_archives = archives.len() as f64;
+        for (idx, (fname, gh_url, mb_hint)) in archives.iter().enumerate() {
+            let zip_dest = tmp_dir.join(fname);
+            let urls = installer::build_github_urls(
+                request.mirror,
+                &request.custom_mirror_base,
+                gh_url,
+                fname,
+            );
+            steps[1].detail = format!("正在下载 {fname}...");
+            emit_setup_state(app, steps, "llama", false, false, None);
+
+            installer::download_file_resumable(
+                &urls,
+                &zip_dest,
+                *mb_hint,
+                cancel_flag,
+                |pct, dl_mb, tot_mb, speed| {
+                    steps[1].percent = ((idx as f64 + pct / 100.0) / total_archives) * 90.0;
+                    steps[1].downloaded_mb = dl_mb;
+                    steps[1].total_mb = tot_mb;
+                    steps[1].speed_mb_s = speed;
+                    steps[1].detail = format!("正在下载 {fname} ({:.1}/{:.1} MB)", dl_mb, tot_mb);
+                    emit_setup_state(app, steps, "llama", false, false, None);
+                },
+            )
+            .await
+            .map_err(|e| (1, e))?;
+
+            steps[1].detail = format!("正在解压 {fname}...");
+            emit_setup_state(app, steps, "llama", false, false, None);
+            installer::run_tar_extract_fmt(&zip_dest, llama_dir, installer::ArchiveFormat::Zip)
+                .map_err(|e| (1, e))?;
+            let _ = std::fs::remove_file(&zip_dest);
+        }
+
+        if !llama_exe.is_file() {
+            return Err((1, format!("解压后未找到 {llama_bin_name}")));
+        }
+        steps[1].status = "done".to_string();
+        steps[1].percent = 100.0;
+        steps[1].speed_mb_s = 0.0;
+        steps[1].detail = "llama.cpp 推理引擎就绪".to_string();
+    }
+
+    Ok(resolved_geniex_exe)
+}
+
+async fn install_setup_asr(
+    app: &AppHandle,
+    request: &installer::SetupRequest,
+    asr_dir: &Path,
+    sv_dir: &Path,
+    cancel_flag: &AtomicBool,
+    steps: &mut [installer::SetupStepProgress],
+) -> Result<(), (usize, String)> {
+    steps[2].status = "active".to_string();
+    let asr_status_cur = asr::check_asr_models(&asr_dir.to_string_lossy());
+    let both_asr_ready = asr_status_cur.vad_present
+        && asr_status_cur.sense_voice_present
+        && asr_status_cur.encoder_present
+        && asr_status_cur.decoder_present
+        && asr_status_cur.tokens_present;
+
+    if both_asr_ready {
+        steps[2].status = "done".to_string();
+        steps[2].percent = 100.0;
+        steps[2].detail = "语音识别双引擎已完整存在，跳过下载".to_string();
+        return Ok(());
+    }
+    if request.mirror == DownloadMirror::LocalOffline {
+        if !asr_status_cur.ready {
+            return Err((
+                2,
+                format!("离线 ASR 目录缺少必需模型文件：{}", asr_dir.display()),
+            ));
+        }
+        steps[2].status = "done".to_string();
+        steps[2].percent = 100.0;
+        steps[2].detail = "已复用本地离线 ASR 模型".to_string();
+        return Ok(());
+    }
+
+    let vad_path = asr_dir.join("silero_vad.onnx");
+    if !vad_path.is_file() {
+        let urls = installer::build_github_urls(
+            request.mirror,
+            &request.custom_mirror_base,
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+            "silero_vad.onnx",
+        );
+        installer::download_file_resumable(&urls, &vad_path, 0.6, cancel_flag, |pct, dl, tot, speed| {
+            steps[2].percent = pct * 0.02;
+            steps[2].downloaded_mb = dl;
+            steps[2].total_mb = tot;
+            steps[2].speed_mb_s = speed;
+            steps[2].detail = "正在下载 Silero VAD 语音检测...".to_string();
+            emit_setup_state(app, steps, "asr", false, false, None);
+        })
+        .await
+        .map_err(|e| (2, e))?;
+    }
+
+    struct AsrHfItem<'a> {
+        needed: bool,
+        repo: &'a str,
+        remote_file: &'a str,
+        dest: PathBuf,
+        size_mb: f64,
+        pct_base: f64,
+        pct_weight: f64,
+        label: &'a str,
+    }
+
+    let sv_needed = !asr_status_cur.sense_voice_present;
+    let pf_needed = !(asr_status_cur.encoder_present
+        && asr_status_cur.decoder_present
+        && asr_status_cur.tokens_present);
+
+    let items = [
+        AsrHfItem {
+            needed: sv_needed,
+            repo: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+            remote_file: "tokens.txt",
+            dest: sv_dir.join("tokens.txt"),
+            size_mb: 0.3,
+            pct_base: 2.0,
+            pct_weight: 0.02,
+            label: "SenseVoice 词表",
+        },
+        AsrHfItem {
+            needed: sv_needed,
+            repo: "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+            remote_file: "model.int8.onnx",
+            dest: sv_dir.join("model.int8.onnx"),
+            size_mb: 228.2,
+            pct_base: 4.0,
+            pct_weight: 0.48,
+            label: "SenseVoice-Small INT8",
+        },
+        AsrHfItem {
+            needed: pf_needed,
+            repo: "csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+            remote_file: "tokens.txt",
+            dest: asr_dir.join("tokens.txt"),
+            size_mb: 0.08,
+            pct_base: 52.0,
+            pct_weight: 0.01,
+            label: "Paraformer 词表",
+        },
+        AsrHfItem {
+            needed: pf_needed,
+            repo: "csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+            remote_file: "encoder.int8.onnx",
+            dest: asr_dir.join("encoder.int8.onnx"),
+            size_mb: 157.8,
+            pct_base: 53.0,
+            pct_weight: 0.33,
+            label: "Streaming Paraformer Encoder INT8",
+        },
+        AsrHfItem {
+            needed: pf_needed,
+            repo: "csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+            remote_file: "decoder.int8.onnx",
+            dest: asr_dir.join("decoder.int8.onnx"),
+            size_mb: 68.3,
+            pct_base: 86.0,
+            pct_weight: 0.14,
+            label: "Streaming Paraformer Decoder INT8",
+        },
+    ];
+
+    for item in items {
+        if !item.needed {
+            continue;
+        }
+        let urls = installer::build_hf_urls(
+            request.mirror,
+            &request.custom_mirror_base,
+            item.repo,
+            item.remote_file,
+        );
+        installer::download_file_resumable(
+            &urls,
+            &item.dest,
+            item.size_mb,
+            cancel_flag,
+            |pct, dl, tot, speed| {
+                steps[2].percent = item.pct_base + pct * item.pct_weight;
+                steps[2].downloaded_mb = dl;
+                steps[2].total_mb = tot;
+                steps[2].speed_mb_s = speed;
+                steps[2].detail = format!("正在下载 {} ({:.1}/{:.1} MB)", item.label, dl, tot);
+                emit_setup_state(app, steps, "asr", false, false, None);
+            },
+        )
+        .await
+        .map_err(|e| (2, e))?;
+    }
+
+    steps[2].status = "done".to_string();
+    steps[2].percent = 100.0;
+    steps[2].speed_mb_s = 0.0;
+    steps[2].detail = "语音识别双引擎安装完成".to_string();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_setup_llm_model(
+    app: &AppHandle,
+    request: &installer::SetupRequest,
+    is_cloud_setup: bool,
+    is_qnn: bool,
+    models_dir: &Path,
+    llm_dir: &Path,
+    tmp_dir: &Path,
+    resolved_geniex_exe: Option<&PathBuf>,
+    spec: &installer::TierModelSpec,
+    cancel_flag: &AtomicBool,
+    steps: &mut [installer::SetupStepProgress],
+) -> Result<(String, String), (usize, String)> {
+    let gguf_dest = llm_dir.join(spec.filename);
+    let mut active_model_label = spec.model_label.to_string();
+    let mut active_model_path = gguf_dest.to_string_lossy().to_string();
+    steps[3].status = "active".to_string();
+
+    if is_cloud_setup {
+        let mut cloud_cfg = request.cloud_api.clone().unwrap_or_default();
+        if cloud_cfg.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+            if let Ok(saved_key) = app
+                .state::<super::AppState>()
+                .bus
+                .read_runtime(|rt| rt.config.cloud_api.api_key.clone())
+            {
+                cloud_cfg.api_key = saved_key;
+            }
+        }
+        if cloud_cfg.api_key.trim().is_empty() {
+            return Err((
+                3,
+                "云端引擎需要先填入有效的 API Key（DeepSeek / OpenAI / Anthropic）".to_string(),
+            ));
+        }
+        let detected = llm::detect_cloud_api(
+            &cloud_cfg.api_key,
+            &cloud_cfg.base_url,
+            cloud_cfg.api_format,
+            &cloud_cfg.model,
+        );
+        active_model_label = detected.model.clone();
+        steps[3].status = "done".to_string();
+        steps[3].percent = 100.0;
+        steps[3].detail = format!(
+            "已绑定云端引擎：{} ({})",
+            detected.provider_name, detected.model
+        );
+    } else if is_qnn {
+        let chipset = installer::detect_system_hardware(&models_dir.to_string_lossy())
+            .snapdragon_chipset;
+        let qnn_spec = installer::snapdragon_qnn_qwen3_4b_archive(chipset.as_deref());
+        steps[3].title = format!("骁龙 NPU 模型 ({} QNN W4A16)", qnn_spec.model_label);
+        let qnn_marker = llm_dir.join("qwen3-4b-instruct-2507.qnn.json");
+        active_model_label = qnn_spec.model_id.to_string();
+        active_model_path = qnn_marker.to_string_lossy().to_string();
+
+        if qnn_marker.is_file() {
+            steps[3].status = "done".to_string();
+            steps[3].percent = 100.0;
+            steps[3].detail = format!("{} QNN 模型已就绪，跳过下载", qnn_spec.model_label);
+        } else {
+            let offline_zip = llm_dir.join(qnn_spec.filename);
+            let (zip_to_import, remove_zip_after) = if offline_zip.is_file() {
+                (offline_zip, false)
+            } else if request.mirror == DownloadMirror::LocalOffline {
+                return Err((
+                    3,
+                    format!(
+                        "离线目录中未找到 {}，请从 {} 下载并放入 {}",
+                        qnn_spec.filename,
+                        qnn_spec.download_url,
+                        llm_dir.display()
+                    ),
+                ));
+            } else {
+                let zip_dest = tmp_dir.join(qnn_spec.filename);
+                let urls = installer::build_qnn_urls(
+                    request.mirror,
+                    &request.custom_mirror_base,
+                    qnn_spec.download_url,
+                    qnn_spec.filename,
+                );
+                steps[3].detail = format!("正在下载 {}...", qnn_spec.filename);
+                emit_setup_state(app, steps, "llm", false, false, None);
+
+                installer::download_file_resumable(
+                    &urls,
+                    &zip_dest,
+                    qnn_spec.size_mb,
+                    cancel_flag,
+                    |pct, dl, tot, speed| {
+                        steps[3].percent = pct * 0.90;
+                        steps[3].downloaded_mb = dl;
+                        steps[3].total_mb = tot;
+                        steps[3].speed_mb_s = speed;
+                        steps[3].detail =
+                            format!("正在下载 {} ({:.1}/{:.1} MB)", qnn_spec.filename, dl, tot);
+                        emit_setup_state(app, steps, "llm", false, false, None);
+                    },
+                )
+                .await
+                .map_err(|e| (3, e))?;
+                (zip_dest, true)
+            };
+
+            steps[3].percent = 92.0;
+            steps[3].speed_mb_s = 0.0;
+            steps[3].detail = "正在通过 GenieX 导入 QNN 模型包...".to_string();
+            emit_setup_state(app, steps, "llm", false, false, None);
+
+            let geniex_bin = resolved_geniex_exe
+                .cloned()
+                .or_else(installer::find_geniex_binary)
+                .unwrap_or_else(|| PathBuf::from("geniex"));
+            let zip_arg = zip_to_import.clone();
+            let model_id_arg = qnn_spec.model_id.to_string();
+            let pull_res = tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new(&geniex_bin);
+                cmd.args(["pull", &model_id_arg, "--local-path"])
+                    .arg(&zip_arg);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                cmd.output()
+            })
+            .await;
+
+            match pull_res {
+                Ok(Ok(out)) if out.status.success() => {}
+                Ok(Ok(out)) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() { stderr } else { stdout };
+                    return Err((
+                        3,
+                        format!("GenieX 导入 QNN 模型失败 ({}): {}", out.status, msg),
+                    ));
+                }
+                Ok(Err(e)) => return Err((3, format!("执行 geniex pull 失败: {e}"))),
+                Err(e) => return Err((3, format!("等待 GenieX 导入任务失败: {e}"))),
+            }
+
+            let marker_json = serde_json::json!({
+                "model_id": qnn_spec.model_id,
+                "chipset": chipset,
+                "archive": qnn_spec.filename,
+            })
+            .to_string();
+            std::fs::write(&qnn_marker, marker_json)
+                .map_err(|e| (3, format!("写入 QNN 模型标记失败: {e}")))?;
+            if remove_zip_after {
+                let _ = std::fs::remove_file(&zip_to_import);
+            }
+
+            steps[3].status = "done".to_string();
+            steps[3].percent = 100.0;
+            steps[3].detail = format!("{} QNN 模型导入完成", qnn_spec.model_label);
+        }
+    } else {
+        steps[3].title = format!("大语言模型 ({} Q4_K_M)", spec.model_label);
+        if gguf_dest.is_file()
+            && std::fs::metadata(&gguf_dest)
+                .map(|m| m.len() > 1_000_000)
+                .unwrap_or(false)
+        {
+            steps[3].status = "done".to_string();
+            steps[3].percent = 100.0;
+            steps[3].detail = format!("{} 已就绪，跳过下载", spec.filename);
+        } else if request.mirror == DownloadMirror::LocalOffline {
+            return Err((3, format!("离线目录中未找到 {}", gguf_dest.display())));
+        } else {
+            let urls = installer::build_hf_urls(
+                request.mirror,
+                &request.custom_mirror_base,
+                spec.hf_repo,
+                spec.filename,
+            );
+            steps[3].detail = format!("正在下载 {}...", spec.filename);
+            emit_setup_state(app, steps, "llm", false, false, None);
+
+            installer::download_file_resumable(
+                &urls,
+                &gguf_dest,
+                spec.size_mb as f64,
+                cancel_flag,
+                |pct, dl, tot, speed| {
+                    steps[3].percent = pct;
+                    steps[3].downloaded_mb = dl;
+                    steps[3].total_mb = tot;
+                    steps[3].speed_mb_s = speed;
+                    steps[3].detail = format!("正在下载 {} ({:.1}/{:.1} MB)", spec.filename, dl, tot);
+                    emit_setup_state(app, steps, "llm", false, false, None);
+                },
+            )
+            .await
+            .map_err(|e| (3, e))?;
+
+            steps[3].status = "done".to_string();
+            steps[3].percent = 100.0;
+            steps[3].speed_mb_s = 0.0;
+            steps[3].detail = format!("{} 下载完成", spec.model_label);
+        }
+    }
+
+    Ok((active_model_label, active_model_path))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_setup_and_persist(
+    app: &AppHandle,
+    request: &installer::SetupRequest,
+    is_cloud_setup: bool,
+    is_qnn: bool,
+    models_dir: &Path,
+    asr_dir: &Path,
+    llama_exe: &Path,
+    resolved_geniex_exe: Option<PathBuf>,
+    active_model_label: String,
+    active_model_path: String,
+    spec_model_label: &str,
+    cancel_flag: &AtomicBool,
+    steps: &mut [installer::SetupStepProgress],
+) -> Result<(), (usize, String)> {
+    steps[4].status = "active".to_string();
+    steps[4].percent = 20.0;
+    steps[4].detail = "正在写入引擎配置并停止旧服务...".to_string();
+    emit_setup_state(app, steps, "verify", false, false, None);
+
+    let st = app.state::<super::AppState>();
+    st.engines.stop_llm_sidecar();
+    st.engines.invalidate_asr();
+
+    let active_bin_str = if is_qnn {
+        resolved_geniex_exe
+            .or_else(installer::find_geniex_binary)
+            .unwrap_or_else(|| PathBuf::from("geniex"))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        llama_exe.to_string_lossy().to_string()
+    };
+    let asr_dir_str = asr_dir.to_string_lossy().to_string();
+    let models_root_str = models_dir.to_string_lossy().to_string();
+
+    let (base_url, asr_lang, effective_cloud_cfg) = st
+        .bus
+        .write_runtime(|rt| {
+            rt.config.models_root_dir = models_root_str;
+            rt.config.asr_model_dir = asr_dir_str.clone();
+            rt.config.download_mirror = request.mirror;
+            rt.config.custom_mirror_base = request.custom_mirror_base.clone();
+            if is_cloud_setup {
+                let mut cloud_cfg = request
+                    .cloud_api
+                    .clone()
+                    .unwrap_or_else(|| rt.config.cloud_api.clone());
+                if cloud_cfg.api_key.trim() == secrets::MASKED_KEY_SENTINEL {
+                    cloud_cfg.api_key = rt.config.cloud_api.api_key.clone();
+                }
+                let detected = llm::detect_cloud_api(
+                    &cloud_cfg.api_key,
+                    &cloud_cfg.base_url,
+                    cloud_cfg.api_format,
+                    &cloud_cfg.model,
+                );
+                cloud_cfg.provider_name = detected.provider_name;
+                cloud_cfg.base_url = detected.base_url;
+                cloud_cfg.model = detected.model;
+                rt.config.engine_source = EngineSource::Cloud;
+                rt.config.cloud_api = cloud_cfg.clone();
+                rt.config.setup_completed = true;
+                rt.asr_loaded = false;
+                rt.llm_ready = false;
+                rt.llm_server_running = false;
+                storage::save_config(st.bus.data_dir(), &rt.config)
+                    .map_err(|e| format!("保存配置失败: {e}"))?;
+                Ok((
+                    rt.config.llm_base_url.clone(),
+                    rt.config.asr_language.clone(),
+                    Some(cloud_cfg),
+                ))
+            } else {
+                rt.config.engine_source = EngineSource::Local;
+                rt.config.llm_binary_path = active_bin_str.clone();
+                rt.config.llm_model_path = active_model_path.clone();
+                rt.config.llm_model = active_model_label.clone();
+                if is_qnn {
+                    rt.config.llm_base_url = installer::GENIEX_DEFAULT_BASE_URL.to_string();
+                } else if rt.config.llm_base_url == installer::GENIEX_DEFAULT_BASE_URL {
+                    rt.config.llm_base_url = "http://127.0.0.1:18080".to_string();
+                }
+                rt.config.llm_tier = request.tier;
+                rt.config.llm_backend = request.backend;
+                rt.config.setup_completed = true;
+                rt.asr_loaded = false;
+                rt.llm_ready = false;
+                rt.llm_server_running = false;
+                storage::save_config(st.bus.data_dir(), &rt.config)
+                    .map_err(|e| format!("保存配置失败: {e}"))?;
+                Ok((
+                    rt.config.llm_base_url.clone(),
+                    rt.config.asr_language.clone(),
+                    None,
+                ))
+            }
+        })
+        .map_err(|_| (4, "内部状态锁异常".to_string()))?
+        .map_err(|e: String| (4, e))?;
+
+    steps[4].percent = 45.0;
+    steps[4].detail = "正在预加载语音识别引擎...".to_string();
+    emit_setup_state(app, steps, "verify", false, false, None);
+
+    let (setup_asr_mode, setup_hw) = st
+        .bus
+        .read_runtime(|rt| (rt.config.asr_engine_mode, rt.config.hotwords.clone()))
+        .map_err(|e| (4, e))?;
+    if st
+        .engines
+        .ensure_asr_loaded(app, &st.bus, &asr_dir_str, &asr_lang, setup_asr_mode, &setup_hw)
+        .is_none()
+    {
+        return Err((4, "语音识别模型加载失败，请检查 ASR 文件完整性".to_string()));
+    }
+
+    if let Some(cloud_cfg) = effective_cloud_cfg {
+        steps[4].percent = 72.0;
+        steps[4].detail = format!("正在验证云端 API 连通性 ({})...", active_model_label);
+        emit_setup_state(app, steps, "verify", false, false, None);
+
+        let cloud_status = llm::test_cloud_connection(&cloud_cfg).await;
+        if !cloud_status.reachable {
+            return Err((4, cloud_status.message));
+        }
+
+        let _ = st.bus.write_runtime(|rt| {
+            rt.llm_server_running = false;
+            rt.llm_ready = true;
+            rt.asr_loaded = true;
+            rt.setup_required = false;
+            rt.last_error = None;
+        });
+        st.bus.emit_snapshot(app);
+
+        steps[4].status = "done".to_string();
+        steps[4].percent = 100.0;
+        steps[4].detail = cloud_status.message;
+        emit_setup_state(app, steps, "verify", true, false, None);
+        return Ok(());
+    }
+
+    steps[4].percent = 65.0;
+    steps[4].detail = "正在拉起本地大模型推理服务...".to_string();
+    emit_setup_state(app, steps, "verify", false, false, None);
+
+    st.engines
+        .restart_llm_sidecar(&active_bin_str, &active_model_path, &base_url, request.backend)
+        .map_err(|e| (4, e))?;
+    let _ = st.bus.write_runtime(|rt| {
+        rt.llm_server_running = true;
+    });
+
+    let mut llm_ok = false;
+    for attempt in 0..90 {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err((4, "用户已取消适配检查".to_string()));
+        }
+        let status = llm::check_health(&base_url, &active_model_label).await;
+        if status.reachable {
+            llm_ok = true;
+            break;
+        }
+        steps[4].percent = 65.0 + ((attempt as f64 / 90.0) * 32.0);
+        steps[4].detail = "正在加载权重至加速设备并验证 /health ...".to_string();
+        emit_setup_state(app, steps, "verify", false, false, None);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    if !llm_ok {
+        return Err((
+            4,
+            "大模型服务在 45 秒内未完成就绪检查（可尝试切换较轻模型或 Vulkan/CPU 后端）".to_string(),
+        ));
+    }
+
+    let _ = st.bus.write_runtime(|rt| {
+        rt.llm_server_running = true;
+        rt.llm_ready = true;
+        rt.asr_loaded = true;
+        rt.setup_required = false;
+        rt.last_error = None;
+    });
+    st.bus.emit_snapshot(app);
+
+    steps[4].status = "done".to_string();
+    steps[4].percent = 100.0;
+    steps[4].detail = format!("全部组件已适配就绪（{}）", spec_model_label);
+    emit_setup_state(app, steps, "verify", true, false, None);
+    Ok(())
+}
