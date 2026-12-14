@@ -511,3 +511,9 @@ export interface EditHistoryEntryResult {
   learned: EditLearnSummary;
   memory: PersonalMemoryStore;
 }
+
+export type OverlayTransientToast =
+  | { kind: "copied_to_clipboard" }
+  | { kind: "inserted_ok" }
+  | { kind: "error"; message?: string }
+  | { kind: "preview" };

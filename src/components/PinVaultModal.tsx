@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { ipc } from "../services/ipc";
 import type { AppMessages } from "../i18n";
 import type { VaultStatus } from "../types";
 import { AppIcon, type ShionPoseKey } from "./AppIcon";
@@ -247,13 +247,14 @@ export function PinVaultModal({
       setBusy(true);
       setErrorMsg("");
       try {
-        const st = await invoke<VaultStatus>("unlock_vault", { pin: code });
+        const st = await ipc.unlockVault(code);
         onSuccess(st);
       } catch (e) {
         const msg = String(e);
         setCellsA(Array(PIN_LENGTH).fill(""));
         triggerError(msg);
-        void invoke<VaultStatus>("get_vault_status")
+        void ipc
+          .getVaultStatus()
           .then((st) => {
             if (st.locked_out_sec > 0) setCooldownSec(st.locked_out_sec);
           })
@@ -290,7 +291,7 @@ export function PinVaultModal({
       setBusy(true);
       setErrorMsg("");
       try {
-        const st = await invoke<VaultStatus>("setup_vault_pin", { pin, confirmPin });
+        const st = await ipc.setupVaultPin(pin, confirmPin);
         onSuccess(st);
       } catch (e) {
         triggerError(String(e));
@@ -330,11 +331,7 @@ export function PinVaultModal({
       setBusy(true);
       setErrorMsg("");
       try {
-        const st = await invoke<VaultStatus>("change_vault_pin", {
-          oldPin,
-          newPin,
-          confirmPin,
-        });
+        const st = await ipc.changeVaultPin(oldPin, newPin, confirmPin);
         onSuccess(st);
       } catch (e) {
         const msg = String(e);
@@ -354,7 +351,7 @@ export function PinVaultModal({
     if (busy) return;
     setBusy(true);
     try {
-      const st = await invoke<VaultStatus>("reset_vault_and_wipe");
+      const st = await ipc.resetVaultAndWipe();
       setConfirmWipe(false);
       onWiped?.(st);
     } catch (e) {

@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { ipc, listenEvent } from "../services/ipc";
 import { getMessages, resolveUiLanguage } from "../i18n";
 import { AppIcon, SHION_AVATAR, SHION_POSES } from "../components/AppIcon";
 import { ShionSprite } from "../components/ShionSprite";
@@ -135,15 +134,13 @@ export function SetupWizard({
       setMirror(nextResolved === "en" ? "github_official" : "cn_mirror");
     }
     if (config) {
-      void invoke("update_config", {
-        config: { ...config, ui_language: nextPref },
-      }).catch(() => {});
+      void ipc.updateConfig({ ...config, ui_language: nextPref }).catch(() => {});
     }
   };
 
   const probeHardware = useCallback(async () => {
     try {
-      const info = await invoke<SystemHardwareInfo>("detect_system_hardware");
+      const info = await ipc.detectSystemHardware();
       setHw(info);
       if (!config?.setup_completed) {
         setTier(info.recommended_tier);
@@ -159,9 +156,9 @@ export function SetupWizard({
 
   useEffect(() => {
     void probeHardware();
-    const unlisten = listen<SetupProgressEvent>("setup-progress", (ev) => {
-      setProgress(ev.payload);
-      if (ev.payload.finished) {
+    const unlisten = listenEvent("setup-progress", (payload) => {
+      setProgress(payload);
+      if (payload.finished) {
         setInstalling(false);
       }
     });
@@ -178,12 +175,13 @@ export function SetupWizard({
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
-        apiKey: cloudApi.api_key,
-        baseUrl: cloudApi.base_url,
-        apiFormat: cloudApi.api_format,
-        model: cloudApi.model,
-      })
+      void ipc
+        .detectCloudApiConfig({
+          apiKey: cloudApi.api_key,
+          baseUrl: cloudApi.base_url,
+          apiFormat: cloudApi.api_format,
+          model: cloudApi.model,
+        })
         .then((res) => setDetectedCloud(res))
         .catch(() => {});
     }, 120);
@@ -239,12 +237,14 @@ export function SetupWizard({
       }
       const det =
         detectedCloud ??
-        (await invoke<DetectedCloudEndpoint>("detect_cloud_api_config", {
-          apiKey: cloudApi.api_key,
-          baseUrl: cloudApi.base_url,
-          apiFormat: cloudApi.api_format,
-          model: cloudApi.model,
-        }).catch(() => null));
+        (await ipc
+          .detectCloudApiConfig({
+            apiKey: cloudApi.api_key,
+            baseUrl: cloudApi.base_url,
+            apiFormat: cloudApi.api_format,
+            model: cloudApi.model,
+          })
+          .catch(() => null));
       normalizedCloud = det
         ? {
             ...cloudApi,
@@ -256,9 +256,7 @@ export function SetupWizard({
     }
 
     if (config && config.ui_language !== uiLangPref) {
-      await invoke("update_config", {
-        config: { ...config, ui_language: uiLangPref },
-      }).catch(() => {});
+      await ipc.updateConfig({ ...config, ui_language: uiLangPref }).catch(() => {});
     }
 
     setInstalling(true);
@@ -272,16 +270,14 @@ export function SetupWizard({
     });
 
     try {
-      await invoke("start_setup_install", {
-        request: {
-          models_dir: targetDir,
-          tier,
-          backend,
-          mirror: targetMirror,
-          custom_mirror_base: customMirrorBase.trim(),
-          engine_source: activeEngine,
-          cloud_api: normalizedCloud,
-        },
+      await ipc.startSetupInstall({
+        models_dir: targetDir,
+        tier,
+        backend,
+        mirror: targetMirror,
+        custom_mirror_base: customMirrorBase.trim(),
+        engine_source: activeEngine,
+        cloud_api: normalizedCloud,
       });
     } catch (err) {
       setInstalling(false);
@@ -343,7 +339,7 @@ export function SetupWizard({
             type="button"
             className="wx-win-btn"
             aria-label={t.minimize}
-            onClick={() => void invoke("minimize_main_window")}
+            onClick={() => void ipc.minimizeMainWindow()}
           >
             <AppIcon name="minimize" size={13} />
           </button>
@@ -351,7 +347,7 @@ export function SetupWizard({
             type="button"
             className="wx-win-btn close"
             aria-label={t.hideToTray}
-            onClick={() => void invoke("hide_main_window")}
+            onClick={() => void ipc.hideMainWindow()}
           >
             <AppIcon name="close" size={13} />
           </button>
@@ -448,21 +444,21 @@ export function SetupWizard({
                       <button
                         type="button"
                         className="wx-btn"
-                        onClick={() => void invoke("open_macos_privacy_settings", { kind: "accessibility" })}
+                        onClick={() => void ipc.openMacosPrivacySettings("accessibility")}
                       >
                         {t.macAccessibility}
                       </button>
                       <button
                         type="button"
                         className="wx-btn"
-                        onClick={() => void invoke("open_macos_privacy_settings", { kind: "input" })}
+                        onClick={() => void ipc.openMacosPrivacySettings("input")}
                       >
                         {t.macInputMonitoring}
                       </button>
                       <button
                         type="button"
                         className="wx-btn"
-                        onClick={() => void invoke("open_macos_privacy_settings", { kind: "mic" })}
+                        onClick={() => void ipc.openMacosPrivacySettings("mic")}
                       >
                         {t.macMic}
                       </button>
@@ -530,9 +526,7 @@ export function SetupWizard({
                       type="button"
                       className="wx-btn"
                       onClick={() =>
-                        void invoke("open_external_url", {
-                          url: "https://platform.deepseek.com/api_keys",
-                        })
+                        void ipc.openExternalUrl("https://platform.deepseek.com/api_keys")
                       }
                     >
                       {t.cloudOpenDeepSeekBtn}
@@ -691,10 +685,7 @@ export function SetupWizard({
                             setCloudTesting(true);
                             setCloudTestResult(null);
                             try {
-                              const res = await invoke<LlmHealthStatus>(
-                                "test_cloud_api_connection",
-                                { cloudApi },
-                              );
+                              const res = await ipc.testCloudApiConnection(cloudApi);
                               setCloudTestResult(res);
                             } catch (err) {
                               setCloudTestResult({
@@ -1036,7 +1027,7 @@ export function SetupWizard({
                   <button
                     type="button"
                     className="wx-btn danger"
-                    onClick={() => void invoke("cancel_setup_install")}
+                    onClick={() => void ipc.cancelSetupInstall()}
                   >
                     {t.cancelBtn}
                   </button>

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { ipc, listenEvent } from "../services/ipc";
 import type { ShionPoseKey } from "../components/AppIcon";
 import {
   OverlayBubbleView,
@@ -9,9 +8,9 @@ import {
 import { detectBrowserLanguage, getMessages, resolveUiLanguage } from "../i18n";
 import type {
   AppPhase,
-  AppSnapshot,
   MeetingLiveState,
   OverlayStyle,
+  OverlayTransientToast,
   ResolvedLanguage,
   TriggerMode,
   UiLanguage,
@@ -21,12 +20,6 @@ const SPEECH_RMS_THRESHOLD = 0.008;
 const SILENCE_HANGOVER_MS = 650;
 const LONG_SPEECH_MS = 2500;
 const LONG_SPEECH_CHARS = 18;
-
-type OverlayTransientToast =
-  | { kind: "copied_to_clipboard" }
-  | { kind: "inserted_ok" }
-  | { kind: "error"; message?: string }
-  | { kind: "preview" };
 
 function formatMeetingClock(totalSec: number): string {
   const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
@@ -77,13 +70,14 @@ export function OverlayBar() {
   };
 
   useEffect(() => {
-    void invoke<string>("get_system_language")
+    void ipc
+      .getSystemLanguage()
       .then((lang) => {
         setSystemLang(lang === "zh" ? "zh" : "en");
       })
       .catch(() => {});
 
-    void invoke<AppSnapshot>("get_snapshot").then((snap) => {
+    void ipc.getSnapshot().then((snap) => {
       setPhase(snap.phase);
       setTriggerMode(snap.active_trigger_mode);
       setPartialText(snap.partial_text);
@@ -92,8 +86,7 @@ export function OverlayBar() {
       setMeeting(snap.meeting ?? null);
     });
 
-    const unlistenSnap = listen<AppSnapshot>("state-changed", (event) => {
-      const snap = event.payload;
+    const unlistenSnap = listenEvent("state-changed", (snap) => {
       setPhase((prevPhase) => {
         if (prevPhase !== "listening" && snap.phase === "listening") {
           hadSpeechRef.current = false;
@@ -133,8 +126,7 @@ export function OverlayBar() {
       }
     });
 
-    const unlistenOverlayToast = listen<OverlayTransientToast>("overlay-toast", (event) => {
-      const payload = event.payload;
+    const unlistenOverlayToast = listenEvent("overlay-toast", (payload) => {
       if (!payload?.kind) return;
       setToast(payload);
       if (toastTimerRef.current !== null) {
@@ -152,29 +144,28 @@ export function OverlayBar() {
         setToast(null);
         toastTimerRef.current = null;
         if (phaseRef.current === "idle" && !meetingActiveRef.current) {
-          void invoke("hide_overlay").catch(() => {});
+          void ipc.hideOverlay().catch(() => {});
         }
       }, timeoutMs);
     });
 
-    const unlistenMeeting = listen<MeetingLiveState>("meeting-updated", (event) => {
-      setMeeting(event.payload);
+    const unlistenMeeting = listenEvent("meeting-updated", (payload) => {
+      setMeeting(payload);
     });
 
-    const unlistenTick = listen<{ elapsed_sec: number }>("meeting-tick", (event) => {
+    const unlistenTick = listenEvent("meeting-tick", (payload) => {
       setMeeting((prev) =>
-        prev ? { ...prev, elapsed_sec: event.payload.elapsed_sec } : prev,
+        prev ? { ...prev, elapsed_sec: payload.elapsed_sec } : prev,
       );
     });
 
-    const unlistenPreview = listen<{ preview: string }>("meeting-preview", (event) => {
+    const unlistenPreview = listenEvent("meeting-preview", (payload) => {
       setMeeting((prev) =>
-        prev ? { ...prev, live_preview: event.payload.preview } : prev,
+        prev ? { ...prev, live_preview: payload.preview } : prev,
       );
     });
 
-    const unlistenLevel = listen<number>("audio-level", (event) => {
-      const level = event.payload;
+    const unlistenLevel = listenEvent("audio-level", (level) => {
       setAudioLevel(level);
       if (level > SPEECH_RMS_THRESHOLD) {
         markSpeechActive();
@@ -208,7 +199,7 @@ export function OverlayBar() {
     if (phase === "idle" && !toast && !isMeetingRecording && !isMeetingProcessing) {
       const guardTimer = window.setTimeout(() => {
         if (phaseRef.current === "idle" && !meetingActiveRef.current) {
-          void invoke("hide_overlay").catch(() => {});
+          void ipc.hideOverlay().catch(() => {});
         }
       }, 400);
       return () => window.clearTimeout(guardTimer);

@@ -1,6 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { ipc, listenEvent } from "./services/ipc";
 import { detectBrowserLanguage, resolveUiLanguage } from "./i18n";
 import { AppIcon, SHION_AVATAR } from "./components/AppIcon";
 import type { AppSnapshot, EngineSource, ResolvedLanguage } from "./types";
@@ -28,7 +27,7 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
   componentDidCatch(error: unknown, info: ErrorInfo) {
     const stack = info.componentStack ? ` | ${info.componentStack.slice(0, 200)}` : "";
     const msg = error instanceof Error ? `${error.message}${stack}` : String(error);
-    void invoke("report_frontend_error", { message: msg }).catch(() => {});
+    void ipc.reportFrontendError(msg).catch(() => {});
   }
 
   render() {
@@ -78,7 +77,7 @@ function BootShellShell({
           type="button"
           className="wx-win-btn"
           aria-label={isZh ? "最小化" : "Minimize"}
-          onClick={() => void invoke("minimize_main_window").catch(() => {})}
+          onClick={() => void ipc.minimizeMainWindow().catch(() => {})}
         >
           <AppIcon name="minimize" size={13} />
         </button>
@@ -86,7 +85,7 @@ function BootShellShell({
           type="button"
           className="wx-win-btn close"
           aria-label={isZh ? "关闭窗口" : "Close"}
-          onClick={() => void invoke("hide_main_window").catch(() => window.close())}
+          onClick={() => void ipc.hideMainWindow().catch(() => window.close())}
         >
           <AppIcon name="close" size={13} />
         </button>
@@ -166,7 +165,8 @@ export function App() {
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
 
   useEffect(() => {
-    void invoke<string>("get_system_language")
+    void ipc
+      .getSystemLanguage()
       .then((lang) => {
         setSystemLang(lang === "zh" ? "zh" : "en");
       })
@@ -179,7 +179,7 @@ export function App() {
     for (let attempt = 0; attempt < 6; attempt += 1) {
       if (cancelledRef.current) return;
       try {
-        const snap = await invoke<AppSnapshot>("get_snapshot");
+        const snap = await ipc.getSnapshot();
         if (!cancelledRef.current) {
           setSnapshot(snap);
           setBootError(null);
@@ -193,7 +193,7 @@ export function App() {
     if (!cancelledRef.current) {
       const msg = lastErr instanceof Error ? lastErr.message : String(lastErr || "IPC timeout");
       setBootError(msg);
-      void invoke("report_frontend_error", { message: `get_snapshot failed: ${msg}` }).catch(() => {});
+      void ipc.reportFrontendError(`get_snapshot failed: ${msg}`).catch(() => {});
     }
   }, []);
 
@@ -210,15 +210,15 @@ export function App() {
     document.documentElement.classList.remove("overlay-mode");
     document.body.classList.remove("overlay-mode");
 
-    void invoke("mark_ui_ready").catch(() => {});
+    void ipc.markUiReady().catch(() => {});
 
     const onWinError = (ev: ErrorEvent) => {
       const msg = ev.message || (ev.error instanceof Error ? ev.error.message : "Window error");
-      void invoke("report_frontend_error", { message: msg }).catch(() => {});
+      void ipc.reportFrontendError(msg).catch(() => {});
     };
     const onUnhandled = (ev: PromiseRejectionEvent) => {
       const msg = ev.reason instanceof Error ? ev.reason.message : String(ev.reason);
-      void invoke("report_frontend_error", { message: `unhandledrejection: ${msg}` }).catch(() => {});
+      void ipc.reportFrontendError(`unhandledrejection: ${msg}`).catch(() => {});
     };
     window.addEventListener("error", onWinError);
     window.addEventListener("unhandledrejection", onUnhandled);
@@ -226,8 +226,8 @@ export function App() {
     const cancelledRef = { current: false };
     void loadInitialSnapshot(cancelledRef);
 
-    const unlisten = listen<AppSnapshot>("state-changed", (ev) => {
-      setSnapshot(ev.payload);
+    const unlisten = listenEvent("state-changed", (payload) => {
+      setSnapshot(payload);
       setBootError(null);
     });
 
@@ -279,7 +279,7 @@ export function App() {
           onCompleted={() => {
             setManualWizardOpen(false);
             setWizardInitialMode(undefined);
-            void invoke<AppSnapshot>("get_snapshot").then((s) => setSnapshot(s));
+            void ipc.getSnapshot().then((s) => setSnapshot(s));
           }}
           onCancelReturn={() => {
             setManualWizardOpen(false);
