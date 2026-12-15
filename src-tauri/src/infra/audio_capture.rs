@@ -1,3 +1,4 @@
+use crate::domain::SystemAudioCaptureStatus;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde::{Deserialize, Serialize};
@@ -47,6 +48,65 @@ pub fn list_input_devices() -> Result<Vec<AudioDeviceInfo>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub fn is_virtual_loopback_device_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("blackhole")
+        || lower.contains("loopback")
+        || lower.contains("soundflower")
+        || (lower.contains("aggregate") && lower.contains("shion"))
+}
+
+pub fn probe_system_audio_capture() -> SystemAudioCaptureStatus {
+    let host = cpal::default_host();
+    #[cfg(target_os = "macos")]
+    {
+        let virtual_dev = host
+            .input_devices()
+            .ok()
+            .and_then(|mut list| {
+                list.filter_map(|d| d.name().ok())
+                    .find(|n| is_virtual_loopback_device_name(n))
+            });
+        if let Some(dev_name) = virtual_dev {
+            return SystemAudioCaptureStatus {
+                ready: true,
+                platform_mode: "virtual_driver".to_string(),
+                device_name: Some(dev_name.clone()),
+                can_auto_install: false,
+                guidance: format!("已检测到虚拟声卡 {dev_name}，可用于线上双轨内录"),
+            };
+        }
+        return SystemAudioCaptureStatus {
+            ready: false,
+            platform_mode: "missing_virtual_driver".to_string(),
+            device_name: None,
+            can_auto_install: true,
+            guidance: "尚未检测到虚拟声卡（BlackHole 2ch），安装后即可开启线上会议双轨内录".to_string(),
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let out_dev = host.default_output_device().and_then(|d| d.name().ok());
+        if let Some(dev_name) = out_dev {
+            return SystemAudioCaptureStatus {
+                ready: true,
+                platform_mode: "wasapi_native".to_string(),
+                device_name: Some(dev_name),
+                can_auto_install: false,
+                guidance: "Windows 原生 WASAPI 系统内录已就绪，无需额外安装虚拟声卡".to_string(),
+            };
+        }
+        SystemAudioCaptureStatus {
+            ready: false,
+            platform_mode: "no_output_device".to_string(),
+            device_name: None,
+            can_auto_install: false,
+            guidance: "未检测到默认音频输出设备，无法开启系统声音内录".to_string(),
+        }
+    }
 }
 
 /// Decouples the CoreAudio / CPAL callback lifetime from captured sinks/channels.
@@ -236,13 +296,9 @@ fn open_and_play_source_stream(
             {
                 let virtual_loopback = host.input_devices().ok().and_then(|mut list| {
                     list.find(|d| {
-                        d.name().ok().is_some_and(|n| {
-                            let lower = n.to_ascii_lowercase();
-                            lower.contains("blackhole")
-                                || lower.contains("loopback")
-                                || lower.contains("soundflower")
-                                || lower.contains("aggregate")
-                        })
+                        d.name()
+                            .ok()
+                            .is_some_and(|n| is_virtual_loopback_device_name(&n))
                     })
                 });
                 let lb_dev = virtual_loopback.ok_or_else(|| {
@@ -659,14 +715,9 @@ impl Drop for StreamingWavWriter {
     }
 }
 
-pub fn read_wav_16k_f32(path: &Path) -> Result<Vec<f32>, String> {
-    let mut file =
-        File::open(path).map_err(|e| format!("读取 WAV 失败 ({}): {e}", path.display()))?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|e| format!("读取 WAV 内容失败: {e}"))?;
+pub fn parse_wav_bytes_16k_f32(raw: &[u8], label: &str) -> Result<Vec<f32>, String> {
     if raw.len() < 44 || &raw[0..4] != b"RIFF" || &raw[8..12] != b"WAVE" {
-        return Err(format!("无效的 WAV 文件格式: {}", path.display()));
+        return Err(format!("无效的 WAV 文件格式: {label}"));
     }
 
     let mut pos = 12_usize;
@@ -688,7 +739,16 @@ pub fn read_wav_16k_f32(path: &Path) -> Result<Vec<f32>, String> {
         pos = data_start.saturating_add(chunk_len + (chunk_len % 2));
     }
 
-    Err(format!("WAV 中缺少 data 块: {}", path.display()))
+    Err(format!("WAV 中缺少 data 块: {label}"))
+}
+
+pub fn read_wav_16k_f32(path: &Path) -> Result<Vec<f32>, String> {
+    let mut file =
+        File::open(path).map_err(|e| format!("读取 WAV 失败 ({}): {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)
+        .map_err(|e| format!("读取 WAV 内容失败: {e}"))?;
+    parse_wav_bytes_16k_f32(&raw, &path.display().to_string())
 }
 
 #[cfg(test)]
@@ -750,5 +810,12 @@ mod tests {
         assert!((read_back[1] - 0.5).abs() < 0.001);
         assert!((read_back[2] + 0.5).abs() < 0.001);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn virtual_loopback_device_name_ignores_generic_aggregate() {
+        assert!(is_virtual_loopback_device_name("BlackHole 2ch"));
+        assert!(is_virtual_loopback_device_name("Soundflower (2ch)"));
+        assert!(!is_virtual_loopback_device_name("MacBook Air Aggregate Mic"));
     }
 }

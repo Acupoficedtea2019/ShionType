@@ -128,18 +128,22 @@ impl SidecarProcess {
                 continue;
             }
 
-            let tail = tail_chars(raw_log.trim(), 400);
+            let tail = tail_chars(raw_log.trim(), 240);
             if tail.is_empty() {
                 return Err(match empty_log_hint {
                     Some(hint) => format!(
-                        "{} 启动后立即退出，退出码: {status}，{hint}",
+                        "{} 启动后立即退出（退出码 {status}），{hint}",
                         spec.label
                     ),
-                    None => format!("{} 启动后立即退出，退出码: {status}", spec.label),
+                    None => format!("{} 启动后立即退出（退出码 {status}）", spec.label),
                 });
             }
+            eprintln!(
+                "[sidecar] {} exited immediately ({status}): {tail}",
+                spec.label
+            );
             return Err(format!(
-                "{} 启动后立即退出，退出码: {status}\n详情: {tail}",
+                "{} 启动后立即退出（退出码 {status}），请查看引擎日志",
                 spec.label
             ));
         }

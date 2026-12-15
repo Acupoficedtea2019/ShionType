@@ -1,7 +1,7 @@
 use super::bus::{AppEventBus, AppSnapshot};
 use crate::asr::{self, AsrModelStatus, StreamingAsrEngine};
 use crate::domain::{
-    AsrEngineMode, CloudApiConfig, CloudApiFormat, EngineSource, LlmBackend,
+    AsrEngineMode, CloudApiConfig, CloudApiFormat, CloudUsageSummary, EngineSource, LlmBackend,
 };
 use crate::infra::sidecar::{SidecarSupervisor, SidecarWaitOutcome};
 use crate::{llm, llm_server, secrets, whisper_server};
@@ -351,6 +351,57 @@ impl EngineSupervisor {
             bus.emit_snapshot(app);
         }
         Ok(status)
+    }
+
+    pub fn get_cloud_usage_summary(&self, bus: &AppEventBus) -> Result<CloudUsageSummary, String> {
+        let (provider, model) = bus.read_runtime(|rt| {
+            let det = llm::detect_cloud_api(
+                &rt.config.cloud_api.api_key,
+                &rt.config.cloud_api.base_url,
+                rt.config.cloud_api.api_format,
+                &rt.config.cloud_api.model,
+            );
+            (det.provider_name, det.model)
+        })?;
+        Ok(crate::cloud_usage::get_summary(&provider, &model))
+    }
+
+    pub fn reset_cloud_usage(&self, bus: &AppEventBus) -> Result<CloudUsageSummary, String> {
+        let (provider, model) = bus.read_runtime(|rt| {
+            let det = llm::detect_cloud_api(
+                &rt.config.cloud_api.api_key,
+                &rt.config.cloud_api.base_url,
+                rt.config.cloud_api.api_format,
+                &rt.config.cloud_api.model,
+            );
+            (det.provider_name, det.model)
+        })?;
+        Ok(crate::cloud_usage::reset_usage(&provider, &model))
+    }
+
+    pub fn set_cloud_usage_rates(
+        &self,
+        bus: &AppEventBus,
+        input_per_m: Option<f64>,
+        output_per_m: Option<f64>,
+        currency: String,
+    ) -> Result<CloudUsageSummary, String> {
+        let (provider, model) = bus.read_runtime(|rt| {
+            let det = llm::detect_cloud_api(
+                &rt.config.cloud_api.api_key,
+                &rt.config.cloud_api.base_url,
+                rt.config.cloud_api.api_format,
+                &rt.config.cloud_api.model,
+            );
+            (det.provider_name, det.model)
+        })?;
+        Ok(crate::cloud_usage::set_custom_rates(
+            input_per_m,
+            output_per_m,
+            currency,
+            &provider,
+            &model,
+        ))
     }
 
     pub fn detect_cloud_api_config(

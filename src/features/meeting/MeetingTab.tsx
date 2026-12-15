@@ -1,12 +1,16 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { formatHotkeyLocalized } from "../../i18n";
 import { AppIcon, SHION_POSES } from "../../components/AppIcon";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
-import { formatMs } from "../../components/WorkbenchControls";
+import { IS_MAC, formatMs } from "../../components/WorkbenchControls";
 import { ipc } from "../../services/ipc";
 import { useAppStore } from "../../stores/appStore";
+import type { SystemAudioCaptureStatus } from "../../types";
 
-export function MeetingTab() {
+export function MeetingTab({ embedded = false }: { embedded?: boolean }) {
   const {
+    cfg,
+    resolvedLang,
     wt,
     audioLevel,
     vaultStatus,
@@ -19,13 +23,43 @@ export function MeetingTab() {
     meetingTab,
     setMeetingTab,
     isMeetingRecording,
+    isMeetingPaused,
     isMeetingProcessing,
     activeMeetingRec,
     refreshMeetingHistory,
     showToast,
   } = useAppStore();
 
+  const offlineKeyLabel = formatHotkeyLocalized(
+    cfg?.meeting_offline_hotkey ?? { modifiers: ["Alt"], key: "Digit1" },
+    resolvedLang,
+    IS_MAC,
+  );
+  const onlineKeyLabel = formatHotkeyLocalized(
+    cfg?.meeting_online_hotkey ?? { modifiers: ["Alt"], key: "Digit2" },
+    resolvedLang,
+    IS_MAC,
+  );
+  const pauseKeyLabel = formatHotkeyLocalized(
+    cfg?.meeting_pause_hotkey ?? { modifiers: ["Alt"], key: "Digit3" },
+    resolvedLang,
+    IS_MAC,
+  );
+
   const [busyResummarize, setBusyResummarize] = useState<boolean>(false);
+  const [sysAudio, setSysAudio] = useState<SystemAudioCaptureStatus | null>(null);
+  const [installingVirtualAudio, setInstallingVirtualAudio] = useState<boolean>(false);
+
+  const refreshSystemAudio = useCallback(() => {
+    void ipc
+      .checkSystemAudioStatus()
+      .then((st) => setSysAudio(st))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshSystemAudio();
+  }, [refreshSystemAudio]);
 
   const meetingSpeakers = activeMeetingRec
     ? Array.from(
@@ -37,31 +71,52 @@ export function MeetingTab() {
 
   return (
     <>
-      <h1 className="wx-page-title">{wt.meeting.title}</h1>
+      {!embedded && (
+        <>
+          <h1 className="wx-page-title">{wt.meeting.title}</h1>
 
-      <div className="shion-hero" style={{ minHeight: 134 }}>
-        <div className="shion-hero-bg" aria-hidden="true" />
-        <div className="shion-hero-content">
-          <h2 className="shion-hero-title">{wt.meeting.noRecordTitle}</h2>
-        </div>
-        <AppIcon name="spark" size={18} className="shion-hero-spark" />
-        <ShionAnimatedHero
-          scenario="meeting"
-          size={136}
-          liveState={
-            isMeetingRecording
-              ? "recording"
-              : isMeetingProcessing
-                ? "processing"
-                : "idle"
-          }
-        />
-      </div>
+          <div className="shion-hero" style={{ minHeight: 134 }}>
+            <div className="shion-hero-bg" aria-hidden="true" />
+            <div className="shion-hero-content">
+              <h2 className="shion-hero-title">{wt.meeting.noRecordTitle}</h2>
+            </div>
+            <AppIcon name="spark" size={18} className="shion-hero-spark" />
+            <ShionAnimatedHero
+              scenario="meeting"
+              size={136}
+              liveState={
+                isMeetingRecording
+                  ? "recording"
+                  : isMeetingProcessing
+                    ? "processing"
+                    : "idle"
+              }
+            />
+          </div>
+        </>
+      )}
 
       <div className="wx-card-pad" style={{ marginBottom: 14 }}>
         <div className="wx-row-actions" style={{ flexWrap: "wrap", gap: 10 }}>
           {isMeetingRecording ? (
             <>
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={async () => {
+                  try {
+                    const next = await ipc.togglePauseMeeting();
+                    setMeetingState(next);
+                    showToast(
+                      next.status === "paused" ? wt.toasts.meetingPaused : wt.toasts.meetingResumed,
+                    );
+                  } catch (err) {
+                    showToast(wt.toasts.meetingOpFailed(String(err)));
+                  }
+                }}
+              >
+                {isMeetingPaused ? wt.meeting.resumeBtn : wt.meeting.pauseBtn} ({pauseKeyLabel})
+              </button>
               <button
                 type="button"
                 className="wx-btn danger"
@@ -80,7 +135,7 @@ export function MeetingTab() {
                 {meetingState?.mode === "online_dual"
                   ? wt.meeting.modeOnlineLabel
                   : wt.meeting.modeOfflineLabel}{" "}
-                · {wt.meeting.recordingBadge}
+                · {isMeetingPaused ? wt.meeting.pausedBadge : wt.meeting.recordingBadge}
               </span>
             </>
           ) : (
@@ -98,7 +153,7 @@ export function MeetingTab() {
                   }
                 }}
               >
-                {wt.meeting.offlineBtn}
+                {wt.meeting.offlineBtnLabel(offlineKeyLabel)}
               </button>
               <button
                 type="button"
@@ -113,7 +168,7 @@ export function MeetingTab() {
                   }
                 }}
               >
-                {wt.meeting.onlineBtn}
+                {wt.meeting.onlineBtnLabel(onlineKeyLabel)}
               </button>
             </>
           )}
@@ -147,14 +202,64 @@ export function MeetingTab() {
             {meetingState.error_message}
           </div>
         )}
+
+        {IS_MAC && sysAudio && !sysAudio.ready && (
+          <div
+            className="wx-detect-banner"
+            style={{
+              marginTop: 12,
+              background: "#fffbeb",
+              borderColor: "#fde68a",
+              color: "#92400e",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 10,
+            }}
+          >
+            <span style={{ fontSize: 12.5 }}>{sysAudio.guidance}</span>
+            <div className="wx-row-actions">
+              <button
+                type="button"
+                className="wx-btn primary"
+                disabled={installingVirtualAudio}
+                onClick={async () => {
+                  setInstallingVirtualAudio(true);
+                  try {
+                    const next = await ipc.installVirtualAudioDriver();
+                    setSysAudio(next);
+                    showToast(next.guidance);
+                  } catch (err) {
+                    showToast(String(err));
+                  } finally {
+                    setInstallingVirtualAudio(false);
+                  }
+                }}
+              >
+                {installingVirtualAudio ? "..." : wt.meeting.virtualAudioInstallBtn}
+              </button>
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={() => void ipc.openMacosPrivacySettings("audio_midi")}
+              >
+                {wt.meeting.openAudioMidiBtn}
+              </button>
+              <button type="button" className="wx-btn" onClick={refreshSystemAudio}>
+                {wt.meeting.recheckAudioBtn}
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {!vaultStatus?.initialized ? (
         <div className="wx-card-pad vault-locked-card">
           <img
-            src={SHION_POSES.peekCover}
+            src={SHION_POSES.peekCoverClean}
             alt="Shion"
-            style={{ width: 84, height: 84, objectFit: "contain" }}
+            style={{ width: 88, height: 88, objectFit: "contain" }}
             draggable={false}
           />
           <h2 className="vault-locked-title">{wt.meeting.firstSetupTitle}</h2>
@@ -172,13 +277,12 @@ export function MeetingTab() {
       ) : !vaultStatus.unlocked ? (
         <div className="wx-card-pad vault-locked-card">
           <img
-            src={SHION_POSES.peekCover}
+            src={SHION_POSES.peekCoverClean}
             alt="Shion"
-            style={{ width: 84, height: 84, objectFit: "contain" }}
+            style={{ width: 88, height: 88, objectFit: "contain" }}
             draggable={false}
           />
           <h2 className="vault-locked-title">{wt.meeting.lockedTitle}</h2>
-          <p className="vault-locked-desc">{wt.meeting.lockedDesc}</p>
           <button
             type="button"
             className="wx-btn primary"
@@ -225,18 +329,12 @@ export function MeetingTab() {
                   <span>{wt.scopeTabs.cloudMeetings}</span>
                 </button>
               </div>
-              <span
-                className={`scope-isolation-badge ${
-                  meetingScope === "cloud" ? "cloud" : ""
-                }`}
-              >
-                <AppIcon name="shield" size={13} />
-                <span>
-                  {meetingScope === "cloud"
-                    ? wt.scopeTabs.cloudIsolationBadge
-                    : wt.scopeTabs.localIsolationBadge}
+              {meetingScope === "cloud" && wt.scopeTabs.cloudIsolationBadge && (
+                <span className="scope-isolation-badge cloud">
+                  <AppIcon name="shield" size={13} />
+                  <span>{wt.scopeTabs.cloudIsolationBadge}</span>
                 </span>
-              </span>
+              )}
             </div>
           </div>
 

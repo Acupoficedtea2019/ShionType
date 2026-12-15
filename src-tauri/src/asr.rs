@@ -9,6 +9,7 @@ use sherpa_onnx::{
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SAMPLE_RATE_HZ: i32 = 16_000;
@@ -627,9 +628,19 @@ impl StreamingAsrEngine {
         whisper_cfg: Option<WhisperPass2Config>,
         hotwords_csv: String,
     ) -> QuickTwoPassSession {
+        self.create_quick_session_with_live_callback(whisper_cfg, hotwords_csv, None)
+    }
+
+    pub fn create_quick_session_with_live_callback(
+        self: &Arc<Self>,
+        whisper_cfg: Option<WhisperPass2Config>,
+        hotwords_csv: String,
+        live_seg_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, String)>>,
+    ) -> QuickTwoPassSession {
         let stream = self.online_draft.as_ref().map(|r| r.create_stream());
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let (vad, pipelined_tx, pipelined_worker) =
-            if !cfg!(target_os = "macos") && whisper_cfg.is_none() && self.offline_precise.is_some() {
+            if whisper_cfg.is_none() && self.offline_precise.is_some() {
                 if let Some(ref vp) = self.vad_path {
                     let mut vad_cfg = VadModelConfig::default();
                     vad_cfg.silero_vad = SileroVadModelConfig {
@@ -648,17 +659,28 @@ impl StreamingAsrEngine {
                         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
                         let engine_bg = Arc::clone(self);
                         let hw_for_bg = hotwords_csv.clone();
+                        let cancel_bg = Arc::clone(&cancel_flag);
                         let worker = std::thread::spawn(move || {
                             let mut parts = Vec::new();
                             if let Some(ref recognizer) = engine_bg.offline_precise {
                                 while let Ok(seg) = rx.recv() {
+                                    if cancel_bg.load(Ordering::Acquire) {
+                                        break;
+                                    }
                                     if let Some(text) = decode_offline_precise(
                                         recognizer,
                                         engine_bg.offline_is_qwen3,
                                         &hw_for_bg,
                                         &seg,
                                     ) {
-                                        parts.push(text);
+                                        if cancel_bg.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        let idx = parts.len();
+                                        parts.push(text.clone());
+                                        if let Some(ref tx_live) = live_seg_tx {
+                                            let _ = tx_live.send((idx, text));
+                                        }
                                     }
                                 }
                             }
@@ -685,6 +707,7 @@ impl StreamingAsrEngine {
             pipelined_tx,
             pipelined_worker,
             pipelined_segments_sent: 0,
+            cancel_flag,
             whisper_cfg,
             hotwords_csv,
         }
@@ -786,6 +809,7 @@ impl StreamingAsrEngine {
             engine: Arc::clone(self),
             stream,
             recent_tail: String::new(),
+            samples_since_reset: 0,
         })
     }
 }
@@ -794,6 +818,7 @@ pub struct LivePreviewSession {
     engine: Arc<StreamingAsrEngine>,
     stream: OnlineStream,
     recent_tail: String,
+    samples_since_reset: usize,
 }
 
 impl LivePreviewSession {
@@ -803,6 +828,7 @@ impl LivePreviewSession {
         if !samples_16k.is_empty() {
             self.stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
             drain_online_decode(recognizer, &self.stream);
+            self.samples_since_reset = self.samples_since_reset.saturating_add(samples_16k.len());
         }
 
         let current = recognizer
@@ -810,8 +836,9 @@ impl LivePreviewSession {
             .map(|r| r.text.trim().to_string())
             .unwrap_or_default();
 
-        if recognizer.is_endpoint(&self.stream) {
+        if recognizer.is_endpoint(&self.stream) || self.samples_since_reset >= 320_000 {
             recognizer.reset(&self.stream);
+            self.samples_since_reset = 0;
             if !current.is_empty() {
                 self.recent_tail = current;
             }
@@ -849,6 +876,13 @@ impl LivePreviewSession {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct QuickPass2Finish {
+    pub full_text: String,
+    pub segments: Vec<String>,
+    pub from_pipelined_vad: bool,
+}
+
 pub struct QuickTwoPassSession {
     engine: Arc<StreamingAsrEngine>,
     stream: Option<OnlineStream>,
@@ -859,17 +893,23 @@ pub struct QuickTwoPassSession {
     pipelined_tx: Option<std::sync::mpsc::Sender<Vec<f32>>>,
     pipelined_worker: Option<std::thread::JoinHandle<Vec<String>>>,
     pipelined_segments_sent: usize,
+    cancel_flag: Arc<AtomicBool>,
     whisper_cfg: Option<WhisperPass2Config>,
     hotwords_csv: String,
 }
 
 impl Drop for QuickTwoPassSession {
     fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
         self.pipelined_tx.take();
     }
 }
 
 impl QuickTwoPassSession {
+    pub fn cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.pipelined_tx.take();
+    }
     /// Feed 16kHz audio during key-hold, returning Pass-1 live draft while pipelining
     /// completed VAD segments to SenseVoice in the background.
     pub fn accept_samples(&mut self, samples_16k: &[f32]) -> String {
@@ -925,7 +965,21 @@ impl QuickTwoPassSession {
     }
 
     /// On key release, flush only the remaining tail VAD segment and join pipelined SenseVoice results.
+    #[allow(dead_code)]
     pub fn finish_pass2(&mut self) -> String {
+        self.finish_pass2_with_segments().full_text
+    }
+
+    pub fn finish_pass2_with_segments(&mut self) -> QuickPass2Finish {
+        if self.cancel_flag.load(Ordering::Acquire) {
+            self.vad.take();
+            self.pipelined_tx.take();
+            if let Some(worker) = self.pipelined_worker.take() {
+                let _ = worker.join();
+            }
+            return QuickPass2Finish::default();
+        }
+
         let pass1_committed_chars: usize = self
             .committed_drafts
             .iter()
@@ -941,7 +995,11 @@ impl QuickTwoPassSession {
                 let truncated = pass1_committed_chars >= 30
                     && pass2_chars.saturating_mul(100) < pass1_committed_chars.saturating_mul(45);
                 if !truncated || self.engine.online_draft.is_none() {
-                    return text;
+                    return QuickPass2Finish {
+                        full_text: text,
+                        segments: Vec::new(),
+                        from_pipelined_vad: false,
+                    };
                 }
                 fallback_truncated_pass2 = Some(text);
             }
@@ -980,7 +1038,11 @@ impl QuickTwoPassSession {
                             && pass2_chars.saturating_mul(100)
                                 < pass1_committed_chars.saturating_mul(45);
                         if !truncated || self.engine.online_draft.is_none() {
-                            return text;
+                            return QuickPass2Finish {
+                                full_text: text,
+                                segments: parts,
+                                from_pipelined_vad: true,
+                            };
                         }
                         fallback_truncated_pass2 = Some(text);
                     }
@@ -1031,7 +1093,11 @@ impl QuickTwoPassSession {
                             && pass2_chars.saturating_mul(100)
                                 < pass1_committed_chars.saturating_mul(45);
                         if !truncated || self.engine.online_draft.is_none() {
-                            return text;
+                            return QuickPass2Finish {
+                                full_text: text,
+                                segments: Vec::new(),
+                                from_pipelined_vad: false,
+                            };
                         }
                         fallback_truncated_pass2 = Some(text);
                     }
@@ -1051,11 +1117,19 @@ impl QuickTwoPassSession {
                 .unwrap_or_default();
             let joined = join_draft_parts(&self.committed_drafts, &current);
             if !joined.is_empty() {
-                return joined;
+                return QuickPass2Finish {
+                    full_text: joined,
+                    segments: Vec::new(),
+                    from_pipelined_vad: false,
+                };
             }
         }
 
-        fallback_truncated_pass2.unwrap_or_default()
+        QuickPass2Finish {
+            full_text: fallback_truncated_pass2.unwrap_or_default(),
+            segments: Vec::new(),
+            from_pipelined_vad: false,
+        }
     }
 }
 

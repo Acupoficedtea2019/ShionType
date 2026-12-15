@@ -1,9 +1,10 @@
 use crate::domain::{epoch_ms_now, HotkeyBinding, HotkeyRuntimeConfig};
 use crate::platform::{
-    compute_overlay_anchor_pos, hotkey_dispatch_counts, macos_key_name_to_keycode,
-    macos_matches_binding, macos_modifier_flag_mask, macos_modifier_keycode_is_down,
-    CaptureOutcome, HotkeyAction, HotkeyCaptureState, HotkeyDiagnosticsSnapshot, LogicalRect,
-    TapHealthAction, TapHealthTracker, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_SHIFT,
+    compute_overlay_anchor_pos, compute_overlay_bottom_center_pos, hotkey_dispatch_counts,
+    macos_key_name_to_keycode, macos_matches_binding, macos_modifier_flag_mask,
+    macos_modifier_keycode_is_down, CaptureOutcome, HotkeyAction, HotkeyCaptureState,
+    HotkeyDiagnosticsSnapshot, LogicalRect, TapHealthAction, TapHealthTracker,
+    K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_SHIFT,
 };
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_ulong};
@@ -65,8 +66,6 @@ struct CGRect {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGEventCreate(source: *mut c_void) -> *mut c_void;
-    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreateKeyboardEvent(
         source: *mut c_void,
@@ -277,8 +276,64 @@ fn detect_cursor_anchor_logical() -> Option<LogicalRect> {
                 CFRelease(system);
 
                 if !focused.is_null() {
-                    // Tier 1: Exact text caret bounds via AXSelectedTextRange + AXBoundsForRange.
+                    let role_val = ax_copy_attr(focused, "AXRole");
+                    let role = cfstring_to_rust(role_val).unwrap_or_default();
+                    if !role_val.is_null() {
+                        CFRelease(role_val);
+                    }
                     let range = ax_copy_attr(focused, "AXSelectedTextRange");
+                    let is_editable_role = matches!(
+                        role.as_str(),
+                        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXWebArea"
+                    ) || !range.is_null();
+
+                    if !is_editable_role {
+                        if !range.is_null() {
+                            CFRelease(range);
+                        }
+                        CFRelease(focused);
+                        return None;
+                    }
+
+                    // Tier 1: Compact input/dialog box -> anchor at the dialog's start origin.
+                    let pos_val = ax_copy_attr(focused, "AXPosition");
+                    let size_val = ax_copy_attr(focused, "AXSize");
+                    let mut pt = CGPoint::default();
+                    let mut sz = CGSize::default();
+                    let got_pt = !pos_val.is_null()
+                        && AXValueGetValue(
+                            pos_val,
+                            K_AX_VALUE_CGPOINT_TYPE,
+                            (&mut pt as *mut CGPoint).cast(),
+                        ) != 0;
+                    let got_sz = !size_val.is_null()
+                        && AXValueGetValue(
+                            size_val,
+                            K_AX_VALUE_CGSIZE_TYPE,
+                            (&mut sz as *mut CGSize).cast(),
+                        ) != 0;
+                    if !pos_val.is_null() {
+                        CFRelease(pos_val);
+                    }
+                    if !size_val.is_null() {
+                        CFRelease(size_val);
+                    }
+
+                    if got_pt && got_sz && sz.width > 12.0 && sz.height > 12.0 && sz.height <= 260.0
+                    {
+                        if !range.is_null() {
+                            CFRelease(range);
+                        }
+                        CFRelease(focused);
+                        return Some(LogicalRect {
+                            x: pt.x,
+                            y: pt.y,
+                            w: 4.0,
+                            h: sz.height,
+                        });
+                    }
+
+                    // Tier 2: Tall multi-line editor -> try exact text caret bounds via AXBoundsForRange.
                     if !range.is_null() {
                         let bounds_attr = ax_cf_str("AXBoundsForRange");
                         let mut bounds_val: *mut c_void = ptr::null_mut();
@@ -320,58 +375,21 @@ fn detect_cursor_anchor_logical() -> Option<LogicalRect> {
                         }
                     }
 
-                    // Tier 2: Focused input field position & size fallback.
-                    let pos_val = ax_copy_attr(focused, "AXPosition");
-                    let size_val = ax_copy_attr(focused, "AXSize");
                     CFRelease(focused);
 
-                    let mut pt = CGPoint::default();
-                    let mut sz = CGSize::default();
-                    let got_pt = !pos_val.is_null()
-                        && AXValueGetValue(
-                            pos_val,
-                            K_AX_VALUE_CGPOINT_TYPE,
-                            (&mut pt as *mut CGPoint).cast(),
-                        ) != 0;
-                    let got_sz = !size_val.is_null()
-                        && AXValueGetValue(
-                            size_val,
-                            K_AX_VALUE_CGSIZE_TYPE,
-                            (&mut sz as *mut CGSize).cast(),
-                        ) != 0;
-                    if !pos_val.is_null() {
-                        CFRelease(pos_val);
-                    }
-                    if !size_val.is_null() {
-                        CFRelease(size_val);
-                    }
-
-                    if got_pt && got_sz && sz.width > 12.0 && sz.height > 12.0 && sz.height <= 260.0
-                    {
+                    if got_pt && got_sz && sz.width > 12.0 && sz.height > 12.0 {
                         return Some(LogicalRect {
                             x: pt.x,
                             y: pt.y,
                             w: 4.0,
-                            h: sz.height,
+                            h: 24.0,
                         });
                     }
                 }
             }
         }
-
-        // Tier 3: Mouse pointer position (global CG logical coordinates).
-        let ev = CGEventCreate(ptr::null_mut());
-        if !ev.is_null() {
-            let pt = CGEventGetLocation(ev);
-            CFRelease(ev);
-            return Some(LogicalRect {
-                x: pt.x,
-                y: pt.y,
-                w: 6.0,
-                h: 16.0,
-            });
-        }
     }
+    // Never fall back to mouse pointer position; caller will fix at bottom-center.
     None
 }
 
@@ -432,8 +450,7 @@ pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
         let (x, y) = compute_overlay_anchor_pos(anchor, win_w, win_h, mon, 36.0, 108.0, 12.0);
         let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
     } else {
-        let x = primary.x + ((primary.w - win_w) / 2.0).max(0.0);
-        let y = primary.y + (primary.h - win_h - 128.0).max(36.0);
+        let (x, y) = compute_overlay_bottom_center_pos(win_w, win_h, primary, 36.0, 108.0);
         let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
     }
 }
@@ -1016,6 +1033,13 @@ pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
             }
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
         }
+        "audio_midi" => {
+            Command::new("open")
+                .args(["-a", "Audio MIDI Setup"])
+                .spawn()
+                .map_err(|e| format!("打开「音频 MIDI 设置」失败: {e}"))?;
+            return Ok(());
+        }
         _ => {
             let _ = prompt_accessibility_permission();
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -1242,9 +1266,33 @@ struct HookSharedState {
     hold_held: AtomicBool,
     toggle_key_held: AtomicBool,
     review_held: AtomicBool,
-    meeting_offline_held: AtomicBool,
-    meeting_online_held: AtomicBool,
+    meeting_offline_held_ms: AtomicU64,
+    meeting_online_held_ms: AtomicU64,
+    meeting_pause_held_ms: AtomicU64,
     tap_port: AtomicPtr<c_void>,
+}
+
+static HOOK_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn hook_now_ms() -> u64 {
+    let origin = HOOK_EPOCH.get_or_init(std::time::Instant::now);
+    (origin.elapsed().as_millis().min((u64::MAX - 1) as u128) as u64).saturating_add(1)
+}
+
+fn try_latch_meeting_press(slot_ms: &AtomicU64, now_ms: u64) -> bool {
+    const REPEAT_DEBOUNCE_MS: u64 = 650;
+    loop {
+        let prev = slot_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < REPEAT_DEBOUNCE_MS {
+            return false;
+        }
+        if slot_ms
+            .compare_exchange_weak(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
 }
 
 impl HookSharedState {
@@ -1253,8 +1301,43 @@ impl HookSharedState {
         self.hold_held.store(false, Ordering::SeqCst);
         self.toggle_key_held.store(false, Ordering::SeqCst);
         self.review_held.store(false, Ordering::SeqCst);
-        self.meeting_offline_held.store(false, Ordering::SeqCst);
-        self.meeting_online_held.store(false, Ordering::SeqCst);
+        self.meeting_offline_held_ms.store(0, Ordering::SeqCst);
+        self.meeting_online_held_ms.store(0, Ordering::SeqCst);
+        self.meeting_pause_held_ms.store(0, Ordering::SeqCst);
+    }
+
+    fn clear_key_up_latches(&self, cfg: &HotkeyRuntimeConfig, keycode: i64, flags: u64) {
+        if let Some(ref tb) = cfg.toggle_binding {
+            if macos_key_name_to_keycode(&tb.key) == Some(keycode) {
+                self.toggle_key_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref rb) = cfg.review_binding {
+            if macos_key_name_to_keycode(&rb.key) == Some(keycode) {
+                self.review_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mo) = cfg.meeting_offline_binding {
+            if macos_key_name_to_keycode(&mo.key) == Some(keycode)
+                || macos_matches_binding(keycode, flags | K_CG_EVENT_FLAG_MASK_ALTERNATE, mo)
+            {
+                self.meeting_offline_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mon) = cfg.meeting_online_binding {
+            if macos_key_name_to_keycode(&mon.key) == Some(keycode)
+                || macos_matches_binding(keycode, flags | K_CG_EVENT_FLAG_MASK_ALTERNATE, mon)
+            {
+                self.meeting_online_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mp) = cfg.meeting_pause_binding {
+            if macos_key_name_to_keycode(&mp.key) == Some(keycode)
+                || macos_matches_binding(keycode, flags | K_CG_EVENT_FLAG_MASK_ALTERNATE, mp)
+            {
+                self.meeting_pause_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -1380,6 +1463,7 @@ unsafe extern "C" fn cg_event_callback(
         } else {
             LAST_REBUILD_REASON.store(reason_code(disable_reason), Ordering::Relaxed);
         }
+        shared.reset_held_keys();
         return event;
     }
 
@@ -1442,6 +1526,12 @@ unsafe extern "C" fn cg_event_callback(
         return consume_or_pass(event, listen_only);
     }
 
+    if is_up {
+        if let Ok(cfg_guard) = shared.config.try_read() {
+            shared.clear_key_up_latches(&cfg_guard, keycode, flags);
+        }
+    }
+
     let suppressed = shared.suppress_keycode_until_up.load(Ordering::Relaxed);
     if suppressed != 0 && suppressed == (keycode as u32 + 1) {
         if is_down {
@@ -1460,25 +1550,61 @@ unsafe extern "C" fn cg_event_callback(
     };
 
     if is_up {
-        if let Some(ref tb) = cfg.toggle_binding {
-            if macos_key_name_to_keycode(&tb.key) == Some(keycode) {
-                shared.toggle_key_held.store(false, Ordering::SeqCst);
+        shared.clear_key_up_latches(&cfg, keycode, flags);
+    }
+
+    // Meeting Mode hotkeys (default Option+1 / Option+2 / Option+3) take precedence even if
+    // Right Option started Hold-to-Talk or Toggle is active.
+    if cfg.global_enabled && cfg.meeting_enabled && is_down {
+        let matched_meeting = if cfg
+            .meeting_offline_binding
+            .as_ref()
+            .is_some_and(|b| macos_matches_binding(keycode, flags, b))
+        {
+            Some((
+                &shared.meeting_offline_held_ms,
+                HotkeyAction::MeetingOfflineToggle,
+            ))
+        } else if cfg
+            .meeting_online_binding
+            .as_ref()
+            .is_some_and(|b| macos_matches_binding(keycode, flags, b))
+        {
+            Some((
+                &shared.meeting_online_held_ms,
+                HotkeyAction::MeetingOnlineToggle,
+            ))
+        } else if cfg
+            .meeting_pause_binding
+            .as_ref()
+            .is_some_and(|b| macos_matches_binding(keycode, flags, b))
+        {
+            Some((
+                &shared.meeting_pause_held_ms,
+                HotkeyAction::MeetingPauseToggle,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((held_slot, action)) = matched_meeting {
+            if shared.hold_held.swap(false, Ordering::SeqCst)
+                || shared.toggle_active.load(Ordering::Relaxed)
+            {
+                record_and_send_action(shared, HotkeyAction::CancelListening);
             }
-        }
-        if let Some(ref rb) = cfg.review_binding {
-            if macos_key_name_to_keycode(&rb.key) == Some(keycode) {
-                shared.review_held.store(false, Ordering::SeqCst);
+            if !is_modifier_keycode(keycode) {
+                shared
+                    .suppress_keycode_until_up
+                    .store(keycode as u32 + 1, Ordering::SeqCst);
             }
-        }
-        if let Some(ref mo) = cfg.meeting_offline_binding {
-            if macos_key_name_to_keycode(&mo.key) == Some(keycode) {
-                shared.meeting_offline_held.store(false, Ordering::SeqCst);
+            if try_latch_meeting_press(held_slot, hook_now_ms()) {
+                record_and_send_action(shared, action);
             }
-        }
-        if let Some(ref mon) = cfg.meeting_online_binding {
-            if macos_key_name_to_keycode(&mon.key) == Some(keycode) {
-                shared.meeting_online_held.store(false, Ordering::SeqCst);
+            if !is_modifier_keycode(keycode) {
+                return consume_or_pass(event, listen_only);
             }
+            return event;
         }
     }
 
@@ -1579,29 +1705,6 @@ unsafe extern "C" fn cg_event_callback(
         }
     }
 
-    if cfg.meeting_enabled && is_down {
-        if let Some(ref mo) = cfg.meeting_offline_binding {
-            if macos_matches_binding(keycode, flags, mo) {
-                if !shared.meeting_offline_held.swap(true, Ordering::SeqCst) {
-                    record_and_send_action(shared, HotkeyAction::MeetingOfflineToggle);
-                }
-                if !is_modifier_keycode(keycode) {
-                    return consume_or_pass(event, listen_only);
-                }
-            }
-        }
-        if let Some(ref mon) = cfg.meeting_online_binding {
-            if macos_matches_binding(keycode, flags, mon) {
-                if !shared.meeting_online_held.swap(true, Ordering::SeqCst) {
-                    record_and_send_action(shared, HotkeyAction::MeetingOnlineToggle);
-                }
-                if !is_modifier_keycode(keycode) {
-                    return consume_or_pass(event, listen_only);
-                }
-            }
-        }
-    }
-
     event
 }
 
@@ -1675,6 +1778,9 @@ unsafe extern "C" fn health_timer_callback(_timer: *mut c_void, _info: *mut c_vo
         TapHealthAction::Keep => {}
         TapHealthAction::ReenableInPlace => {
             CGEventTapEnable(tap, true);
+            if let Some(shared) = HOOK_STATE.get() {
+                shared.reset_held_keys();
+            }
             let now_valid = CFMachPortIsValid(tap) != 0;
             let now_enabled = now_valid && CGEventTapIsEnabled(tap) != 0;
             MACH_PORT_VALID.store(now_valid, Ordering::SeqCst);
@@ -1723,8 +1829,9 @@ pub fn start_hotkey_hook(
         hold_held: AtomicBool::new(false),
         toggle_key_held: AtomicBool::new(false),
         review_held: AtomicBool::new(false),
-        meeting_offline_held: AtomicBool::new(false),
-        meeting_online_held: AtomicBool::new(false),
+        meeting_offline_held_ms: AtomicU64::new(0),
+        meeting_online_held_ms: AtomicU64::new(0),
+        meeting_pause_held_ms: AtomicU64::new(0),
         tap_port: AtomicPtr::new(ptr::null_mut()),
     });
 

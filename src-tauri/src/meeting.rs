@@ -1,9 +1,9 @@
 use crate::asr::StreamingAsrEngine;
 use crate::domain::{DownloadMirror, MeetingMode, MeetingRecord, MeetingUtterance, RecordScope};
 use crate::infra::audio_capture::{
-    AudioCapture, CaptureSource, TARGET_SAMPLE_RATE as SAMPLE_RATE_16K,
+    parse_wav_bytes_16k_f32, AudioCapture, CaptureSource, TARGET_SAMPLE_RATE as SAMPLE_RATE_16K,
 };
-pub use crate::infra::audio_capture::{StreamingWavWriter, read_wav_16k_f32};
+pub use crate::infra::audio_capture::{read_wav_16k_f32, StreamingWavWriter};
 use crate::infra::assets::{AssetManager, MirrorConfig};
 use crate::infra::paths::resolve_workspace_or_exe_path;
 use crate::llm;
@@ -16,7 +16,7 @@ use sherpa_onnx::{
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,7 +38,8 @@ pub struct MeetingRecorderHandle {
     session_id: String,
     mic_wav: PathBuf,
     sys_wav: Option<PathBuf>,
-    started_at: Instant,
+    paused: Arc<AtomicBool>,
+    active_elapsed_ms: Arc<AtomicU64>,
     mic_capture: Option<AudioCapture>,
     mic_writer: Arc<Mutex<StreamingWavWriter>>,
     sys_capture: Option<AudioCapture>,
@@ -62,17 +63,66 @@ fn spawn_wav_capture(
     wav_path: &Path,
     source: CaptureSource,
     preview_tx: Option<Arc<Mutex<Option<mpsc::SyncSender<Vec<f32>>>>>>,
+    paused: Arc<AtomicBool>,
+    active_elapsed_ms: Arc<AtomicU64>,
 ) -> Result<(AudioCapture, Arc<Mutex<StreamingWavWriter>>), String> {
     let wav_writer = Arc::new(Mutex::new(StreamingWavWriter::create(wav_path)?));
     let writer_ref = Arc::clone(&wav_writer);
-    let mut last_tick_sec = 0_u64;
+    let is_loopback = matches!(source, CaptureSource::SystemLoopback);
+    let paused_for_samples = Arc::clone(&paused);
+    let last_loopback_state: Arc<Mutex<(Option<Instant>, bool)>> =
+        Arc::new(Mutex::new((None, false)));
+    let poll_state: Arc<Mutex<(Instant, u64)>> =
+        Arc::new(Mutex::new((Instant::now(), u64::MAX)));
 
     let capture = AudioCapture::spawn(
         source,
         Duration::from_millis(120),
         Duration::from_secs(4),
         move |mono_16k| {
+            let is_paused = paused_for_samples.load(Ordering::Relaxed);
+            if is_paused {
+                if is_loopback {
+                    if let Ok(mut guard) = last_loopback_state.lock() {
+                        *guard = (None, true);
+                    }
+                }
+                return;
+            }
             if let Ok(mut w) = writer_ref.lock() {
+                if is_loopback {
+                    if let Ok(mut guard) = last_loopback_state.lock() {
+                        let now = Instant::now();
+                        let (prev_at, was_paused) = *guard;
+                        if !was_paused {
+                            if let Some(prev) = prev_at {
+                                let gap = now.saturating_duration_since(prev);
+                                // WASAPI loopback delivers zero callbacks during output silence;
+                                // pad silence gaps > 160ms in bounded chunks up to 600s so sys.wav
+                                // stays time-aligned with mic.wav across 10-30 min meetings.
+                                if gap > Duration::from_millis(160) {
+                                    let expected_samples =
+                                        ((gap.as_secs_f64().min(600.0)) * SAMPLE_RATE_16K as f64)
+                                            .round() as usize;
+                                    let mut remaining_pad =
+                                        expected_samples.saturating_sub(mono_16k.len());
+                                    if remaining_pad > 0 {
+                                        let chunk_cap = (SAMPLE_RATE_16K as usize * 10).min(remaining_pad);
+                                        let zeros = vec![0.0_f32; chunk_cap];
+                                        while remaining_pad > 0 {
+                                            let take = remaining_pad.min(zeros.len());
+                                            if w.write_f32_samples(&zeros[..take]).is_err() {
+                                                break;
+                                            }
+                                            remaining_pad -= take;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        *guard = (Some(now), false);
+                    }
+                }
                 let _ = w.write_f32_samples(&mono_16k);
             }
             if let Some(ref preview_shared) = preview_tx {
@@ -83,12 +133,24 @@ fn spawn_wav_capture(
                 }
             }
         },
-        move |level, elapsed_dur| {
-            if let Some(ref app_handle) = app {
-                let _ = app_handle.emit("audio-level", level);
-                let elapsed = elapsed_dur.as_secs();
-                if elapsed != last_tick_sec {
-                    last_tick_sec = elapsed;
+        move |level, _elapsed_dur| {
+            let Some(ref app_handle) = app else {
+                return;
+            };
+            let now = Instant::now();
+            let is_paused = paused.load(Ordering::Relaxed);
+            if let Ok(mut st) = poll_state.lock() {
+                let dt_ms = now.saturating_duration_since(st.0).as_millis() as u64;
+                st.0 = now;
+                let total_ms = if !is_paused {
+                    active_elapsed_ms.fetch_add(dt_ms, Ordering::Relaxed) + dt_ms
+                } else {
+                    active_elapsed_ms.load(Ordering::Relaxed)
+                };
+                let _ = app_handle.emit("audio-level", if is_paused { 0.0_f32 } else { level });
+                let elapsed = total_ms / 1000;
+                if elapsed != st.1 {
+                    st.1 = elapsed;
                     let _ = app_handle
                         .emit("meeting-tick", MeetingTickPayload { elapsed_sec: elapsed });
                 }
@@ -132,8 +194,8 @@ impl MeetingRecorderHandle {
                             && txt != last_emitted
                             && last_emit_at.elapsed() >= Duration::from_millis(220)
                         {
-                            last_emitted = txt.clone();
                             last_emit_at = Instant::now();
+                            last_emitted = txt.clone();
                             let _ = app_preview.emit(
                                 "meeting-preview",
                                 MeetingPreviewPayload { preview: txt },
@@ -147,6 +209,8 @@ impl MeetingRecorderHandle {
             (None, None)
         };
         let preview_tx_shared = Arc::new(Mutex::new(preview_tx));
+        let paused = Arc::new(AtomicBool::new(false));
+        let active_elapsed_ms = Arc::new(AtomicU64::new(0));
 
         let mic_wav = session_dir.join("mic.wav");
         let (mic_capture, mic_writer) = spawn_wav_capture(
@@ -156,11 +220,20 @@ impl MeetingRecorderHandle {
                 preferred: preferred_mic,
             },
             Some(Arc::clone(&preview_tx_shared)),
+            Arc::clone(&paused),
+            Arc::clone(&active_elapsed_ms),
         )?;
 
         let (sys_wav, sys_capture, sys_writer) = if mode == MeetingMode::OnlineDual {
             let sys_path = session_dir.join("sys.wav");
-            match spawn_wav_capture(None, &sys_path, CaptureSource::SystemLoopback, None) {
+            match spawn_wav_capture(
+                None,
+                &sys_path,
+                CaptureSource::SystemLoopback,
+                None,
+                Arc::clone(&paused),
+                Arc::clone(&active_elapsed_ms),
+            ) {
                 Ok((cap, writer)) => (Some(sys_path), Some(cap), Some(writer)),
                 Err(e) => {
                     if let Ok(mut guard) = preview_tx_shared.lock() {
@@ -185,7 +258,8 @@ impl MeetingRecorderHandle {
             session_id,
             mic_wav,
             sys_wav,
-            started_at: Instant::now(),
+            paused,
+            active_elapsed_ms,
             mic_capture: Some(mic_capture),
             mic_writer,
             sys_capture,
@@ -193,6 +267,19 @@ impl MeetingRecorderHandle {
             preview_tx: preview_tx_shared,
             preview_join,
         })
+    }
+
+    pub fn set_paused(&self, paused: bool) -> bool {
+        self.paused.swap(paused, Ordering::SeqCst);
+        paused
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn active_elapsed_sec(&self) -> u64 {
+        (self.active_elapsed_ms.load(Ordering::Relaxed) / 1000).max(1)
     }
 
     pub fn stop(mut self) -> MeetingStopInfo {
@@ -216,7 +303,7 @@ impl MeetingRecorderHandle {
         if let Some(pjh) = self.preview_join.take() {
             let _ = pjh.join();
         }
-        let duration_sec = self.started_at.elapsed().as_secs().max(1);
+        let duration_sec = self.active_elapsed_sec();
         MeetingStopInfo {
             mode: self.mode,
             session_id: self.session_id,
@@ -292,6 +379,26 @@ where
         return Ok(Vec::new());
     }
 
+    // Long meetings (10-30+ minutes) can stall or OOM single-pass pyannote clustering;
+    // process in 240s windows with panic containment so every window completes reliably.
+    const DIAR_WINDOW_SAMPLES: usize = SAMPLE_RATE_16K as usize * 240;
+    const DIAR_LONG_THRESHOLD: usize = SAMPLE_RATE_16K as usize * 300;
+    let window_ranges: Vec<(usize, usize)> = if samples.len() > DIAR_LONG_THRESHOLD {
+        let mut ranges = Vec::new();
+        let mut start = 0_usize;
+        while start < samples.len() {
+            let mut end = (start + DIAR_WINDOW_SAMPLES).min(samples.len());
+            if samples.len().saturating_sub(end) < SAMPLE_RATE_16K as usize * 30 {
+                end = samples.len();
+            }
+            ranges.push((start, end));
+            start = end;
+        }
+        ranges
+    } else {
+        vec![(0, samples.len())]
+    };
+
     let mut cfg = OfflineSpeakerDiarizationConfig::default();
     cfg.segmentation.pyannote.model = Some(seg_model.to_string_lossy().into_owned());
     cfg.segmentation.num_threads = 2;
@@ -304,29 +411,55 @@ where
 
     let diar = OfflineSpeakerDiarization::create(&cfg)
         .ok_or_else(|| "初始化离线声纹聚类引擎失败，请检查模型文件".to_string())?;
-    let res = diar
-        .process_with_callback(samples, |done, total| {
-            if total > 0 {
-                on_progress((done as f64 / total as f64).clamp(0.0, 1.0));
-            }
-        })
-        .ok_or_else(|| "离线声纹分离计算返回空结果".to_string())?;
 
-    let mut speaker_remap: HashMap<i32, usize> = HashMap::new();
-    let mut turns = Vec::new();
-    for seg in res.sort_by_start_time() {
-        let next_idx = speaker_remap.len();
-        let mapped_idx = *speaker_remap.entry(seg.speaker).or_insert(next_idx);
-        turns.push(RawSpeakerTurn {
-            start_sec: (seg.start as f64).max(0.0),
-            end_sec: (seg.end as f64).max(seg.start as f64),
-            speaker_id: format!("{id_prefix}_{mapped_idx}"),
-            speaker_label: format_default_speaker_label(mapped_idx, use_letters, label_prefix),
-        });
+    let mut all_turns = Vec::new();
+    let total_samples = samples.len().max(1) as f64;
+    for (win_start, win_end) in window_ranges {
+        let slice = &samples[win_start..win_end];
+        let win_peak = slice.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        if slice.len() < SAMPLE_RATE_16K as usize || win_peak <= 0.005 {
+            on_progress((win_end as f64 / total_samples).clamp(0.0, 1.0));
+            continue;
+        }
+
+        let offset_sec = win_start as f64 / SAMPLE_RATE_16K as f64;
+        let win_span = (win_end - win_start) as f64;
+        let diar_ref = &diar;
+        let progress_cell = std::cell::RefCell::new(&mut on_progress);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            diar_ref.process_with_callback(slice, |done, total| {
+                if total > 0 {
+                    let frac = (win_start as f64 + (done as f64 / total as f64) * win_span)
+                        / total_samples;
+                    if let Ok(mut cb) = progress_cell.try_borrow_mut() {
+                        cb(frac.clamp(0.0, 1.0));
+                    }
+                }
+            })
+        }))
+        .map_err(|_| "声纹分离推理异常中断，将切换为安全分段转写".to_string())?;
+
+        let Some(segs) = res else {
+            continue;
+        };
+        let mut speaker_remap: HashMap<i32, usize> = HashMap::new();
+        for seg in segs.sort_by_start_time() {
+            let next_idx = speaker_remap.len();
+            let mapped_idx = *speaker_remap.entry(seg.speaker).or_insert(next_idx);
+            let s_abs = offset_sec + (seg.start as f64).max(0.0);
+            let e_abs = offset_sec + (seg.end as f64).max(seg.start as f64);
+            all_turns.push(RawSpeakerTurn {
+                start_sec: s_abs,
+                end_sec: e_abs,
+                speaker_id: format!("{id_prefix}_{mapped_idx}"),
+                speaker_label: format_default_speaker_label(mapped_idx, use_letters, label_prefix),
+            });
+        }
+        on_progress((win_end as f64 / total_samples).clamp(0.0, 1.0));
     }
 
-    if turns.is_empty() {
-        turns.push(RawSpeakerTurn {
+    if all_turns.is_empty() {
+        all_turns.push(RawSpeakerTurn {
             start_sec: 0.0,
             end_sec: samples.len() as f64 / SAMPLE_RATE_16K as f64,
             speaker_id: format!("{id_prefix}_0"),
@@ -334,7 +467,70 @@ where
         });
     }
 
-    Ok(turns)
+    Ok(all_turns)
+}
+
+pub fn segment_fallback_turns(
+    samples: &[f32],
+    vad_path: Option<&str>,
+    id_prefix: &str,
+    label: &str,
+) -> Vec<RawSpeakerTurn> {
+    let mut turns = segment_mic_turns(samples, vad_path);
+    for t in &mut turns {
+        t.speaker_id = format!("{id_prefix}_0");
+        t.speaker_label = label.to_string();
+    }
+    turns
+}
+
+pub fn build_recoverable_draft_record(
+    id: &str,
+    mode: MeetingMode,
+    created_at: &str,
+    duration_sec: u64,
+    summary_markdown: &str,
+) -> MeetingRecord {
+    let prefix = match mode {
+        MeetingMode::OfflineMic => "线下会议",
+        MeetingMode::OnlineDual => "线上会议",
+    };
+    MeetingRecord {
+        id: id.to_string(),
+        title: format!("{prefix} {created_at}（整理中）"),
+        mode,
+        created_at: created_at.to_string(),
+        duration_sec: duration_sec.max(1),
+        speaker_count: 0,
+        utterances: Vec::new(),
+        summary_markdown: summary_markdown.to_string(),
+        markdown_path: String::new(),
+    }
+}
+
+pub fn read_meeting_audio_samples(
+    meetings_dir: &Path,
+    scope: RecordScope,
+    logs_dir: &Path,
+    vault: &crate::vault::VaultManager,
+    id: &str,
+    stem: &str,
+) -> Result<Option<Vec<f32>>, String> {
+    let id = validate_meeting_id(id)?;
+    vault.require_unlocked(logs_dir)?;
+    let Some(dir) = resolve_existing_meeting_dir(meetings_dir, scope, id) else {
+        return Ok(None);
+    };
+    let enc_path = dir.join(format!("{stem}.shionwav"));
+    if enc_path.is_file() {
+        let wav_bytes = vault.decrypt_audio_file(logs_dir, &enc_path)?;
+        return Ok(Some(parse_wav_bytes_16k_f32(&wav_bytes, &enc_path.display().to_string())?));
+    }
+    let plain_path = dir.join(format!("{stem}.wav"));
+    if plain_path.is_file() {
+        return Ok(Some(read_wav_16k_f32(&plain_path)?));
+    }
+    Ok(None)
 }
 
 pub fn segment_mic_turns(samples: &[f32], vad_path: Option<&str>) -> Vec<RawSpeakerTurn> {
@@ -583,9 +779,12 @@ where
         {
             Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
             Ok(_) => "大模型返回空纪要，请查看下方完整逐字稿或点击「重新生成纪要」。".to_string(),
-            Err(e) => format!(
-                "> 大模型未就绪或调用失败（{e}），已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
-            ),
+            Err(e) => {
+                let short_err = crate::domain::summarize_user_error(&e);
+                format!(
+                    "> {short_err}，已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                )
+            }
         };
     }
 
@@ -608,8 +807,9 @@ where
             }
             Ok(_) => {}
             Err(e) => {
+                let short_err = crate::domain::summarize_user_error(&e);
                 return format!(
-                    "> 大模型分块提炼失败（{e}），已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                    "> 分块提炼失败（{short_err}），已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
                 );
             }
         }
@@ -629,9 +829,12 @@ where
     {
         Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
         Ok(_) => combined_partials,
-        Err(e) => format!(
-            "> 分段要点已生成，但最终汇总失败（{e}）。\n\n{combined_partials}"
-        ),
+        Err(e) => {
+            let short_err = crate::domain::summarize_user_error(&e);
+            format!(
+                "> 分段要点已生成，但最终汇总失败（{short_err}）。\n\n{combined_partials}"
+            )
+        }
     }
 }
 
@@ -667,6 +870,39 @@ fn validate_meeting_id(id: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+fn has_meeting_audio_file(dir: &Path) -> bool {
+    dir.join("mic.wav").is_file() || dir.join("mic.shionwav").is_file()
+}
+
+fn build_orphan_recovery_record(dir: &Path) -> Option<MeetingRecord> {
+    if !has_meeting_audio_file(dir) {
+        return None;
+    }
+    let id = dir.file_name().and_then(|s| s.to_str())?.to_string();
+    let has_sys = dir.join("sys.wav").is_file() || dir.join("sys.shionwav").is_file();
+    let mode = if has_sys {
+        MeetingMode::OnlineDual
+    } else {
+        MeetingMode::OfflineMic
+    };
+    let mic_bytes = fs::metadata(dir.join("mic.shionwav"))
+        .or_else(|_| fs::metadata(dir.join("mic.wav")))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let est_sec = (mic_bytes / (SAMPLE_RATE_16K as u64 * 2)).max(1);
+    Some(MeetingRecord {
+        id: id.clone(),
+        title: format!("待恢复转写会议 {id}"),
+        mode,
+        created_at: id,
+        duration_sec: est_sec,
+        speaker_count: 0,
+        utterances: Vec::new(),
+        summary_markdown: "> 检测到已保存的会议录音文件，尚未完成整理。点击右上角「重新生成纪要」即可从本地录音恢复完整逐字稿与纪要。".to_string(),
+        markdown_path: String::new(),
+    })
+}
+
 fn resolve_existing_meeting_dir(
     meetings_dir: &Path,
     scope: RecordScope,
@@ -678,7 +914,11 @@ fn resolve_existing_meeting_dir(
     }
     if scope == RecordScope::Local {
         let legacy = meetings_dir.join(id);
-        if legacy.is_dir() && (legacy.join("record.shionmeet").is_file() || legacy.join("record.json").is_file()) {
+        if legacy.is_dir()
+            && (legacy.join("record.shionmeet").is_file()
+                || legacy.join("record.json").is_file()
+                || has_meeting_audio_file(&legacy))
+        {
             return Some(legacy);
         }
     }
@@ -910,9 +1150,13 @@ fn load_meeting_from_dir(
             .map_err(|e| format!("解析加密会议记录失败: {e}"));
     }
     let json_path = dir.join("record.json");
-    let content = fs::read_to_string(&json_path)
-        .map_err(|e| format!("读取会议记录失败 ({}): {e}", json_path.display()))?;
-    serde_json::from_str(&content).map_err(|e| format!("解析会议记录失败: {e}"))
+    if json_path.is_file() {
+        let content = fs::read_to_string(&json_path)
+            .map_err(|e| format!("读取会议记录失败 ({}): {e}", json_path.display()))?;
+        return serde_json::from_str(&content).map_err(|e| format!("解析会议记录失败: {e}"));
+    }
+    build_orphan_recovery_record(dir)
+        .ok_or_else(|| format!("读取会议记录失败 ({}): 缺少记录与音频", json_path.display()))
 }
 
 pub fn load_meeting_record_vault(
@@ -949,7 +1193,10 @@ fn collect_meeting_summaries_from_dir(
                 continue;
             }
         }
-        if !p.join("record.shionmeet").is_file() && !p.join("record.json").is_file() {
+        if !p.join("record.shionmeet").is_file()
+            && !p.join("record.json").is_file()
+            && !has_meeting_audio_file(&p)
+        {
             continue;
         }
         if let Ok(rec) = load_meeting_from_dir(&p, logs_dir, vault) {
@@ -1434,6 +1681,62 @@ mod tests {
                 .unwrap(),
             legacy_mic_bytes
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recoverable_draft_and_orphan_fallback_prevent_meeting_loss() {
+        let base = temp_dir("orphan_recovery");
+        let logs_dir = base.join("logs");
+        let meetings_dir = base.join("meetings");
+        fs::create_dir_all(&logs_dir).unwrap();
+        fs::create_dir_all(&meetings_dir).unwrap();
+
+        let id = "20261216_030000";
+        let orphan_dir = scoped_meetings_dir(&meetings_dir, RecordScope::Local).join(id);
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let samples = vec![0.15_f32; SAMPLE_RATE_16K as usize * 2];
+        let mut w = StreamingWavWriter::create(&orphan_dir.join("mic.wav")).unwrap();
+        w.write_f32_samples(&samples).unwrap();
+        w.finalize().unwrap();
+
+        let mgr = crate::vault::VaultManager::new();
+        let listed =
+            list_meeting_records_vault(&meetings_dir, RecordScope::Local, &logs_dir, &mgr).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+
+        let loaded =
+            load_meeting_record_vault(&meetings_dir, RecordScope::Local, &logs_dir, &mgr, id)
+                .unwrap();
+        assert!(loaded.utterances.is_empty());
+
+        let audio = read_meeting_audio_samples(
+            &meetings_dir,
+            RecordScope::Local,
+            &logs_dir,
+            &mgr,
+            id,
+            "mic",
+        )
+        .unwrap()
+        .expect("recoverable audio bytes");
+        assert_eq!(audio.len(), samples.len());
+
+        let mut draft = build_recoverable_draft_record(
+            id,
+            MeetingMode::OfflineMic,
+            "2026-12-16 03:00",
+            120,
+            "> stage 1",
+        );
+        save_meeting_record_vault(&meetings_dir, RecordScope::Local, &logs_dir, &mut draft)
+            .unwrap();
+        let loaded_draft =
+            load_meeting_record_vault(&meetings_dir, RecordScope::Local, &logs_dir, &mgr, id)
+                .unwrap();
+        assert_eq!(loaded_draft.duration_sec, 120);
 
         let _ = fs::remove_dir_all(&base);
     }

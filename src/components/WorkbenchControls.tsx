@@ -19,7 +19,13 @@ export type NavTab =
   | "prompts"
   | "appearance";
 export type PromptScenarioKey = keyof SystemPromptConfig;
-export type RecordTarget = "toggle" | "hold" | "review" | "meeting_offline" | "meeting_online";
+export type RecordTarget =
+  | "toggle"
+  | "hold"
+  | "review"
+  | "meeting_offline"
+  | "meeting_online"
+  | "meeting_pause";
 export type AppearancePreviewStage = "listen" | "record" | "polish" | "done" | "privacy";
 
 export const APPEARANCE_PREVIEW_SEQUENCES: Record<

@@ -60,6 +60,7 @@ export type MeetingMode = "offline_mic" | "online_dual";
 export type MeetingStatus =
   | "idle"
   | "recording"
+  | "paused"
   | "downloading_models"
   | "diarizing"
   | "transcribing"
@@ -141,6 +142,7 @@ export interface AppConfig {
   meeting_hotkeys_enabled: boolean;
   meeting_offline_hotkey: HotkeyBinding | null;
   meeting_online_hotkey: HotkeyBinding | null;
+  meeting_pause_hotkey?: HotkeyBinding | null;
   punctuation_style: PunctuationStyle;
   use_unicode_typing: boolean;
   inline_override_experimental: boolean;
@@ -231,6 +233,44 @@ export interface LlmHealthStatus {
   model: string;
 }
 
+export interface CloudUsagePricing {
+  input_per_m: number;
+  output_per_m: number;
+  currency: string;
+  is_custom: boolean;
+}
+
+export interface CloudModelUsageStats {
+  provider: string;
+  model: string;
+  requests: number;
+  estimated_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_cny: number;
+}
+
+export interface CloudUsageBucket {
+  requests: number;
+  estimated_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_cny: number;
+}
+
+export interface CloudUsageSummary {
+  today_date: string;
+  today: CloudUsageBucket;
+  total: CloudUsageBucket;
+  by_model: CloudModelUsageStats[];
+  custom_input_per_m: number | null;
+  custom_output_per_m: number | null;
+  custom_currency: string;
+  active_pricing: CloudUsagePricing;
+}
+
 export interface AsrModelStatus {
   model_dir: string;
   ready: boolean;
@@ -307,6 +347,14 @@ export interface DriveInfo {
   total_gb: number;
 }
 
+export interface SystemAudioCaptureStatus {
+  ready: boolean;
+  platform_mode: string;
+  device_name: string | null;
+  can_auto_install: boolean;
+  guidance: string;
+}
+
 export interface SystemHardwareInfo {
   os: string;
   arch: string;
@@ -322,6 +370,7 @@ export interface SystemHardwareInfo {
   existing_models_dir: string | null;
   recommended_tier: LlmTier;
   recommended_backend: LlmBackend;
+  system_audio?: SystemAudioCaptureStatus;
 }
 
 export interface SetupRequest {
@@ -332,6 +381,7 @@ export interface SetupRequest {
   custom_mirror_base: string;
   engine_source?: EngineSource;
   cloud_api?: CloudApiConfig;
+  install_virtual_audio?: boolean;
 }
 
 export type SetupStepStatus = "pending" | "active" | "done" | "error";
@@ -544,4 +594,4 @@ export type OverlayTransientToast =
   | { kind: "copied_to_clipboard" }
   | { kind: "inserted_ok" }
   | { kind: "error"; message?: string }
-  | { kind: "preview" };
+  | { kind: "preview"; message?: string };

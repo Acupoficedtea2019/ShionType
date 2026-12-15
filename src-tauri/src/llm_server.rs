@@ -8,6 +8,7 @@ pub fn parse_port_from_url(base_url: &str) -> u16 {
     crate::infra::sidecar::parse_port_from_url(base_url, 18080)
 }
 
+#[allow(dead_code)]
 pub fn build_llama_server_args(
     model_path: &Path,
     port: u16,
@@ -15,6 +16,26 @@ pub fn build_llama_server_args(
     threads: usize,
     enable_speculative: bool,
     enable_advanced_kv: bool,
+) -> Vec<String> {
+    build_llama_server_args_with_options(
+        model_path,
+        port,
+        backend,
+        threads,
+        enable_speculative,
+        enable_advanced_kv,
+        true,
+    )
+}
+
+fn build_llama_server_args_with_options(
+    model_path: &Path,
+    port: u16,
+    backend: LlmBackend,
+    threads: usize,
+    enable_speculative: bool,
+    enable_advanced_kv: bool,
+    use_modern_reasoning: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-m".to_string(),
@@ -42,44 +63,43 @@ pub fn build_llama_server_args(
     args.extend([
         "-c".to_string(),
         if is_metal { "4096" } else { "8192" }.to_string(),
+        "--cache-prompt".to_string(),
     ]);
-    if !is_metal {
+    if use_modern_reasoning {
         args.extend([
+            "--reasoning".to_string(),
+            "off".to_string(),
+            "--reasoning-budget".to_string(),
+            "0".to_string(),
+        ]);
+    } else {
+        args.extend([
+            "--chat-template-kwargs".to_string(),
+            r#"{"enable_thinking":false}"#.to_string(),
+        ]);
+    }
+
+    if enable_advanced_kv {
+        args.extend([
+            "-np".to_string(),
+            "1".to_string(),
+            "-fa".to_string(),
+            "on".to_string(),
             "-ctk".to_string(),
             "q8_0".to_string(),
             "-ctv".to_string(),
             "q8_0".to_string(),
         ]);
     }
-    args.extend([
-        "--cache-prompt".to_string(),
-        "--chat-template-kwargs".to_string(),
-        r#"{"enable_thinking":false}"#.to_string(),
-    ]);
 
-    if enable_advanced_kv {
-        if is_metal {
-            args.extend(["-np".to_string(), "2".to_string()]);
-        } else {
-            args.extend([
-                "-np".to_string(),
-                "1".to_string(),
-                "-fa".to_string(),
-                "on".to_string(),
-                "--cache-reuse".to_string(),
-                "256".to_string(),
-            ]);
-        }
-    }
-
-    if enable_speculative && !is_metal {
+    if enable_speculative {
         args.extend([
             "--spec-type".to_string(),
             "ngram-simple".to_string(),
             "--spec-ngram-simple-size-n".to_string(),
-            "4".to_string(),
+            "2".to_string(),
             "--spec-ngram-simple-size-m".to_string(),
-            "16".to_string(),
+            "8".to_string(),
             "--spec-ngram-simple-min-hits".to_string(),
             "1".to_string(),
         ]);
@@ -166,27 +186,37 @@ pub fn spawn_llm_sidecar(
         .clamp(4, max_threads);
 
     let log_path = bin_dir.join("llama-server.log");
-    let profiles = [(true, true), (false, true), (false, false)];
+    let profiles = [
+        (true, true, true),
+        (false, true, true),
+        (false, false, true),
+        (false, false, false),
+    ];
     let fallback_patterns = vec![
         "--spec-".to_string(),
         "--cache-reuse".to_string(),
         "--flash-attn".to_string(),
+        "-fa".to_string(),
+        "--reasoning".to_string(),
+        "-ctk".to_string(),
+        "-ctv".to_string(),
     ];
 
     let specs: Vec<SidecarLaunchSpec> = profiles
         .iter()
         .map(
-            |&(enable_speculative, enable_advanced_kv)| SidecarLaunchSpec {
+            |&(enable_speculative, enable_advanced_kv, use_modern_reasoning)| SidecarLaunchSpec {
                 label: "llama-server".to_string(),
                 binary: binary_path.clone(),
                 working_dir: Some(bin_dir.clone()),
-                args: build_llama_server_args(
+                args: build_llama_server_args_with_options(
                     &model_path,
                     port,
                     backend,
                     threads,
                     enable_speculative,
                     enable_advanced_kv,
+                    use_modern_reasoning,
                 ),
                 log_path: log_path.clone(),
                 merge_stdout_to_log: false,
@@ -217,26 +247,43 @@ mod tests {
         let full = build_llama_server_args(model, 18080, LlmBackend::Cuda, 8, true, true);
         assert!(full.windows(2).any(|w| w == ["-np", "1"]));
         assert!(full.windows(2).any(|w| w == ["-fa", "on"]));
-        assert!(full.windows(2).any(|w| w == ["--cache-reuse", "256"]));
+        assert!(full.windows(2).any(|w| w == ["-ctk", "q8_0"]));
+        assert!(full.windows(2).any(|w| w == ["--reasoning", "off"]));
+        assert!(full.windows(2).any(|w| w == ["--reasoning-budget", "0"]));
+        assert!(!full.contains(&"--cache-reuse".to_string()));
         assert!(full.windows(2).any(|w| w == ["--spec-type", "ngram-simple"]));
         assert!(full
             .windows(2)
-            .any(|w| w == ["--spec-ngram-simple-size-n", "4"]));
+            .any(|w| w == ["--spec-ngram-simple-size-n", "2"]));
+        assert!(full
+            .windows(2)
+            .any(|w| w == ["--spec-ngram-simple-size-m", "8"]));
 
         let no_spec = build_llama_server_args(model, 18080, LlmBackend::Cpu, 6, false, true);
         assert!(no_spec.windows(2).any(|w| w == ["-np", "1"]));
         assert!(!no_spec.contains(&"--spec-type".to_string()));
         assert!(no_spec.windows(2).any(|w| w == ["-t", "6"]));
 
-        let compat = build_llama_server_args(model, 18080, LlmBackend::Metal, 8, false, false);
+        let compat = build_llama_server_args_with_options(
+            model,
+            18080,
+            LlmBackend::Metal,
+            8,
+            false,
+            false,
+            false,
+        );
         assert!(!compat.contains(&"-np".to_string()));
         assert!(!compat.contains(&"-fa".to_string()));
+        assert!(!compat.contains(&"--reasoning".to_string()));
+        assert!(compat.contains(&"--chat-template-kwargs".to_string()));
 
         let metal = build_llama_server_args(model, 18080, LlmBackend::Metal, 8, true, true);
         assert!(metal.windows(2).any(|w| w == ["-c", "4096"]));
-        assert!(metal.windows(2).any(|w| w == ["-np", "2"]));
-        assert!(!metal.contains(&"-ctk".to_string()));
+        assert!(metal.windows(2).any(|w| w == ["-np", "1"]));
+        assert!(metal.windows(2).any(|w| w == ["-fa", "on"]));
+        assert!(metal.windows(2).any(|w| w == ["-ctk", "q8_0"]));
         assert!(!metal.contains(&"--cache-reuse".to_string()));
-        assert!(!metal.contains(&"--spec-type".to_string()));
+        assert!(metal.windows(2).any(|w| w == ["--spec-type", "ngram-simple"]));
     }
 }

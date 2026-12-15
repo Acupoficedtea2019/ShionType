@@ -1,7 +1,9 @@
 use crate::asr;
 use crate::domain::{
     AppConfig, CloudApiConfig, DownloadMirror, EngineSource, LlmBackend, LlmTier,
+    SystemAudioCaptureStatus,
 };
+use crate::infra::audio_capture::probe_system_audio_capture;
 pub use crate::domain::specs::*;
 pub use crate::infra::assets::*;
 use crate::infra::paths::resolve_workspace_or_exe_path;
@@ -40,6 +42,7 @@ pub struct SystemHardwareInfo {
     pub existing_models_dir: Option<String>,
     pub recommended_tier: LlmTier,
     pub recommended_backend: LlmBackend,
+    pub system_audio: SystemAudioCaptureStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +56,8 @@ pub struct SetupRequest {
     pub engine_source: EngineSource,
     #[serde(default)]
     pub cloud_api: Option<CloudApiConfig>,
+    #[serde(default)]
+    pub install_virtual_audio: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,7 +360,7 @@ pub fn detect_system_hardware(current_models_root: &str) -> SystemHardwareInfo {
     let recommended_tier = if cfg!(target_os = "macos") {
         if total_ram_gb < 14.0 {
             LlmTier::Low2B
-        } else if total_ram_gb >= 32.0 {
+        } else if total_ram_gb >= 48.0 {
             LlmTier::High9B
         } else {
             LlmTier::Standard4B
@@ -420,6 +425,7 @@ pub fn detect_system_hardware(current_models_root: &str) -> SystemHardwareInfo {
         existing_models_dir,
         recommended_tier,
         recommended_backend,
+        system_audio: probe_system_audio_capture(),
     }
 }
 
@@ -460,7 +466,11 @@ mod tests {
 
     #[test]
     fn tier_specs_and_largest_drive_selection_work() {
-        assert_eq!(tier_spec(LlmTier::Low2B).filename, "Qwen3.5-2B-Q4_K_M.gguf");
+        assert_eq!(
+            tier_spec(LlmTier::Low2B).filename,
+            "qwen3-1.7b-lora-v2_1-dpo-q6_k.gguf"
+        );
+        assert_eq!(tier_spec(LlmTier::Low2B).size_mb, 1352);
         assert_eq!(tier_spec(LlmTier::Standard4B).size_mb, 2614);
         assert_eq!(tier_spec(LlmTier::High9B).filename, "Qwen3.5-9B-Q4_K_M.gguf");
 

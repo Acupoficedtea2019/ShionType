@@ -1,6 +1,7 @@
 mod asr;
 mod audio;
 mod bootstrap;
+mod cloud_usage;
 mod commands;
 mod domain;
 mod extensions;
@@ -58,6 +59,9 @@ pub fn run() {
             commands::engine::check_llm_health,
             commands::engine::detect_cloud_api_config,
             commands::engine::test_cloud_api_connection,
+            commands::engine::get_cloud_usage_summary,
+            commands::engine::reset_cloud_usage,
+            commands::engine::set_cloud_usage_rates,
             commands::system::get_default_system_prompts,
             commands::system::open_external_url,
             commands::engine::check_asr_status,
@@ -77,6 +81,8 @@ pub fn run() {
             commands::system::export_glossary_markdown,
             commands::system::refresh_weather_cache,
             commands::installer::detect_system_hardware,
+            commands::installer::check_system_audio_status,
+            commands::installer::install_virtual_audio_driver,
             commands::installer::start_setup_install,
             commands::installer::cancel_setup_install,
             commands::system::check_macos_permissions,
@@ -84,6 +90,7 @@ pub fn run() {
             commands::system::get_system_language,
             commands::meeting::start_meeting,
             commands::meeting::stop_meeting,
+            commands::meeting::toggle_pause_meeting,
             commands::meeting::get_meeting_state,
             commands::meeting::list_meeting_records,
             commands::meeting::load_meeting_record,

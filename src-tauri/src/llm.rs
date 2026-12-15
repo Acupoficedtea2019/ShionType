@@ -3,9 +3,35 @@ use crate::domain::{
     SystemPromptConfig, VoiceSnippet,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
+
+static LOCAL_HEALTH_CACHE_OK: AtomicBool = AtomicBool::new(false);
+static LOCAL_HEALTH_CACHE_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn mark_local_server_health(healthy: bool) {
+    LOCAL_HEALTH_CACHE_OK.store(healthy, Ordering::SeqCst);
+    LOCAL_HEALTH_CACHE_EPOCH_MS.store(crate::domain::epoch_ms_now(), Ordering::SeqCst);
+}
+
+pub fn is_local_server_healthy_cached(ttl_ms: u64) -> bool {
+    if !LOCAL_HEALTH_CACHE_OK.load(Ordering::Relaxed) {
+        return false;
+    }
+    let now = crate::domain::epoch_ms_now();
+    let ts = LOCAL_HEALTH_CACHE_EPOCH_MS.load(Ordering::Relaxed);
+    now.saturating_sub(ts) <= ttl_ms
+}
+
+pub fn compute_quick_polish_timeout_secs(is_cloud: bool, input_chars: usize) -> u64 {
+    if is_cloud {
+        (15 + input_chars / 30).clamp(15, 35) as u64
+    } else {
+        (10 + input_chars / 20).clamp(12, 28) as u64
+    }
+}
 
 fn is_loopback_url(url: &str) -> bool {
     let trimmed = url.trim();
@@ -116,6 +142,11 @@ struct ResponseFormat<'a> {
 }
 
 #[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
+}
+
+#[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage<'a>>,
@@ -128,6 +159,38 @@ struct ChatCompletionRequest<'a> {
     chat_template_kwargs: Option<ChatTemplateKwargs>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Deserialize, Default, Clone, Copy, Debug)]
+struct OpenAiUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct SseStreamChunk {
+    #[serde(default)]
+    choices: Vec<SseStreamChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
+}
+
+#[derive(Deserialize)]
+struct SseStreamChoice {
+    #[serde(default)]
+    delta: SseStreamDelta,
+}
+
+#[derive(Deserialize, Default)]
+struct SseStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -140,10 +203,20 @@ struct AnthropicMessagesRequest<'a> {
     messages: Vec<ChatMessage<'a>>,
 }
 
+#[derive(Deserialize, Default, Clone, Copy, Debug)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
 #[derive(Deserialize)]
 struct AnthropicMessagesResponse {
     #[serde(default)]
     content: Vec<AnthropicContentBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
 }
 
 #[derive(Deserialize)]
@@ -365,6 +438,22 @@ pub fn resolve_active_endpoint(cfg: &AppConfig) -> LlmEndpoint {
     resolve_local_endpoint(cfg)
 }
 
+pub const QWEN3_DICTATION_POLISH_SYSTEM_PROMPT: &str = "你是语音输入文字整理器。把用户的语音转写原文整理为通顺书面语：删口头禅、重复和改口前的内容，补全标点，保留原意和英文术语。若开头提供<glossary> 词表，按词表修正对应术语，不输出标签。只输出整理后的文字，不要回答问题。";
+
+pub fn is_dictation_polish_specialized_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("dictation-polish") || lower.contains("qwen3-1.7b-lora")
+}
+
+fn format_dictation_polish_user_message(hotwords: &[String], raw_text: &str) -> String {
+    let terms = crate::hotwords::extract_canonical_hotwords(hotwords);
+    if terms.is_empty() {
+        raw_text.to_string()
+    } else {
+        format!("<glossary>\n{}\n</glossary>\n{raw_text}", terms.join("\n"))
+    }
+}
+
 pub fn scoped_hotwords<'a>(cfg: &'a AppConfig, for_cloud: bool) -> &'a [String] {
     if for_cloud && !cfg.cloud_hotwords_authorized {
         &[]
@@ -373,20 +462,29 @@ pub fn scoped_hotwords<'a>(cfg: &'a AppConfig, for_cloud: bool) -> &'a [String] 
     }
 }
 
+pub const UNIFIED_DICTATION_PROMPT: &str = "你是用户的随口语音文本整理助手。请对 <input> 中的语音转写原文进行忠实清理与润色（<app>/<context>/<memory>/<hotwords>/<protected_facts> 仅作场景与用词参考，禁止输出任何标签）：\n\
+1. 必须忠于原意、原表达与原语气：完整保留说话人表达的意思、句式与日常口语风格；严禁浓缩删减成摘要，严禁擅自改写成会议纪要、公文汇报或文艺剧场文本，严禁自加标题。\n\
+2. 务必彻底清除所有口语赘词与结巴重复：无条件删除“呃/额/嗯/啊/哦/哎/就是说/然后呢/怎么说呢”以及非条件句中的垫词“的话”、重复停顿词（如“目前，目前的”、“但但是”、“这里这里”、“多少多少”）；只保留实际指代词（如“这个方案”“那个文件”）和真实条件句“如果……的话”。\n\
+3. 强制数字与日期规格转阿拉伯数字：年份、日期、时间、版本、模型规格、数量、金额、百分比与计数全部转为阿拉伯数字（例如“二零二六年十二月十六日”→“2026年12月16日”、“四 B/九 B”→“4B/9B”、“六位”→“6位”、“三种”→“3种”、“二阶段”→“2阶段”、“百分之八十五”→“85%”）；泛指量词“一”（如“一朵云/一圈阴影/一个按钮/一下/一起/一定”）和成语（如“三分天下”）保持汉字。\n\
+4. 仅在明确逐条陈述时分点：只有当说话人明确用“第一点/第二点/第三点”“第一/第二/第三”或“一、二、三”逐条陈述时才换行编号（1. ...\\n2. ...）；普通表达保持自然连贯。\n\
+5. 仅输出最终整理文本，不加引号、标签或任何解释。\n\n\
+示例1：\n\
+<input>呃，这个，那个我们计划在二零二六年十二月十六日把二阶段四 B 模型和百分之八十五的测试全部跑完，大概能省多少多少时间。</input>\n\
+输出：我们计划在2026年12月16日把2阶段4B模型和85%的测试全部跑完，大概能省多少时间。\n\n\
+示例2：\n\
+<input>第二点的话，我觉得如果是使用云端大模型的话，应该加入一个呃，token 计数，但但是这里这里不要放红、黄、绿三种大字。</input>\n\
+输出：第二点，我觉得如果是使用云端大模型的话，应该加入一个 token 计数，但是这里不要放红、黄、绿3种大字。\n\n\
+示例3：\n\
+<input>嗯有六位密码，第一点先修一下热键，第二点去掉那个笔记本，第三点重新测试一遍。</input>\n\
+输出：有6位密码：\n\
+1. 先修一下热键。\n\
+2. 去掉那个笔记本。\n\
+3. 重新测试一遍。";
+
 pub fn default_system_prompts() -> SystemPromptConfig {
     SystemPromptConfig {
-        quick_clean: "你是语音转写纠错与润色助手。整理 <input>（如有 <app>/<context> 仅作场景与语境参考，禁止复述输出）：\n\
-1. 纠偏同音错字与常见英文词，清除句首/句中孤立口水词（嗯/啊/呃/那个/这个吧）及结巴叠字，保留完整原意与语气；\n\
-2. 版本号/时间/数量/百分比/分点序号转阿拉伯数字，保留成语与固定词汉字数字（如三分天下/一定/一般）；\n\
-3. 真实分点（第一/第二/首先/其次）输出换行编号（1. ...\\n2. ...），仅举例不拆行；\n\
-4. 仅输出最终文本，不输出标签或解释。\n\
-可用变量：{{hotwords}} {{punctuation_rule}}".to_string(),
-        longform: "你是专业中文文本校对编辑与书面表达助手。请对长段语音转写文本进行精细校对：\n\
-1) 清除口语赘词与重复断句，理顺语序；\n\
-2) 按语义自然分段并修正专业术语、阿拉伯数字与同音错字；\n\
-3) 完整保留原话所有核心信息与细节，不删减重要事实；\n\
-4) 仅输出校对后的正文。\n\
-可用变量：{{hotwords}}".to_string(),
+        quick_clean: UNIFIED_DICTATION_PROMPT.to_string(),
+        longform: String::new(),
         meeting_minutes: "你是专业的中文会议纪要专家。请根据带声纹标注的会议逐字稿（或分段要点汇总），整理出一份结构清晰、可直接发送或归档的 Markdown 会议纪要。\n\
 要求：\n\
 1) 纠偏语音识别错别字，保留阿拉伯数字、时间、百分比和专有名词；\n\
@@ -396,6 +494,41 @@ pub fn default_system_prompts() -> SystemPromptConfig {
         history_projects: "你是用户的个人工作复盘助手。请严格基于用户当天带有 [HH:MM:SS] 时间戳的语音转换流水，提炼用户这一天推进了哪些项目或具体事项，同时自动过滤闲聊、算式/天气口令及测试语等无业务产出内容归入“日常零碎（misc_items）”。\n\
 严禁脑补或编造原文不存在的事项与时间点。".to_string(),
     }
+}
+
+fn is_legacy_or_default_quick_prompt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed == UNIFIED_DICTATION_PROMPT.trim()
+        || trimmed.contains("可用变量：{{hotwords}}")
+        || trimmed.starts_with("你是语音转写纠错与润色助手。整理 <input>")
+        || trimmed.starts_with("你是用户的随口语音文本整理助手。请对 <input>")
+}
+
+fn select_relevant_hotwords(raw_text: &str, hotwords: &[String], max_count: usize) -> Vec<String> {
+    let canonical = crate::hotwords::extract_canonical_hotwords(hotwords);
+    if canonical.len() <= max_count {
+        return canonical;
+    }
+    let lower_text = raw_text.to_ascii_lowercase();
+    let mut matched = Vec::new();
+    let mut rest = Vec::new();
+    for term in canonical {
+        let t_lower = term.to_ascii_lowercase();
+        if raw_text.contains(&term) || (!t_lower.is_empty() && lower_text.contains(&t_lower)) {
+            matched.push(term);
+        } else {
+            rest.push(term);
+        }
+    }
+    let mut out = Vec::with_capacity(max_count);
+    for t in matched.into_iter().chain(rest) {
+        if out.len() >= max_count {
+            break;
+        }
+        out.push(t);
+    }
+    out
 }
 
 pub fn compose_system_prompt(
@@ -453,6 +586,8 @@ pub fn is_standard_openai_endpoint(base_url: &str, model: &str) -> bool {
 #[derive(Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChoiceItem>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
 }
 
 #[derive(Deserialize)]
@@ -467,75 +602,21 @@ struct ResponseMessage {
 
 pub fn template_label(template: PolishTemplate) -> &'static str {
     match template {
-        PolishTemplate::Auto => "自动",
-        PolishTemplate::QuickClean => "极速顺句",
+        PolishTemplate::Auto | PolishTemplate::QuickClean => "语音整理",
         PolishTemplate::DetailedProofread => "精细校对",
         PolishTemplate::MeetingMinutes => "结构化纪要",
         PolishTemplate::FormalReport => "邮件汇报",
     }
 }
 
-/// Automatically selects the concrete polishing strategy when `PolishTemplate::Auto` is active.
+/// Unified dictation pipeline: always route live dictation through the single unified
+/// `QuickClean` prompt so short and long utterances follow consistent formatting without
+/// misclassifying casual speech into meeting minutes or theatrical prose.
 pub fn resolve_effective_template(
-    selected: PolishTemplate,
-    raw_text: &str,
-    app_context: Option<&str>,
+    _selected: PolishTemplate,
+    _raw_text: &str,
+    _app_context: Option<&str>,
 ) -> PolishTemplate {
-    if selected != PolishTemplate::Auto {
-        return selected;
-    }
-    let text = raw_text.trim();
-    let chars = text.chars().count();
-    let app_lower = app_context.unwrap_or("").to_ascii_lowercase();
-
-    let is_mail_app = app_lower.contains("outlook")
-        || app_lower.contains("thunderbird")
-        || app_lower.contains("foxmail")
-        || app_lower.contains("mail")
-        || app_lower.contains("gmail");
-    let has_email_cue = [
-        "发封邮件",
-        "写封邮件",
-        "邮件汇报",
-        "工作汇报",
-        "周报",
-        "月报",
-        "抄送",
-        "敬上",
-        "此致",
-        "顺颂",
-    ]
-    .iter()
-    .any(|k| text.contains(k))
-        || (is_mail_app && chars >= 30);
-
-    if has_email_cue && chars >= 24 {
-        return PolishTemplate::FormalReport;
-    }
-
-    let has_minutes_cue = [
-        "会议纪要",
-        "纪要",
-        "待办事项",
-        "行动项",
-        "讨论结果",
-        "主要议题",
-        "核心结论",
-        "总结一下",
-    ]
-    .iter()
-    .any(|k| text.contains(k));
-    let has_multi_points = (text.contains("第一") && text.contains("第二"))
-        || (text.contains("首先") && text.contains("其次"));
-
-    if (has_minutes_cue && chars >= 32) || (has_multi_points && chars >= 55) {
-        return PolishTemplate::MeetingMinutes;
-    }
-
-    if chars >= 80 {
-        return PolishTemplate::DetailedProofread;
-    }
-
     PolishTemplate::QuickClean
 }
 
@@ -548,73 +629,16 @@ pub fn punctuation_style_label(style: PunctuationStyle) -> &'static str {
     }
 }
 
-pub fn build_quick_system_prompt(style: PunctuationStyle, hotwords: &[String]) -> String {
-    let base = match style {
-        PunctuationStyle::Smart | PunctuationStyle::RawNoPunct => {
-            "你是语音转写纠错与润色助手。整理 <input>（如有 <app>/<context> 仅作场景与语境参考，禁止复述输出）：\n\
-1. 纠偏同音错字与常见英文技术词（如 Markdown/GitHub），清除口水词（嗯/啊/呃/那个/这个吧）及无意义叠字，保留完整语义与疑问；\n\
-2. 版本号(V0.2)/参数(3.5-4B)/时间/百分比/数量/编号转阿拉伯数字，保留成语与固定词汉字数字（三分天下/一般/一定）；\n\
-3. 真实分点（第一/第二/首先/其次）整理为换行编号列表（1. ...\\n2. ...）；仅举例保持单行；\n\
-4. 仅输出最终文本，不输出标签、引号或解释。\n\
-示例：在V零点二测试一二三实现三分天下 → 在 V0.2 测试 123 实现三分天下。"
-        }
-        PunctuationStyle::CasualNoPeriod => {
-            "你是聊天语音纠错助手。整理 <input>（如有 <app>/<context> 仅作场景与语境参考，禁止复述）：\n\
-1. 纠偏同音错字与英文词，清除句首口水词与叠字，保留完整语义与疑问；\n\
-2. 版本号/数量/时间/百分比转阿拉伯数字，保留成语汉字数字；\n\
-3. 保留必要逗号/问号/叹号，整段末尾不加句号“。”，保持自然聊天感；\n\
-4. 仅输出整理后文本。"
-        }
-        PunctuationStyle::CleanOnly => {
-            "你是最小改动语音清理助手。整理 <input>（<app>/<context> 仅作参考，禁止复述）：\n\
-1. 仅清除口水词（嗯/啊/呃/那个）与结巴叠字，修正明显同音错字；\n\
-2. 保持原句语序、用词与单行结构，不改写句式，不拆行分点；\n\
-3. 仅输出清理后文本。"
-        }
-    };
-
-    let canonical_hw = crate::hotwords::extract_canonical_hotwords(hotwords);
-    if canonical_hw.is_empty() {
-        base.to_string()
-    } else {
-        format!("{base}\n热词优先：{}", canonical_hw.join("、"))
+pub fn build_quick_system_prompt(style: PunctuationStyle, _hotwords: &[String]) -> String {
+    match quick_punctuation_rule(style) {
+        Some(rule) => format!("{UNIFIED_DICTATION_PROMPT}\n\n【标点补充要求】{rule}"),
+        None => UNIFIED_DICTATION_PROMPT.to_string(),
     }
 }
 
-pub fn build_system_prompt(template: PolishTemplate, hotwords: &[String]) -> String {
-    let base = match template {
-        PolishTemplate::Auto | PolishTemplate::QuickClean => {
-            return build_quick_system_prompt(PunctuationStyle::Smart, hotwords)
-        }
-        PolishTemplate::DetailedProofread => {
-            "你是专业中文文本校对编辑。请对长段口述转写文本进行精细校对：\
-            1) 清除口语赘词与重复断句，理顺语序；\
-            2) 按语义自然分段并修正专业术语与同音错字；\
-            3) 完整保留原话所有核心信息与细节，不删减重要事实；\
-            4) 仅输出校对后的正文。"
-        }
-        PolishTemplate::MeetingMinutes => {
-            "你是专业会议纪要整理助手。请将会议口述转写整理为清晰的 Markdown 纪要：\
-            1) 提炼【核心结论】；\
-            2) 按主题分点梳理【关键讨论】；\
-            3) 提取【待办事项 (Action Items)】，尽量保留负责人与时间点；\
-            4) 不编造原文未提及的内容。"
-        }
-        PolishTemplate::FormalReport => {
-            "你是职场书面表达助手。请将这段语音口述整理为条理清晰、适合直接发送微信/飞书或邮件的正式汇报文本：\
-            结论先行、分点明确、语气得体且忠实原意，仅输出整理后的正文。"
-        }
-    };
-
-    let canonical_hw = crate::hotwords::extract_canonical_hotwords(hotwords);
-    if canonical_hw.is_empty() {
-        base.to_string()
-    } else {
-        format!(
-            "{base}\n\n【专有术语/热词白名单】（遇到谐音或相似拼写时优先采用以下标准写法）：{}",
-            canonical_hw.join("、")
-        )
-    }
+#[allow(dead_code)]
+pub fn build_system_prompt(_template: PolishTemplate, hotwords: &[String]) -> String {
+    build_quick_system_prompt(PunctuationStyle::Smart, hotwords)
 }
 
 pub fn format_user_message_enriched(
@@ -624,10 +648,31 @@ pub fn format_user_message_enriched(
     protected_facts_block: Option<&str>,
     raw_text: &str,
 ) -> String {
+    format_user_message_enriched_with_hotwords(
+        prev_context,
+        app_context,
+        personal_memory_hint,
+        protected_facts_block,
+        &[],
+        raw_text,
+    )
+}
+
+pub fn format_user_message_enriched_with_hotwords(
+    prev_context: Option<&str>,
+    app_context: Option<&str>,
+    personal_memory_hint: Option<&str>,
+    protected_facts_block: Option<&str>,
+    hotwords: &[String],
+    raw_text: &str,
+) -> String {
     let trimmed = raw_text.trim();
-    let mut parts: Vec<String> = Vec::with_capacity(5);
+    let mut parts: Vec<String> = Vec::with_capacity(6);
     if let Some(app_ctx) = app_context.map(str::trim).filter(|c| !c.is_empty()) {
         parts.push(format!("<app>{app_ctx}</app>"));
+    }
+    if !hotwords.is_empty() {
+        parts.push(format!("<hotwords>{}</hotwords>", hotwords.join("、")));
     }
     if let Some(mem) = personal_memory_hint.map(str::trim).filter(|c| !c.is_empty()) {
         parts.push(format!("<memory>\n{mem}\n</memory>"));
@@ -636,9 +681,7 @@ pub fn format_user_message_enriched(
         .map(str::trim)
         .filter(|c| !c.is_empty())
     {
-        parts.push(format!(
-            "<protected_facts>\n以下事实受保护，禁止篡改数值/时间/否定极性/标识符，若有口述纠错请只保留纠错后的最终结果：\n{facts}\n</protected_facts>"
-        ));
+        parts.push(format!("<protected_facts>\n{facts}\n</protected_facts>"));
     }
     if let Some(ctx) = prev_context.map(str::trim).filter(|c| !c.is_empty()) {
         parts.push(format!("<context>\n{ctx}\n</context>"));
@@ -913,14 +956,14 @@ fn is_fast_path_safe_chinese_numeral_word(chars: &[char], idx: usize) -> bool {
             next,
             Some('下' | '起' | '般' | '定' | '直' | '点' | '样' | '个' | '次' | '会' | '些' | '切' | '致' | '共' | '块' | '边')
         ) {
-            return true;
+            // Only keep genuine non-enumerated fixed phrases (e.g. 一下/一起/一定/一直/一点/一些/一般);
+            // phrases like "一个"/"一次" preceded by count context are fine or deferred, while
+            // days/months/weeks ("一月"/"三天"/"两周") go to LLM for clean Arabic numerals.
+            return !matches!(next, Some('月' | '天' | '周' | '年'));
         }
         if matches!(prev, Some('统' | '唯' | '万' | '同' | '第')) && next.is_none() {
             return true;
         }
-    }
-    if matches!(cur, '一' | '两' | '三') && matches!(next, Some('天' | '年' | '月' | '周' | '次' | '个')) {
-        return true;
     }
     if matches!(cur, '十') && matches!(next, Some('分')) {
         return true;
@@ -1065,6 +1108,22 @@ pub fn try_fast_path_quick_clean_with_context(
         return None;
     }
 
+    // Never bypass LLM if comma-less leading or mid-sentence spoken fillers remain.
+    if text.starts_with(['呃', '额', '嗯', '啊', '哦', '哎'])
+        || ["呃", "额", "嗯", "啊，", "，啊", "就是说", "然后呢", "怎么说呢"]
+            .iter()
+            .any(|f| text.contains(f))
+    {
+        return None;
+    }
+    if chars.windows(3).any(|w| {
+        w[1] == '啊'
+            && ('\u{4E00}'..='\u{9FFF}').contains(&w[0])
+            && ('\u{4E00}'..='\u{9FFF}').contains(&w[2])
+    }) {
+        return None;
+    }
+
     if prev_context.map(str::trim).is_some_and(|c| !c.is_empty()) {
         const CONT_PREFIXES: &[&str] = &[
             "第一", "第二", "第三", "首先", "其次", "最后", "还有", "另外", "然后", "但是", "不过",
@@ -1074,7 +1133,7 @@ pub fn try_fast_path_quick_clean_with_context(
         }
     }
 
-    const LIST_CUES: &[&str] = &["第一", "第二", "第三", "首先", "其次", "最后"];
+    const LIST_CUES: &[&str] = &["第一", "第二", "第三", "首先", "其次", "最后", "一、", "二、", "三、"];
     if LIST_CUES.iter().any(|cue| text.contains(cue)) {
         return None;
     }
@@ -1131,22 +1190,27 @@ pub async fn is_local_server_ready_fast(base_url: &str, timeout: Duration) -> bo
         return false;
     };
     let health_url = format!("{clean_base}/health");
-    match client.get(&health_url).timeout(timeout).send().await {
+    let ok = match client.get(&health_url).timeout(timeout).send().await {
         Ok(resp) => {
             let code = resp.status().as_u16();
             if resp.status().is_success() {
-                return true;
-            }
-            if code == 404 || code == 405 {
+                true
+            } else if code == 404 || code == 405 {
                 let models_url = format!("{clean_base}/v1/models");
-                if let Ok(m_resp) = client.get(&models_url).timeout(timeout).send().await {
-                    return m_resp.status().is_success();
-                }
+                client
+                    .get(&models_url)
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .is_ok_and(|m_resp| m_resp.status().is_success())
+            } else {
+                false
             }
-            false
         }
         Err(_) => false,
-    }
+    };
+    mark_local_server_health(ok);
+    ok
 }
 
 pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
@@ -1169,6 +1233,7 @@ pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
         Ok(resp) => {
             let code = resp.status().as_u16();
             if resp.status().is_success() {
+                mark_local_server_health(true);
                 return LlmHealthStatus {
                     reachable: true,
                     status_code: Some(code),
@@ -1187,6 +1252,7 @@ pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
                 {
                     let m_code = m_resp.status().as_u16();
                     let m_ok = m_resp.status().is_success();
+                    mark_local_server_health(m_ok);
                     return LlmHealthStatus {
                         reachable: m_ok,
                         status_code: Some(m_code),
@@ -1200,6 +1266,7 @@ pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
                     };
                 }
             }
+            mark_local_server_health(false);
             LlmHealthStatus {
                 reachable: false,
                 status_code: Some(code),
@@ -1208,13 +1275,18 @@ pub async fn check_health(base_url: &str, model: &str) -> LlmHealthStatus {
                 model: model.to_string(),
             }
         }
-        Err(e) => LlmHealthStatus {
-            reachable: false,
-            status_code: None,
-            message: format!("未连接本地 llama-server ({clean_base})：{e}"),
-            base_url: clean_base.to_string(),
-            model: model.to_string(),
-        },
+        Err(e) => {
+            mark_local_server_health(false);
+            LlmHealthStatus {
+                reachable: false,
+                status_code: None,
+                message: crate::domain::summarize_user_error(&format!(
+                    "未连接本地 llama-server ({clean_base})：{e}"
+                )),
+                base_url: clean_base.to_string(),
+                model: model.to_string(),
+            }
+        }
     }
 }
 
@@ -1250,6 +1322,153 @@ pub async fn polish_text_with_context(
     .await
 }
 
+fn consume_sse_line_with_usage(
+    line: &str,
+    out: &mut String,
+    done: &mut bool,
+    usage_out: &mut Option<OpenAiUsage>,
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return false;
+    }
+    let Some(payload) = trimmed.strip_prefix("data:") else {
+        return false;
+    };
+    let data = payload.trim();
+    if data == "[DONE]" {
+        *done = true;
+        return true;
+    }
+    if let Ok(chunk) = serde_json::from_str::<SseStreamChunk>(data) {
+        if let Some(u) = chunk.usage {
+            if u.prompt_tokens > 0 || u.completion_tokens > 0 {
+                *usage_out = Some(u);
+            }
+        }
+        if let Some(content) = chunk.choices.into_iter().next().and_then(|c| c.delta.content) {
+            out.push_str(&content);
+        }
+        return true;
+    }
+    false
+}
+
+fn drain_sse_bytes(
+    pending: &mut Vec<u8>,
+    out: &mut String,
+    done: &mut bool,
+    saw_sse: &mut bool,
+    usage_out: &mut Option<OpenAiUsage>,
+) {
+    while let Some(nl_pos) = pending.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = pending.drain(..=nl_pos).collect();
+        let line = String::from_utf8_lossy(&line_bytes);
+        if consume_sse_line_with_usage(&line, out, done, usage_out) {
+            *saw_sse = true;
+        }
+        if *done {
+            break;
+        }
+    }
+}
+
+async fn read_sse_chat_completion(
+    mut resp: reqwest::Response,
+    is_cloud: bool,
+    timeout_secs: u64,
+    svc_label: &str,
+    cancel_notify: Option<&Arc<Notify>>,
+) -> Result<(String, Option<OpenAiUsage>), String> {
+    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(8));
+    let ttft_budget = Duration::from_secs(if is_cloud { 12 } else { 6 });
+    let idle_budget = Duration::from_secs(if is_cloud { 8 } else { 5 });
+
+    let mut pending: Vec<u8> = Vec::new();
+    let mut out = String::new();
+    let mut done = false;
+    let mut saw_sse = false;
+    let mut usage_out: Option<OpenAiUsage> = None;
+
+    loop {
+        if done {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= total_deadline {
+            if !out.trim().is_empty() {
+                break;
+            }
+            return Err(format!("读取{svc_label}流式响应总超时 ({timeout_secs}s)"));
+        }
+        let remaining = total_deadline.saturating_duration_since(now);
+        let step_budget = if !saw_sse && out.is_empty() {
+            ttft_budget.min(remaining)
+        } else {
+            idle_budget.min(remaining)
+        };
+
+        let chunk_res = if let Some(notify) = cancel_notify {
+            tokio::select! {
+                _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
+                r = tokio::time::timeout(step_budget, resp.chunk()) => r,
+            }
+        } else {
+            tokio::time::timeout(step_budget, resp.chunk()).await
+        };
+
+        let chunk_opt = match chunk_res {
+            Ok(Ok(opt)) => opt,
+            Ok(Err(e)) => return Err(format!("读取{svc_label}流式响应失败: {e}")),
+            Err(_) => {
+                if !saw_sse && out.is_empty() {
+                    return Err(format!("等待{svc_label}首字输出超时"));
+                }
+                if !out.trim().is_empty() {
+                    break;
+                }
+                return Err(format!("读取{svc_label}流式输出停滞超时"));
+            }
+        };
+
+        match chunk_opt {
+            Some(bytes) => {
+                pending.extend_from_slice(&bytes);
+                if pending.contains(&b'\n') {
+                    drain_sse_bytes(&mut pending, &mut out, &mut done, &mut saw_sse, &mut usage_out);
+                }
+            }
+            None => {
+                if !pending.is_empty() {
+                    let tail = String::from_utf8_lossy(&pending).to_string();
+                    if consume_sse_line_with_usage(&tail, &mut out, &mut done, &mut usage_out) {
+                        saw_sse = true;
+                        pending.clear();
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if !saw_sse && out.is_empty() && !pending.is_empty() {
+        let raw_json = String::from_utf8_lossy(&pending);
+        if raw_json.trim_start().starts_with('{') {
+            let parsed: ChatCompletionResponse = serde_json::from_str(raw_json.trim())
+                .map_err(|e| format!("解析模型响应失败: {e}"))?;
+            let text = parsed
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|c| c.message.content)
+                .unwrap_or_default();
+            return Ok((text, parsed.usage));
+        }
+    }
+
+    Ok((out, usage_out))
+}
+
 async fn send_single_endpoint_completion(
     base_url: &str,
     model: &str,
@@ -1273,14 +1492,19 @@ async fn send_single_endpoint_completion(
         "本地推理服务"
     };
 
-    let mut json_mode_attempts = Vec::new();
+    let use_stream = matches!(api_format, CloudApiFormat::Auto | CloudApiFormat::Openai) && !json_object_mode;
+    let mut attempts: Vec<(bool, bool)> = Vec::new();
+    let want_include_usage = is_cloud && use_stream;
     if matches!(api_format, CloudApiFormat::Auto | CloudApiFormat::Openai) && json_object_mode {
-        json_mode_attempts.push(true);
+        attempts.push((true, false));
     }
-    json_mode_attempts.push(false);
+    if want_include_usage {
+        attempts.push((false, true));
+    }
+    attempts.push((false, false));
 
     let mut success_resp = None;
-    for use_json_mode in json_mode_attempts {
+    for (use_json_mode, include_usage) in attempts {
         let (url, req_builder) = match api_format {
             CloudApiFormat::Anthropic => {
                 let url = build_anthropic_messages_url(base_url);
@@ -1325,6 +1549,8 @@ async fn send_single_endpoint_completion(
                     chat_template_kwargs: (!standard_openai)
                         .then_some(ChatTemplateKwargs { enable_thinking: false }),
                     response_format: use_json_mode.then_some(ResponseFormat { kind: "json_object" }),
+                    stream: use_stream.then_some(true),
+                    stream_options: include_usage.then_some(StreamOptions { include_usage: true }),
                 };
                 let mut rb = client
                     .post(&url)
@@ -1337,21 +1563,36 @@ async fn send_single_endpoint_completion(
         };
 
         let send_fut = req_builder.send();
-        let resp = if let Some(notify) = cancel_notify {
+        let resp_res = if let Some(notify) = cancel_notify {
             tokio::select! {
                 _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
-                r = send_fut => r.map_err(|e| crate::secrets::redact_secret_in_text(&format!("请求{svc_label}失败 ({url}): {e}"), api_key))?,
+                r = send_fut => r,
             }
         } else {
-            send_fut
-                .await
-                .map_err(|e| crate::secrets::redact_secret_in_text(&format!("请求{svc_label}失败 ({url}): {e}"), api_key))?
+            send_fut.await
+        };
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                if !is_cloud {
+                    mark_local_server_health(false);
+                }
+                return Err(crate::secrets::redact_secret_in_text(
+                    &format!("请求{svc_label}失败 ({url}): {e}"),
+                    api_key,
+                ));
+            }
         };
 
         if !resp.status().is_success() {
             let status = resp.status();
-            if use_json_mode && matches!(status.as_u16(), 400 | 422 | 501) {
+            if (use_json_mode && matches!(status.as_u16(), 400 | 422 | 501))
+                || (include_usage && matches!(status.as_u16(), 400 | 422))
+            {
                 continue;
+            }
+            if !is_cloud && status.is_server_error() {
+                mark_local_server_health(false);
             }
             let body = tokio::time::timeout(Duration::from_secs(3), resp.text())
                 .await
@@ -1368,46 +1609,91 @@ async fn send_single_endpoint_completion(
     }
 
     let resp = success_resp.ok_or_else(|| format!("{svc_label}未返回有效响应"))?;
+    let resp_is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
 
-    let body_read_timeout = Duration::from_secs(timeout_secs.max(5));
-    let body_text = if let Some(notify) = cancel_notify {
-        tokio::select! {
-            _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
-            b = tokio::time::timeout(body_read_timeout, resp.text()) => b
-                .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
-                .map_err(|e| format!("读取模型响应失败: {e}"))?,
-        }
+    let (raw_out, reported_usage): (String, Option<(u64, u64)>) = if use_stream && !resp_is_json {
+        let (text, u_opt) =
+            read_sse_chat_completion(resp, is_cloud, timeout_secs, svc_label, cancel_notify).await?;
+        (
+            text,
+            u_opt.map(|u| (u.prompt_tokens, u.completion_tokens)),
+        )
     } else {
-        tokio::time::timeout(body_read_timeout, resp.text())
-            .await
-            .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
-            .map_err(|e| format!("读取模型响应失败: {e}"))?
+        let body_read_timeout = Duration::from_secs(timeout_secs.max(5));
+        let body_text = if let Some(notify) = cancel_notify {
+            tokio::select! {
+                _ = notify.notified() => return Err("后台整理已让位给前台语音使用".to_string()),
+                b = tokio::time::timeout(body_read_timeout, resp.text()) => b
+                    .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
+                    .map_err(|e| format!("读取模型响应失败: {e}"))?,
+            }
+        } else {
+            tokio::time::timeout(body_read_timeout, resp.text())
+                .await
+                .map_err(|_| format!("读取{svc_label}响应超时 ({}s)", body_read_timeout.as_secs()))?
+                .map_err(|e| format!("读取模型响应失败: {e}"))?
+        };
+
+        match api_format {
+            CloudApiFormat::Anthropic => {
+                let parsed: AnthropicMessagesResponse = serde_json::from_str(&body_text)
+                    .map_err(|e| format!("解析 Anthropic 响应失败: {e}"))?;
+                let usage = parsed
+                    .usage
+                    .filter(|u| u.input_tokens > 0 || u.output_tokens > 0)
+                    .map(|u| (u.input_tokens, u.output_tokens));
+                let text = parsed
+                    .content
+                    .into_iter()
+                    .filter(|b| b.kind.is_empty() || b.kind == "text")
+                    .map(|b| b.text)
+                    .collect::<Vec<_>>()
+                    .join("");
+                (text, usage)
+            }
+            CloudApiFormat::Auto | CloudApiFormat::Openai => {
+                let parsed: ChatCompletionResponse = serde_json::from_str(&body_text)
+                    .map_err(|e| format!("解析模型响应失败: {e}"))?;
+                let usage = parsed
+                    .usage
+                    .filter(|u| u.prompt_tokens > 0 || u.completion_tokens > 0)
+                    .map(|u| (u.prompt_tokens, u.completion_tokens));
+                let text = parsed
+                    .choices
+                    .into_iter()
+                    .next()
+                    .and_then(|c| c.message.content)
+                    .unwrap_or_default();
+                (text, usage)
+            }
+        }
     };
 
-    let raw_out = match api_format {
-        CloudApiFormat::Anthropic => {
-            let parsed: AnthropicMessagesResponse = serde_json::from_str(&body_text)
-                .map_err(|e| format!("解析 Anthropic 响应失败: {e}"))?;
-            parsed
-                .content
-                .into_iter()
-                .filter(|b| b.kind.is_empty() || b.kind == "text")
-                .map(|b| b.text)
-                .collect::<Vec<_>>()
-                .join("")
-        }
-        CloudApiFormat::Auto | CloudApiFormat::Openai => {
-            let parsed: ChatCompletionResponse = serde_json::from_str(&body_text)
-                .map_err(|e| format!("解析模型响应失败: {e}"))?;
-            parsed
-                .choices
-                .into_iter()
-                .next()
-                .and_then(|c| c.message.content)
-                .unwrap_or_default()
-        }
-    };
-
+    if is_cloud {
+        let detected = detect_cloud_api(api_key.unwrap_or(""), base_url, api_format, model);
+        let (in_tok, out_tok, estimated) = match reported_usage {
+            Some((in_t, out_t)) if in_t > 0 || out_t > 0 => (in_t, out_t, false),
+            _ => (
+                crate::cloud_usage::estimate_tokens(system_prompt)
+                    .saturating_add(crate::cloud_usage::estimate_tokens(user_content)),
+                crate::cloud_usage::estimate_tokens(&raw_out),
+                true,
+            ),
+        };
+        crate::cloud_usage::record_cloud_usage(
+            &detected.provider_name,
+            model,
+            in_tok,
+            out_tok,
+            estimated,
+        );
+    } else {
+        mark_local_server_health(true);
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     Ok((strip_thinking_tags(&raw_out), duration_ms))
 }
@@ -1578,7 +1864,7 @@ pub async fn test_cloud_connection(cloud: &CloudApiConfig) -> LlmHealthStatus {
         Err(err) => LlmHealthStatus {
             reachable: false,
             status_code: None,
-            message: err,
+            message: crate::domain::summarize_user_error(&err),
             base_url: detected.base_url,
             model: detected.model,
         },
@@ -1625,18 +1911,20 @@ fn quick_punctuation_rule(style: PunctuationStyle) -> Option<&'static str> {
 
 pub fn normalize_quick_clean_output(
     text: &str,
-    effective_template: PolishTemplate,
+    _effective_template: PolishTemplate,
     style: PunctuationStyle,
     prev_context: Option<&str>,
     raw_trimmed: &str,
 ) -> String {
-    let mut s = text.to_string();
-    if effective_template == PolishTemplate::QuickClean {
-        s = sanitize_quick_output(&s);
-        s = strip_repeated_context_with_raw(&s, prev_context, raw_trimmed);
-        if style == PunctuationStyle::CasualNoPeriod {
-            s = strip_trailing_period(&s);
-        }
+    let mut s = sanitize_quick_output(text);
+    s = strip_repeated_context_with_raw(&s, prev_context, raw_trimmed);
+    if style != PunctuationStyle::RawNoPunct {
+        s = crate::domain::post_clean_dictation_output(&s);
+    }
+    match style {
+        PunctuationStyle::CasualNoPeriod => s = strip_trailing_period(&s),
+        PunctuationStyle::RawNoPunct => s = strip_all_punctuation(&s),
+        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => {}
     }
     s
 }
@@ -1660,60 +1948,66 @@ pub async fn request_polish_draft(
     }
 
     let defaults = default_system_prompts();
-    let system_prompt = if effective_template == PolishTemplate::QuickClean {
-        if prompts.quick_clean.trim().is_empty() {
-            build_quick_system_prompt(style, hotwords)
-        } else {
-            compose_system_prompt(
-                &prompts.quick_clean,
-                &defaults.quick_clean,
-                hotwords,
-                quick_punctuation_rule(style),
-                None,
-            )
+    let relevant_hw = select_relevant_hotwords(trimmed, hotwords, 24);
+    let use_specialized_dictation_polish = !endpoint.is_cloud
+        && is_dictation_polish_specialized_model(&endpoint.model)
+        && is_legacy_or_default_quick_prompt(&prompts.quick_clean);
+    let custom_uses_hw_placeholder = !is_legacy_or_default_quick_prompt(&prompts.quick_clean)
+        && prompts.quick_clean.contains("{{hotwords}}");
+
+    // Keep system prompt completely static across utterances so llama-server `--cache-prompt`
+    // achieves ~100% KV-cache reuse of the system prefix; pass dynamic hotwords inside user input.
+    let system_prompt = if use_specialized_dictation_polish {
+        match quick_punctuation_rule(style) {
+            Some(rule) => format!("{QWEN3_DICTATION_POLISH_SYSTEM_PROMPT}\n{rule}"),
+            None => QWEN3_DICTATION_POLISH_SYSTEM_PROMPT.to_string(),
         }
-    } else if prompts.longform.trim().is_empty() {
-        build_system_prompt(effective_template, hotwords)
-    } else {
-        let mode_hint = match effective_template {
-            PolishTemplate::FormalReport => Some("当前输出用途：正式汇报/微信/邮件发送文本，要求结论先行、分点清晰。"),
-            PolishTemplate::MeetingMinutes => Some("当前输出用途：结构化纪要/要点清单，要求结论与待办分点清晰。"),
-            _ => None,
-        };
+    } else if is_legacy_or_default_quick_prompt(&prompts.quick_clean) {
+        build_quick_system_prompt(style, &[])
+    } else if custom_uses_hw_placeholder {
         compose_system_prompt(
-            &prompts.longform,
-            &defaults.longform,
-            hotwords,
-            mode_hint,
+            &prompts.quick_clean,
+            &defaults.quick_clean,
+            &relevant_hw,
+            quick_punctuation_rule(style),
+            None,
+        )
+    } else {
+        compose_system_prompt(
+            &prompts.quick_clean,
+            &defaults.quick_clean,
+            &[],
+            quick_punctuation_rule(style),
             None,
         )
     };
 
-    let user_content = format_user_message_enriched(
-        prev_context,
-        app_context,
-        personal_memory_hint,
-        protected_facts_block,
-        trimmed,
-    );
-    let input_chars = trimmed.chars().count() as u32;
-    let max_tokens = if effective_template == PolishTemplate::QuickClean {
-        Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024))
+    let user_hotwords: &[String] = if custom_uses_hw_placeholder {
+        &[]
     } else {
-        Some((input_chars.saturating_mul(3) + 256).clamp(512, 2048))
+        &relevant_hw
     };
-    let timeout = if effective_template == PolishTemplate::QuickClean {
-        if endpoint.is_cloud { 25 } else { 18 }
-    } else if endpoint.is_cloud {
-        35
+    let user_content = if use_specialized_dictation_polish {
+        format_dictation_polish_user_message(&relevant_hw, trimmed)
     } else {
-        30
+        format_user_message_enriched_with_hotwords(
+            prev_context,
+            app_context,
+            personal_memory_hint,
+            protected_facts_block,
+            user_hotwords,
+            trimmed,
+        )
     };
+    let temperature = if use_specialized_dictation_polish { 0.0 } else { 0.15 };
+    let input_chars = trimmed.chars().count();
+    let max_tokens = Some((((input_chars as u32).saturating_mul(3) / 2) + 96).clamp(128, 1024));
+    let timeout = compute_quick_polish_timeout_secs(endpoint.is_cloud, input_chars);
     let (cleaned_text, duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
         &system_prompt,
         &user_content,
-        0.15,
+        temperature,
         max_tokens,
         timeout,
         None,
@@ -1745,14 +2039,14 @@ pub async fn request_fact_guard_repair(
     let repair_user = format!(
         "<input>\n{trimmed}\n</input>\n<draft>\n{draft_text}\n</draft>\n<violations>\n{violations_formatted}\n</violations>"
     );
-    let repair_max_tokens = Some((input_chars.saturating_mul(3) + 128).clamp(192, 1024));
+    let repair_max_tokens = Some(((input_chars.saturating_mul(3) / 2) + 96).clamp(128, 1024));
     let (rep_text, rep_ms, _) = send_completion_via_endpoint(
         endpoint,
         repair_prompt,
         &repair_user,
         0.0,
         repair_max_tokens,
-        if endpoint.is_cloud { 15 } else { 12 },
+        if endpoint.is_cloud { 12 } else { 8 },
         None,
     )
     .await?;
@@ -2235,7 +2529,18 @@ mod tests {
             PolishTemplate::QuickClean,
             &["ShionType".to_string(), "Paraformer".to_string()],
         );
-        assert!(prompt.contains("ShionType、Paraformer"));
+        // System prompt stays static across turns so llama-server `--cache-prompt` hits KV cache;
+        // dynamic hotwords are injected cleanly via `<hotwords>` inside user_content.
+        assert!(!prompt.contains("ShionType、Paraformer"));
+        let msg = format_user_message_enriched_with_hotwords(
+            None,
+            None,
+            None,
+            None,
+            &["ShionType".to_string(), "Paraformer".to_string()],
+            "你好",
+        );
+        assert!(msg.contains("<hotwords>ShionType、Paraformer</hotwords>"));
     }
 
     #[test]
@@ -2361,6 +2666,8 @@ mod tests {
             cache_prompt: None,
             chat_template_kwargs: None,
             response_format: None,
+            stream: None,
+            stream_options: None,
         };
         let serialized = serde_json::to_string(&payload).unwrap();
         assert!(!serialized.contains("cache_prompt"));
@@ -2382,6 +2689,8 @@ mod tests {
             response_format: Some(ResponseFormat {
                 kind: "json_object",
             }),
+            stream: None,
+            stream_options: None,
         };
         let json_serialized = serde_json::to_string(&json_payload).unwrap();
         assert!(json_serialized.contains(r#""response_format":{"type":"json_object"}"#));
@@ -2619,36 +2928,54 @@ mod tests {
     }
 
     #[test]
-    fn resolve_effective_template_routes_auto_and_respects_manual_override() {
+    fn resolve_effective_template_routes_all_dictation_to_unified_quick_clean() {
+        for tpl in [
+            PolishTemplate::Auto,
+            PolishTemplate::QuickClean,
+            PolishTemplate::DetailedProofread,
+            PolishTemplate::MeetingMinutes,
+            PolishTemplate::FormalReport,
+        ] {
+            assert_eq!(
+                resolve_effective_template(tpl, "整理一下今天的会议纪要，第一块确认上线时间。", None),
+                PolishTemplate::QuickClean
+            );
+        }
+    }
+
+    #[test]
+    fn sse_line_consumer_accumulates_deltas_and_stops_at_done() {
+        let mut pending = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xE4\xBD\xA0\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"\xE5\xA5\xBD\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":34}}\n\ndata: [DONE]\n".to_vec();
+        let mut out = String::new();
+        let mut done = false;
+        let mut saw_sse = false;
+        let mut usage = None;
+        drain_sse_bytes(&mut pending, &mut out, &mut done, &mut saw_sse, &mut usage);
+        assert!(saw_sse);
+        assert!(done);
+        assert_eq!(out, "你好");
+        let u = usage.expect("usage parsed");
+        assert_eq!(u.prompt_tokens, 120);
+        assert_eq!(u.completion_tokens, 34);
+    }
+
+    #[test]
+    fn unified_prompt_legacy_detection_and_fast_path_filler_numeral_guards() {
+        let defaults = default_system_prompts();
+        assert!(is_legacy_or_default_quick_prompt(""));
+        assert!(is_legacy_or_default_quick_prompt(&defaults.quick_clean));
+        assert!(!is_legacy_or_default_quick_prompt("始终使用严谨学术口吻整理下列文稿。"));
+
         assert_eq!(
-            resolve_effective_template(PolishTemplate::Auto, "今天下午三点在B座开会", None),
-            PolishTemplate::QuickClean
+            try_fast_path_quick_clean("今天需要三天完成。", PunctuationStyle::Smart, None),
+            None
         );
         assert_eq!(
-            resolve_effective_template(
-                PolishTemplate::Auto,
-                "发封邮件给王总汇报一下本周仓储发货KPI与下周优化计划。",
-                None
-            ),
-            PolishTemplate::FormalReport
+            try_fast_path_quick_clean("呃今天下午开会", PunctuationStyle::Smart, None),
+            None
         );
-        assert_eq!(
-            resolve_effective_template(
-                PolishTemplate::Auto,
-                "整理一下今天的会议纪要，第一块确认上线时间，第二块梳理风险与待办事项。",
-                None
-            ),
-            PolishTemplate::MeetingMinutes
-        );
-        let long_prose = "今天上午我们一起排查了模型下载镜头的并发连接问题，然后把超时重试机制重构了一遍，接下来打算顺便把长句标点分段的边界条件也加进自动化测试里验证一下稳定性和延迟情况。";
-        assert_eq!(
-            resolve_effective_template(PolishTemplate::Auto, long_prose, None),
-            PolishTemplate::DetailedProofread
-        );
-        assert_eq!(
-            resolve_effective_template(PolishTemplate::FormalReport, "好", None),
-            PolishTemplate::FormalReport
-        );
+        assert!(compute_quick_polish_timeout_secs(false, 400) >= 24);
+        assert!(compute_quick_polish_timeout_secs(false, 20) >= 12);
     }
 
     #[test]
@@ -2658,5 +2985,22 @@ mod tests {
         assert!(is_loopback_url("http://[::1]:18080"));
         assert!(!is_loopback_url("https://api.deepseek.com"));
         assert!(!is_loopback_url("https://127.0.0.1.example.com/v1"));
+    }
+
+    #[test]
+    fn dictation_polish_specialized_detection_and_glossary_format() {
+        assert!(is_dictation_polish_specialized_model("Qwen3-1.7B-Dictation-Polish"));
+        assert!(is_dictation_polish_specialized_model("qwen3-1.7b-lora-v2_1-dpo-q6_k.gguf"));
+        assert!(!is_dictation_polish_specialized_model("Qwen3.5-4B"));
+
+        assert_eq!(
+            format_dictation_polish_user_message(&[], "今天下午开会"),
+            "今天下午开会"
+        );
+        let msg = format_dictation_polish_user_message(
+            &["ShionType <= 时音输入法".to_string(), "DeepSeek".to_string()],
+            "测试一下",
+        );
+        assert_eq!(msg, "<glossary>\nShionType\nDeepSeek\n</glossary>\n测试一下");
     }
 }

@@ -771,7 +771,9 @@ fn classify_transform_tail(tail: &str) -> Option<(VoiceTransformKind, String)> {
     }
 
     let has_rewrite_cue = [
-        "改", "转", "写", "整理", "优化", "润色", "语气", "口气", "风格", "格式", "表达", "使其", "做成",
+        "改成", "改为", "转成", "转为", "转换成", "转换为", "整理成", "写成", "润色", "优化语气",
+        "优化表达", "帮我改", "帮我写", "帮我转", "帮我整理", "请改", "请写", "请转", "语气",
+        "口气", "风格", "使其更加", "使其更", "做成",
     ]
     .iter()
     .any(|c| clean.contains(c));
@@ -811,9 +813,23 @@ fn classify_transform_tail(tail: &str) -> Option<(VoiceTransformKind, String)> {
         || clean.contains("条理分明")
         || clean.contains("待办列表")
         || lower.contains("bullet"))
-        && ["整理", "列", "转", "改", "总结", "拆", "做成"]
-            .iter()
-            .any(|c| clean.contains(c))
+        && [
+            "整理成",
+            "整理为",
+            "列成",
+            "列出",
+            "转成",
+            "转为",
+            "改成",
+            "改为",
+            "总结成",
+            "拆成",
+            "做成",
+            "帮我列",
+            "帮我整理",
+        ]
+        .iter()
+        .any(|c| clean.contains(c))
     {
         return Some((VoiceTransformKind::BulletList, "要点清单整理".to_string()));
     }

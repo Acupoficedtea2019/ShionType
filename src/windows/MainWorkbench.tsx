@@ -6,7 +6,6 @@ import { AppearanceTab } from "../features/appearance/AppearanceTab";
 import { EngineTab } from "../features/engine/EngineTab";
 import { GlossaryTab } from "../features/glossary/GlossaryTab";
 import { HistoryTab } from "../features/history/HistoryTab";
-import { MeetingTab } from "../features/meeting/MeetingTab";
 import { PromptsTab } from "../features/prompts/PromptsTab";
 import { VoiceTab } from "../features/voice/VoiceTab";
 import { ipc } from "../services/ipc";
@@ -33,6 +32,8 @@ function WorkbenchShell({
     handleVaultWiped,
     isCloudEngine,
     llmOnline,
+    localLlmAction,
+    localLlmBanner,
     engineDotClass,
     isMeetingRecording,
     isMeetingProcessing,
@@ -64,7 +65,6 @@ function WorkbenchShell({
 
   const navItems: Array<{ id: NavTab; label: string }> = [
     { id: "voice", label: wt.nav.voice },
-    { id: "meeting", label: wt.nav.meeting },
     { id: "engine", label: wt.nav.engine },
     { id: "logs", label: wt.nav.logs },
     { id: "snippets", label: wt.nav.snippets },
@@ -97,7 +97,7 @@ function WorkbenchShell({
             >
               <NavIcon tab={item.id} />
               <span className="wx-nav-label">{item.label}</span>
-              {item.id === "meeting" && (isMeetingRecording || isMeetingProcessing) && (
+              {item.id === "voice" && (isMeetingRecording || isMeetingProcessing) && (
                 <span className={`wx-status-dot ${isMeetingRecording ? "err" : "warn"}`} />
               )}
               {item.id === "engine" && tab !== "engine" && (
@@ -119,18 +119,38 @@ function WorkbenchShell({
             </button>
           )}
           <div className="wx-sidefoot-divider" />
-          <div className="wx-sidefoot-status">
+          <div className={`wx-sidefoot-status ${localLlmBanner ? `tone-${localLlmBanner.tone}` : ""}`}>
             <span
-              className={`wx-led ${llmOnline ? "" : snapshot?.llm_server_running && !isCloudEngine ? "warn" : "off"}`}
+              className={`wx-led ${
+                localLlmBanner
+                  ? localLlmBanner.tone === "warn"
+                    ? "warn"
+                    : localLlmBanner.tone === "err" || localLlmBanner.tone === "off"
+                      ? "red"
+                      : ""
+                  : isCloudEngine
+                    ? llmOnline
+                      ? ""
+                      : "red"
+                    : llmOnline
+                      ? ""
+                      : localLlmAction || snapshot?.llm_server_running
+                        ? "warn"
+                        : "red"
+              }`}
             />
-            <span>
-              {isCloudEngine
-                ? llmOnline
-                  ? wt.nav.statusCloudReady
-                  : wt.nav.statusStandby
-                : llmOnline
-                  ? wt.nav.statusLocalRunning
-                  : wt.nav.statusStandby}
+            <span className="wx-sidefoot-status-text">
+              {localLlmBanner
+                ? localLlmBanner.text
+                : isCloudEngine
+                  ? llmOnline
+                    ? wt.nav.statusCloudReady
+                    : wt.nav.statusStandby
+                  : llmOnline
+                    ? wt.nav.statusLocalRunning
+                    : localLlmAction === "starting" || snapshot?.llm_server_running
+                      ? wt.engine.bottomStatusStarting
+                      : wt.nav.statusStandby}
             </span>
           </div>
         </div>
@@ -282,7 +302,6 @@ function WorkbenchShell({
         <div className="wx-scroll">
           <div className="wx-container">
             {tab === "voice" && <VoiceTab />}
-            {tab === "meeting" && <MeetingTab />}
             {tab === "snippets" && <GlossaryTab />}
             {tab === "appearance" && <AppearanceTab />}
             {tab === "logs" && <HistoryTab shellEl={shellRef.current} />}

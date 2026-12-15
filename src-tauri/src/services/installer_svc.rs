@@ -1,5 +1,7 @@
 use super::bus::AppEventBus;
-use crate::domain::{AsrEngineMode, DownloadMirror, EngineSource, LlmBackend};
+use crate::domain::{
+    AsrEngineMode, DownloadMirror, EngineSource, LlmBackend, SystemAudioCaptureStatus,
+};
 use crate::whisper_server::WhisperDownloadProgress;
 use crate::{asr, infra, installer, llm, secrets, storage, whisper_server};
 use std::path::{Path, PathBuf};
@@ -64,6 +66,45 @@ impl AssetInstallerService {
         self.qwen3_asr_download_cancel.store(true, Ordering::SeqCst);
     }
 
+    pub async fn check_system_audio_status(&self) -> SystemAudioCaptureStatus {
+        tauri::async_runtime::spawn_blocking(crate::infra::audio_capture::probe_system_audio_capture)
+            .await
+            .unwrap_or_else(|e| SystemAudioCaptureStatus {
+                ready: false,
+                platform_mode: "probe_error".to_string(),
+                device_name: None,
+                can_auto_install: cfg!(target_os = "macos"),
+                guidance: format!("系统内录状态检测失败: {e}"),
+            })
+    }
+
+    pub async fn install_virtual_audio_driver(
+        &self,
+        app: AppHandle,
+    ) -> Result<SystemAudioCaptureStatus, String> {
+        let initial = self.check_system_audio_status().await;
+        if initial.ready || !cfg!(target_os = "macos") {
+            return Ok(initial);
+        }
+
+        let mirror = app
+            .state::<super::AppState>()
+            .bus
+            .read_runtime(|rt| rt.config.download_mirror)
+            .unwrap_or(DownloadMirror::CnMirror);
+        let cancel = Arc::clone(&self.setup_cancel);
+        install_macos_blackhole_pkg(mirror, &cancel, |_, _| {}).await?;
+
+        for _ in 0..10 {
+            let st = self.check_system_audio_status().await;
+            if st.ready {
+                return Ok(st);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        Ok(self.check_system_audio_status().await)
+    }
+
     pub async fn start_setup_install(
         &self,
         app: AppHandle,
@@ -82,9 +123,10 @@ impl AssetInstallerService {
         let running_flag = Arc::clone(&self.setup_running);
         let app_clone = app.clone();
         let is_cloud_setup = request.engine_source == EngineSource::Cloud;
+        let include_virtual_audio = cfg!(target_os = "macos") && request.install_virtual_audio;
 
         tauri::async_runtime::spawn(async move {
-            let mut steps = initial_setup_steps(is_cloud_setup);
+            let mut steps = initial_setup_steps(is_cloud_setup, include_virtual_audio);
             if let Err((idx, msg)) =
                 run_setup_pipeline(&app_clone, &request, &cancel_flag, &mut steps).await
             {
@@ -495,8 +537,11 @@ fn emit_qwen3_download_progress(
     );
 }
 
-fn initial_setup_steps(is_cloud_setup: bool) -> Vec<installer::SetupStepProgress> {
-    vec![
+fn initial_setup_steps(
+    is_cloud_setup: bool,
+    include_virtual_audio: bool,
+) -> Vec<installer::SetupStepProgress> {
+    let mut steps = vec![
         installer::SetupStepProgress {
             id: "env".to_string(),
             title: "环境与目录初始化".to_string(),
@@ -560,7 +605,142 @@ fn initial_setup_steps(is_cloud_setup: bool) -> Vec<installer::SetupStepProgress
             total_mb: 0.0,
             speed_mb_s: 0.0,
         },
-    ]
+    ];
+    if include_virtual_audio {
+        steps.insert(
+            4,
+            installer::SetupStepProgress {
+                id: "virtual_audio".to_string(),
+                title: "线上会议内录组件 (BlackHole 2ch)".to_string(),
+                status: "pending".to_string(),
+                detail: "等待开始".to_string(),
+                percent: 0.0,
+                downloaded_mb: 0.0,
+                total_mb: 0.0,
+                speed_mb_s: 0.0,
+            },
+        );
+    }
+    steps
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_valid_xar_pkg_header(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && &bytes[..4] == b"xar!"
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn blackhole_fallback_urls(mirror: DownloadMirror) -> Vec<String> {
+    let raw_urls = [
+        "https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg",
+        "https://existential.audio/downloads/BlackHole2ch-0.6.1.pkg",
+        "https://existential.audio/downloads/BlackHole2ch-0.6.0.pkg",
+    ];
+    let mut out = Vec::new();
+    for url in raw_urls {
+        if mirror == DownloadMirror::CnMirror {
+            out.push(url.to_string());
+        } else {
+            out.push(url.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+async fn resolve_blackhole_pkg_urls(mirror: DownloadMirror) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        if let Ok(resp) = client
+            .get("https://formulae.brew.sh/api/cask/blackhole-2ch.json")
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(cask_url) = json.get("url").and_then(|v| v.as_str()) {
+                    if cask_url.starts_with("https://") && cask_url.ends_with(".pkg") {
+                        urls.push(cask_url.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for u in blackhole_fallback_urls(mirror) {
+        if !urls.contains(&u) {
+            urls.push(u);
+        }
+    }
+    urls
+}
+
+#[cfg(target_os = "macos")]
+async fn install_macos_blackhole_pkg<F>(
+    mirror: DownloadMirror,
+    cancel_flag: &AtomicBool,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f64, &str),
+{
+    let urls = resolve_blackhole_pkg_urls(mirror).await;
+    let tmp_pkg = std::env::temp_dir().join("ShionType-BlackHole2ch.pkg");
+    let _ = std::fs::remove_file(&tmp_pkg);
+    on_progress(10.0, "正在下载 BlackHole 2ch 虚拟声卡安装包...");
+    installer::download_file_resumable(&urls, &tmp_pkg, 2.0, cancel_flag, |pct, dl, tot, _| {
+        on_progress(
+            10.0 + pct * 0.65,
+            &format!("正在下载 BlackHole 2ch ({dl:.1}/{tot:.1} MB)..."),
+        );
+    })
+    .await?;
+
+    let header = std::fs::read(&tmp_pkg).unwrap_or_default();
+    if !is_valid_xar_pkg_header(&header) {
+        let _ = std::fs::remove_file(&tmp_pkg);
+        return Err("下载到的虚拟声卡安装包格式异常，请稍后在「会议模式」手动安装".to_string());
+    }
+
+    on_progress(82.0, "请在系统授权弹窗中输入密码或 Touch ID 完成安装...");
+    let pkg_str = tmp_pkg.to_string_lossy().replace('"', "\\\"");
+    let script = format!(
+        "do shell script \"installer -pkg \\\"{pkg_str}\\\" -target /\" with administrator privileges"
+    );
+    let pkg_for_open = tmp_pkg.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let osa = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status();
+        match osa {
+            Ok(st) if st.success() => Ok(()),
+            _ => {
+                let _ = std::process::Command::new("open").arg(&pkg_for_open).spawn();
+                Err("请在弹出的 macOS 安装器中完成虚拟声卡安装".to_string())
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("虚拟声卡安装任务异常: {e}"))?;
+
+    if status.is_ok() {
+        let _ = std::fs::remove_file(&tmp_pkg);
+    }
+    status
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+async fn install_macos_blackhole_pkg<F>(
+    _mirror: DownloadMirror,
+    _cancel_flag: &AtomicBool,
+    _on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(f64, &str),
+{
+    Ok(())
 }
 
 async fn run_setup_pipeline(
@@ -645,7 +825,44 @@ async fn run_setup_pipeline(
     .await?;
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    emit_setup_state(app, steps, "verify", false, false, None);
+
+    if let Some(va_idx) = steps.iter().position(|s| s.id == "virtual_audio") {
+        steps[va_idx].status = "active".to_string();
+        emit_setup_state(app, steps, "virtual_audio", false, false, None);
+        let probe = crate::infra::audio_capture::probe_system_audio_capture();
+        if probe.ready {
+            steps[va_idx].status = "done".to_string();
+            steps[va_idx].percent = 100.0;
+            steps[va_idx].detail = probe.guidance;
+        } else {
+            let mut va_err: Option<String> = None;
+            let res = install_macos_blackhole_pkg(request.mirror, cancel_flag, |pct, msg| {
+                steps[va_idx].percent = pct;
+                steps[va_idx].detail = msg.to_string();
+                emit_setup_state(app, steps, "virtual_audio", false, false, None);
+            })
+            .await;
+            if let Err(e) = res {
+                va_err = Some(e);
+            }
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err((va_idx, "用户已取消安装".to_string()));
+            }
+            let after = crate::infra::audio_capture::probe_system_audio_capture();
+            steps[va_idx].status = "done".to_string();
+            steps[va_idx].percent = 100.0;
+            steps[va_idx].detail = if after.ready {
+                after.guidance
+            } else {
+                va_err.unwrap_or_else(|| {
+                    "虚拟声卡未完成自动授权，可在「会议模式」随时一键补装".to_string()
+                })
+            };
+        }
+        emit_setup_state(app, steps, "verify", false, false, None);
+    } else {
+        emit_setup_state(app, steps, "verify", false, false, None);
+    }
 
     // Step 5: Persist config + reload ASR + start & verify LLM
     verify_setup_and_persist(
@@ -1316,9 +1533,13 @@ async fn verify_setup_and_persist(
     cancel_flag: &AtomicBool,
     steps: &mut [installer::SetupStepProgress],
 ) -> Result<(), (usize, String)> {
-    steps[4].status = "active".to_string();
-    steps[4].percent = 20.0;
-    steps[4].detail = "正在写入引擎配置并停止旧服务...".to_string();
+    let verify_idx = steps
+        .iter()
+        .position(|s| s.id == "verify")
+        .unwrap_or_else(|| steps.len().saturating_sub(1));
+    steps[verify_idx].status = "active".to_string();
+    steps[verify_idx].percent = 20.0;
+    steps[verify_idx].detail = "正在写入引擎配置并停止旧服务...".to_string();
     emit_setup_state(app, steps, "verify", false, false, None);
 
     let st = app.state::<super::AppState>();
@@ -1400,33 +1621,33 @@ async fn verify_setup_and_persist(
                 ))
             }
         })
-        .map_err(|_| (4, "内部状态锁异常".to_string()))?
-        .map_err(|e: String| (4, e))?;
+        .map_err(|_| (verify_idx, "内部状态锁异常".to_string()))?
+        .map_err(|e: String| (verify_idx, e))?;
 
-    steps[4].percent = 45.0;
-    steps[4].detail = "正在预加载语音识别引擎...".to_string();
+    steps[verify_idx].percent = 45.0;
+    steps[verify_idx].detail = "正在预加载语音识别引擎...".to_string();
     emit_setup_state(app, steps, "verify", false, false, None);
 
     let (setup_asr_mode, setup_hw) = st
         .bus
         .read_runtime(|rt| (rt.config.asr_engine_mode, rt.config.hotwords.clone()))
-        .map_err(|e| (4, e))?;
+        .map_err(|e| (verify_idx, e))?;
     if st
         .engines
         .ensure_asr_loaded(app, &st.bus, &asr_dir_str, &asr_lang, setup_asr_mode, &setup_hw)
         .is_none()
     {
-        return Err((4, "语音识别模型加载失败，请检查 ASR 文件完整性".to_string()));
+        return Err((verify_idx, "语音识别模型加载失败，请检查 ASR 文件完整性".to_string()));
     }
 
     if let Some(cloud_cfg) = effective_cloud_cfg {
-        steps[4].percent = 72.0;
-        steps[4].detail = format!("正在验证云端 API 连通性 ({})...", active_model_label);
+        steps[verify_idx].percent = 72.0;
+        steps[verify_idx].detail = format!("正在验证云端 API 连通性 ({})...", active_model_label);
         emit_setup_state(app, steps, "verify", false, false, None);
 
         let cloud_status = llm::test_cloud_connection(&cloud_cfg).await;
         if !cloud_status.reachable {
-            return Err((4, cloud_status.message));
+            return Err((verify_idx, cloud_status.message));
         }
 
         let _ = st.bus.write_runtime(|rt| {
@@ -1438,20 +1659,20 @@ async fn verify_setup_and_persist(
         });
         st.bus.emit_snapshot(app);
 
-        steps[4].status = "done".to_string();
-        steps[4].percent = 100.0;
-        steps[4].detail = cloud_status.message;
+        steps[verify_idx].status = "done".to_string();
+        steps[verify_idx].percent = 100.0;
+        steps[verify_idx].detail = cloud_status.message;
         emit_setup_state(app, steps, "verify", true, false, None);
         return Ok(());
     }
 
-    steps[4].percent = 65.0;
-    steps[4].detail = "正在拉起本地大模型推理服务...".to_string();
+    steps[verify_idx].percent = 65.0;
+    steps[verify_idx].detail = "正在拉起本地大模型推理服务...".to_string();
     emit_setup_state(app, steps, "verify", false, false, None);
 
     st.engines
         .restart_llm_sidecar(&active_bin_str, &active_model_path, &base_url, request.backend)
-        .map_err(|e| (4, e))?;
+        .map_err(|e| (verify_idx, e))?;
     let _ = st.bus.write_runtime(|rt| {
         rt.llm_server_running = true;
     });
@@ -1459,22 +1680,22 @@ async fn verify_setup_and_persist(
     let mut llm_ok = false;
     for attempt in 0..90 {
         if cancel_flag.load(Ordering::Relaxed) {
-            return Err((4, "用户已取消适配检查".to_string()));
+            return Err((verify_idx, "用户已取消适配检查".to_string()));
         }
         let status = llm::check_health(&base_url, &active_model_label).await;
         if status.reachable {
             llm_ok = true;
             break;
         }
-        steps[4].percent = 65.0 + ((attempt as f64 / 90.0) * 32.0);
-        steps[4].detail = "正在加载权重至加速设备并验证 /health ...".to_string();
+        steps[verify_idx].percent = 65.0 + ((attempt as f64 / 90.0) * 32.0);
+        steps[verify_idx].detail = "正在加载权重至加速设备并验证 /health ...".to_string();
         emit_setup_state(app, steps, "verify", false, false, None);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 
     if !llm_ok {
         return Err((
-            4,
+            verify_idx,
             "大模型服务在 45 秒内未完成就绪检查（可尝试切换较轻模型或 Vulkan/CPU 后端）".to_string(),
         ));
     }
@@ -1488,9 +1709,22 @@ async fn verify_setup_and_persist(
     });
     st.bus.emit_snapshot(app);
 
-    steps[4].status = "done".to_string();
-    steps[4].percent = 100.0;
-    steps[4].detail = format!("全部组件已适配就绪（{}）", spec_model_label);
+    steps[verify_idx].status = "done".to_string();
+    steps[verify_idx].percent = 100.0;
+    steps[verify_idx].detail = format!("全部组件已适配就绪（{}）", spec_model_label);
     emit_setup_state(app, steps, "verify", true, false, None);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blackhole_pkg_magic_and_urls_validate_cleanly() {
+        assert!(is_valid_xar_pkg_header(b"xar!\x00\x1c\x00\x01"));
+        assert!(!is_valid_xar_pkg_header(b"<!DOCTYPE html>"));
+        let urls = blackhole_fallback_urls(DownloadMirror::CnMirror);
+        assert!(urls.iter().any(|u| u.contains("BlackHole2ch") && u.ends_with(".pkg")));
+    }
 }

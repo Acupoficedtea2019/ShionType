@@ -58,6 +58,7 @@ pub enum HotkeyAction {
     ReviewToggle,
     MeetingOfflineToggle,
     MeetingOnlineToggle,
+    MeetingPauseToggle,
     Captured(HotkeyBinding),
     CapturePreview(Vec<String>),
     CaptureCancelled,
@@ -167,6 +168,19 @@ pub struct LogicalRect {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+pub fn compute_overlay_bottom_center_pos(
+    win_w: f64,
+    win_h: f64,
+    monitor: LogicalRect,
+    top_margin: f64,
+    bottom_margin: f64,
+) -> (f64, f64) {
+    let x = monitor.x + ((monitor.w - win_w) / 2.0).max(0.0);
+    let y = monitor.y + (monitor.h - win_h - bottom_margin).max(top_margin);
+    (x, y)
 }
 
 pub fn compute_overlay_anchor_pos(
@@ -628,6 +642,23 @@ pub(crate) fn macos_modifier_keycode_is_down(keycode: u16, flags: u64) -> Option
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_top_digit_to_numpad_keycode(target_keycode: u16) -> Option<u16> {
+    match target_keycode {
+        0x1D => Some(0x52), // Digit0 <-> Numpad0
+        0x12 => Some(0x53), // Digit1 <-> Numpad1
+        0x13 => Some(0x54), // Digit2 <-> Numpad2
+        0x14 => Some(0x55), // Digit3 <-> Numpad3
+        0x15 => Some(0x56), // Digit4 <-> Numpad4
+        0x17 => Some(0x57), // Digit5 <-> Numpad5
+        0x16 => Some(0x58), // Digit6 <-> Numpad6
+        0x1A => Some(0x59), // Digit7 <-> Numpad7
+        0x1C => Some(0x5B), // Digit8 <-> Numpad8
+        0x19 => Some(0x5C), // Digit9 <-> Numpad9
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn macos_matches_binding(keycode: u16, flags: u64, binding: &HotkeyBinding) -> bool {
     if binding.key.trim().is_empty() {
         return false;
@@ -635,7 +666,9 @@ pub(crate) fn macos_matches_binding(keycode: u16, flags: u64, binding: &HotkeyBi
     let Some(target) = macos_key_name_to_keycode(&binding.key) else {
         return false;
     };
-    if keycode != target {
+    let key_matched = keycode == target
+        || macos_top_digit_to_numpad_keycode(target) == Some(keycode);
+    if !key_matched {
         return false;
     }
     let mut required_mask = 0u64;
@@ -1063,11 +1096,15 @@ pub fn inject_text_streaming(
         return Ok("空文本跳过");
     }
 
-    // Multi-line structured output uses clipboard paste so newlines are preserved safely
-    // without triggering Enter/Send in chat applications.
-    if text.contains('\n') {
+    // Multi-line or long (>36 chars) single-line output uses fast clipboard paste
+    // instead of ~4ms/char keystrokes (which adds ~1.5s for a 400-char utterance).
+    if text.contains('\n') || text.chars().count() > 36 {
         paste_text_preserving_clipboard(text, restore_delay_ms)?;
-        return Ok("结构化多行保护粘贴");
+        return Ok(if text.contains('\n') {
+            "结构化多行保护粘贴"
+        } else {
+            "保护剪贴板粘贴"
+        });
     }
 
     if use_unicode {
@@ -1280,6 +1317,17 @@ mod tests {
             12.0,
         );
         assert!(y4 >= 36.0);
+
+        // 5. Fixed bottom-center fallback (multi-monitor aware).
+        let second_mon = LogicalRect {
+            x: 1920.0,
+            y: 0.0,
+            w: 1440.0,
+            h: 900.0,
+        };
+        let (bx, by) = compute_overlay_bottom_center_pos(win_w, win_h, second_mon, 12.0, 76.0);
+        assert_eq!(bx, 1920.0 + (1440.0 - 440.0) / 2.0);
+        assert_eq!(by, 900.0 - 88.0 - 76.0);
     }
 
     #[test]
@@ -1516,6 +1564,31 @@ mod tests {
             0x13,
             K_CG_EVENT_FLAG_MASK_ALTERNATE,
             &meeting_on
+        ));
+        assert!(macos_matches_binding(
+            0x54, // Numpad2
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            &meeting_on
+        ));
+        assert!(!macos_matches_binding(
+            0x13,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_CONTROL,
+            &meeting_on
+        ));
+
+        let meeting_pause = HotkeyBinding {
+            modifiers: vec!["Alt".to_string()],
+            key: "Digit3".to_string(),
+        };
+        assert!(macos_matches_binding(
+            0x14,
+            K_CG_EVENT_FLAG_MASK_ALTERNATE | NX_DEVICE_R_ALT,
+            &meeting_pause
+        ));
+        assert!(macos_matches_binding(
+            0x55, // Numpad3
+            K_CG_EVENT_FLAG_MASK_ALTERNATE,
+            &meeting_pause
         ));
     }
 

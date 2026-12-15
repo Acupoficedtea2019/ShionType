@@ -12,12 +12,10 @@ export interface ShionTimelineFrame {
 
 const SCENARIO_SEQUENCES: Record<ShionHeroScenario, ShionTimelineFrame[]> = {
   voice: [
-    { pose: "faceLeft", ms: 6000 },
-    { pose: "faceLeftBlink", ms: 120 },
-    { pose: "faceLeft", ms: 5000 },
-    { pose: "vibeCode", ms: 5200 },
-    { pose: "vibeCodeBlink", ms: 120 },
-    { pose: "vibeCode", ms: 3500 },
+    { pose: "faceFront", ms: 5200 },
+    { pose: "faceFrontBlink", ms: 140 },
+    { pose: "faceFront", ms: 4200 },
+    { pose: "faceFrontBlink", ms: 140 },
   ],
   meeting: [
     { pose: "faceLeft", ms: 5800 },

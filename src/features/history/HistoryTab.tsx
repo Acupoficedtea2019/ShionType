@@ -18,6 +18,56 @@ import type {
   ProjectMemory,
 } from "../../types";
 
+function sanitizeHistoryBadge(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  const lower = s.toLowerCase();
+  if (lower.includes("401") || lower.includes("403") || lower.includes("unauthorized") || s.includes("认证")) {
+    return "云端认证失败";
+  }
+  if (lower.includes("402") || lower.includes("balance") || lower.includes("quota") || s.includes("余额")) {
+    return "云端余额不足";
+  }
+  if (lower.includes("429") || lower.includes("rate limit")) {
+    return "请求限流";
+  }
+  if (lower.includes("timeout") || lower.includes("timed out") || s.includes("超时")) {
+    return s.includes("直出") ? "整理超时 · 已直出" : "整理超时";
+  }
+  if (
+    lower.includes("connection refused") ||
+    lower.includes("error sending request") ||
+    lower.includes("127.0.0.1") ||
+    lower.includes("localhost") ||
+    s.includes("未连接") ||
+    s.includes("连接失败")
+  ) {
+    return s.includes("直出") ? "模型未连接 · 已直出" : "模型未连接";
+  }
+  if (s.startsWith("整理失败:") || s.startsWith("整理失败：")) {
+    return "整理失败";
+  }
+  if (s.startsWith("上屏失败:") || s.startsWith("上屏任务异常:")) {
+    return "上屏受阻";
+  }
+  if (s.startsWith("等待重试:") || s.startsWith("等待重试：")) {
+    return "等待重试（服务异常）";
+  }
+  if (s.length > 26 || lower.includes("http://") || lower.includes("https://") || s.includes("{")) {
+    return `${s.slice(0, 18)}…`;
+  }
+  return s;
+}
+
+function sanitizeTemplateBadge(raw: string): string {
+  const s = (raw || "").trim();
+  if (!s) return "语音整理";
+  if (s.startsWith("降级直出")) {
+    return "语音整理（直出）";
+  }
+  return s;
+}
+
 export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
   const {
     wt,
@@ -278,9 +328,9 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
       {!vaultStatus?.initialized ? (
         <div className="wx-card-pad vault-locked-card">
           <img
-            src={SHION_POSES.peekCover}
+            src={SHION_POSES.peekCoverClean}
             alt="Shion"
-            style={{ width: 84, height: 84, objectFit: "contain" }}
+            style={{ width: 88, height: 88, objectFit: "contain" }}
             draggable={false}
           />
           <h2 className="vault-locked-title">{wt.logs.firstSetupTitle}</h2>
@@ -296,9 +346,9 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
       ) : !vaultStatus.unlocked ? (
         <div className="wx-card-pad vault-locked-card">
           <img
-            src={SHION_POSES.peekCover}
+            src={SHION_POSES.peekCoverClean}
             alt="Shion"
-            style={{ width: 84, height: 84, objectFit: "contain" }}
+            style={{ width: 88, height: 88, objectFit: "contain" }}
             draggable={false}
           />
           <h2 className="vault-locked-title">{wt.logs.lockedTitle}</h2>
@@ -377,18 +427,12 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                   })()}
                 </button>
               </div>
-              <span
-                className={`scope-isolation-badge ${
-                  historyScope === "cloud" ? "cloud" : ""
-                }`}
-              >
-                <AppIcon name="shield" size={13} />
-                <span>
-                  {historyScope === "cloud"
-                    ? wt.scopeTabs.cloudIsolationBadge
-                    : wt.scopeTabs.localIsolationBadge}
+              {historyScope === "cloud" && wt.scopeTabs.cloudIsolationBadge && (
+                <span className="scope-isolation-badge cloud">
+                  <AppIcon name="shield" size={13} />
+                  <span>{wt.scopeTabs.cloudIsolationBadge}</span>
                 </span>
-              </span>
+              )}
             </div>
 
             <div className="history-toolbar">
@@ -402,7 +446,7 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                         : ""
                   }`}
                 >
-                  {workerStatus?.message || wt.logs.defaultPathHint}
+                  {sanitizeHistoryBadge(workerStatus?.message || wt.logs.defaultPathHint)}
                 </span>
               </div>
               <div className="wx-row-actions">
@@ -420,12 +464,7 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
           {historySubTab === "timeline" ? (
             <>
               <div className="wx-card-pad timeline-card" ref={timelineCardRef}>
-                <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                  <div className="wx-row-title">{wt.logs.timelineTitle}</div>
-                  <span className="wx-row-desc" style={{ marginTop: 0 }}>
-                    {wt.logs.hoverKeywordsHint}
-                  </span>
-                </div>
+                <div className="wx-row-title">{wt.logs.timelineTitle}</div>
 
                 {timeline.length === 0 ? (
                   <div className="wx-row-desc" style={{ padding: "8px 0" }}>
@@ -436,7 +475,31 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                 ) : (
                   <div className="timeline-track-outer" ref={timelineTrackRef}>
                     <div className="timeline-track-wrap">
-                      <div className="timeline-axis-line" aria-hidden="true" />
+                      <div className="timeline-axis-rail" aria-hidden="true">
+                        <span className="timeline-axis-origin" />
+                        <span className="timeline-axis-beam" />
+                        <svg
+                          className="timeline-axis-arrow"
+                          width="18"
+                          height="14"
+                          viewBox="0 0 18 14"
+                          fill="none"
+                        >
+                          <path
+                            d="M1 7H15.5M15.5 7L10.5 2M15.5 7L10.5 12"
+                            stroke="url(#timelineArrowGrad)"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          <defs>
+                            <linearGradient id="timelineArrowGrad" x1="1" y1="7" x2="16" y2="7" gradientUnits="userSpaceOnUse">
+                              <stop offset="0%" stopColor="#60a5fa" />
+                              <stop offset="100%" stopColor="#2563eb" />
+                            </linearGradient>
+                          </defs>
+                        </svg>
+                      </div>
                       {orderedTimeline.map((node, idx) => {
                         const active = node.date === selectedDate;
                         const isTop = idx % 2 === 0;
@@ -781,6 +844,9 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                     <div className="detail-entries-list">
                       {dayDetail.entries
                         .filter((entry) => {
+                          if (!entry.polished_text?.trim() && !entry.raw_text?.trim()) {
+                            return false;
+                          }
                           const q = logSearch.trim().toLowerCase();
                           if (!q) return true;
                           return (
@@ -805,7 +871,7 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                               <div className="detail-entry-meta">
                                 <span>
                                   <span className="detail-entry-time">{entry.time}</span> ·{" "}
-                                  {entry.mode_label} ({entry.template_label} · {entry.model}
+                                  {entry.mode_label} ({sanitizeTemplateBadge(entry.template_label)} · {entry.model}
                                   {entry.duration_ms !== null ? ` · ${entry.duration_ms} ms` : ""})
                                   {entry.app_context && (
                                     <span className="detail-app-badge">{entry.app_context}</span>
@@ -815,7 +881,7 @@ export function HistoryTab({ shellEl }: { shellEl: HTMLDivElement | null }) {
                                   )}
                                 </span>
                                 <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                                  <span>{entry.delivery_status}</span>
+                                  <span>{sanitizeHistoryBadge(entry.delivery_status)}</span>
                                   {!isEditingThis && (
                                     <button
                                       type="button"

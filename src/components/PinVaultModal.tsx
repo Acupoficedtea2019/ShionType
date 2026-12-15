@@ -394,8 +394,8 @@ export function PinVaultModal({
   const shionGuardianPoseKey: ShionPoseKey = recentErrorPose
     ? "confused"
     : masked
-      ? "peekCover"
-      : "peekGap";
+      ? "peekCoverClean"
+      : "peekGapClean";
 
   const title =
     mode === "setup"
@@ -415,7 +415,7 @@ export function PinVaultModal({
           : step === 2
             ? copy.changeStepNew
             : copy.changeStepConfirm
-        : copy.unlockSubtitle;
+        : "";
 
   return (
     <div className="pin-modal-backdrop" onMouseDown={onClose}>
@@ -424,25 +424,10 @@ export function PinVaultModal({
         onMouseDown={(e) => e.stopPropagation()}
         key={`${mode}-${step}`}
       >
-        <div className="pin-modal-header">
-          <div className="pin-modal-guardian" aria-hidden="true">
-            <ShionSprite
-              pose={shionGuardianPoseKey}
-              size={68}
-              mirror={false}
-              className="pin-modal-guardian-img"
-            />
-          </div>
-          <div className="pin-modal-title-group">
-            <h3 className="pin-modal-title" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <AppIcon name="lock" size={16} style={{ color: "var(--accent)" }} />
-              {title}
-            </h3>
-            <p className="pin-modal-subtitle">{subtitle}</p>
-          </div>
+        <div className="pin-modal-header-centered">
           <button
             type="button"
-            className="wx-btn-icon"
+            className="wx-btn-icon pin-modal-eye-btn"
             onClick={() => setMasked((v) => !v)}
             title={masked ? copy.showPin : copy.hidePin}
             aria-label={masked ? copy.showPin : copy.hidePin}
@@ -453,9 +438,18 @@ export function PinVaultModal({
               {masked && <line x1="4" y1="20" x2="20" y2="4" strokeLinecap="round" />}
             </svg>
           </button>
+          <ShionSprite
+            pose={shionGuardianPoseKey}
+            size={84}
+            mirror={false}
+            className="pin-modal-guardian-img-centered"
+          />
+          <h3 className="pin-modal-title-centered">
+            <AppIcon name="lock" size={16} style={{ color: "var(--accent)" }} />
+            <span>{title}</span>
+          </h3>
+          {subtitle && <p className="pin-modal-subtitle-centered">{subtitle}</p>}
         </div>
-
-        <div className="pin-modal-rule">{copy.pinRuleHint}</div>
 
         {mode === "unlock" && (
           <PinBoxes

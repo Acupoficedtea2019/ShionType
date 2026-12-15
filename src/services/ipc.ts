@@ -8,6 +8,7 @@ import type {
   AudioDeviceInfo,
   CloudApiConfig,
   CloudApiFormat,
+  CloudUsageSummary,
   DailyProjectSummary,
   DayReviewDetail,
   DetectedCloudEndpoint,
@@ -31,6 +32,7 @@ import type {
   RecordScope,
   SetupProgressEvent,
   SetupRequest,
+  SystemAudioCaptureStatus,
   SystemHardwareInfo,
   SystemPromptConfig,
   TimelineDayNode,
@@ -41,7 +43,7 @@ import type {
 
 export type { UnlistenFn };
 
-export type MacosPrivacyKind = "accessibility" | "input" | "mic";
+export type MacosPrivacyKind = "accessibility" | "input" | "mic" | "audio_midi";
 
 export interface BackendEventMap {
   "state-changed": AppSnapshot;
@@ -115,6 +117,7 @@ export const ipc = {
   // Meeting
   startMeeting: (mode: MeetingMode) => invoke<MeetingLiveState>("start_meeting", { mode }),
   stopMeeting: () => invoke<MeetingLiveState>("stop_meeting"),
+  togglePauseMeeting: () => invoke<MeetingLiveState>("toggle_pause_meeting"),
   listMeetingRecords: (scope: RecordScope) =>
     invoke<MeetingRecordSummary[]>("list_meeting_records", { scope }),
   loadMeetingRecord: (id: string, scope: RecordScope) =>
@@ -241,8 +244,17 @@ export const ipc = {
   }) => invoke<DetectedCloudEndpoint>("detect_cloud_api_config", params),
   testCloudApiConnection: (cloudApi: CloudApiConfig) =>
     invoke<LlmHealthStatus>("test_cloud_api_connection", { cloudApi }),
+  getCloudUsageSummary: () => invoke<CloudUsageSummary>("get_cloud_usage_summary"),
+  resetCloudUsage: () => invoke<CloudUsageSummary>("reset_cloud_usage"),
+  setCloudUsageRates: (params: {
+    inputPerM: number | null;
+    outputPerM: number | null;
+    currency: string;
+  }) => invoke<CloudUsageSummary>("set_cloud_usage_rates", params),
   clearCloudApiKey: () => invoke<AppSnapshot>("clear_cloud_api_key"),
   detectSystemHardware: () => invoke<SystemHardwareInfo>("detect_system_hardware"),
+  checkSystemAudioStatus: () => invoke<SystemAudioCaptureStatus>("check_system_audio_status"),
+  installVirtualAudioDriver: () => invoke<SystemAudioCaptureStatus>("install_virtual_audio_driver"),
   startSetupInstall: (request: SetupRequest) =>
     invoke<void>("start_setup_install", { request }),
   cancelSetupInstall: () => invoke<void>("cancel_setup_install"),

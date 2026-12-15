@@ -49,6 +49,9 @@ if [ -f "$INFO_PLIST" ]; then
   if ! /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'ShionType needs microphone access for offline speech-to-text transcription. / ShionType 需要使用麦克风采集语音并完全在本地进行语音转文字。'" "$INFO_PLIST"
   fi
+  if ! /usr/libexec/PlistBuddy -c "Print :NSAudioCaptureUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
+    /usr/libexec/PlistBuddy -c "Add :NSAudioCaptureUsageDescription string 'ShionType needs system audio access for online dual-track meeting recording. / ShionType 需要捕获系统音频以录制线上会议双轨音频。'" "$INFO_PLIST"
+  fi
   if ! /usr/libexec/PlistBuddy -c "Print :NSAppleEventsUsageDescription" "$INFO_PLIST" >/dev/null 2>&1; then
     /usr/libexec/PlistBuddy -c "Add :NSAppleEventsUsageDescription string 'ShionType needs Accessibility access to insert transcribed text into your active app. / ShionType 需要通过辅助功能向目标应用输入框自动输入整理后的文字。'" "$INFO_PLIST"
   fi

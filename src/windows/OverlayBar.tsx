@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ipc, listenEvent } from "../services/ipc";
 import type { ShionPoseKey } from "../components/AppIcon";
 import {
@@ -48,7 +48,6 @@ export function OverlayBar() {
   const speechStartMsRef = useRef<number>(0);
   const wasLongRef = useRef<boolean>(false);
   const lastPartialLenRef = useRef<number>(0);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const markSpeechActive = () => {
     const now = Date.now();
@@ -193,7 +192,8 @@ export function OverlayBar() {
     };
   }, []);
 
-  const isMeetingRecording = meeting?.status === "recording";
+  const isMeetingPaused = meeting?.status === "paused";
+  const isMeetingRecording = meeting?.status === "recording" || isMeetingPaused;
   const isMeetingProcessing =
     meeting?.status === "downloading_models" ||
     meeting?.status === "diarizing" ||
@@ -276,7 +276,7 @@ export function OverlayBar() {
         if (cycleTimer !== null) window.clearInterval(cycleTimer);
       };
     }
-    if (phase === "listening" || isMeetingRecording) {
+    if (phase === "listening" || (isMeetingRecording && !isMeetingPaused)) {
       if (isSpeaking) {
         let tick = 0;
         let writeInterval: number | null = null;
@@ -331,7 +331,12 @@ export function OverlayBar() {
   let displayText = ot.listeningHint;
   let badgeText: string | undefined;
 
-  if (isMeetingRecording) {
+  if (isMeetingPaused) {
+    kind = "meeting_rec";
+    const clock = formatMeetingClock(meeting?.elapsed_sec ?? 0);
+    badgeText = ot.meetingPausedBadge(clock);
+    displayText = ot.meetingPausedHint;
+  } else if (isMeetingRecording) {
     kind = "meeting_rec";
     const clock = formatMeetingClock(meeting?.elapsed_sec ?? 0);
     badgeText =
@@ -351,10 +356,16 @@ export function OverlayBar() {
     displayText = ot.doneToast;
   } else if (toast?.kind === "error" && phase === "idle") {
     kind = "error";
-    displayText = toast.message?.slice(0, 34) || ot.errorToast;
+    const rawMsg = toast.message?.trim() || "";
+    displayText =
+      rawMsg && !rawMsg.includes("http://") && !rawMsg.includes("https://") && rawMsg.length <= 28
+        ? rawMsg
+        : rawMsg.length > 28
+          ? `${rawMsg.slice(0, 26)}…`
+          : ot.errorToast;
   } else if (toast?.kind === "preview" && phase === "idle") {
     kind = "listening";
-    displayText = ot.listeningHint;
+    displayText = toast.message?.trim() || ot.listeningHint;
   } else if (phase === "polishing") {
     kind = "polishing";
     displayText = ot.polishingShort;
@@ -377,12 +388,6 @@ export function OverlayBar() {
     displayText = "";
   }
 
-  useLayoutEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollLeft = scrollRef.current.scrollWidth;
-    }
-  }, [displayText]);
-
   if (isIdleHidden) {
     return null;
   }
@@ -397,7 +402,6 @@ export function OverlayBar() {
         badgeText={badgeText}
         speakingActive={isSpeaking && (phase === "listening" || isMeetingRecording)}
         audioLevel={audioLevel}
-        scrollRef={scrollRef}
       />
     </div>
   );

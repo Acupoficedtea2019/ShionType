@@ -1,15 +1,16 @@
 use crate::platform::{
-    compute_overlay_anchor_pos, CaptureOutcome, HotkeyAction, HotkeyCaptureState, LogicalRect,
+    compute_overlay_anchor_pos, compute_overlay_bottom_center_pos, CaptureOutcome, HotkeyAction,
+    HotkeyCaptureState, LogicalRect,
 };
 use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{LogicalPosition, Position};
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT,
-    S_FALSE, S_OK, WAIT_OBJECT_0, WPARAM,
+    RECT, S_FALSE, S_OK, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Gdi::ClientToScreen;
@@ -39,19 +40,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, FindWindowW, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    BringWindowToTop, CallNextHookEx, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, PostThreadMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
     GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, SM_CXSCREEN,
     SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
     SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_BORDER, WS_CAPTION, WS_DLGFRAME,
+    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_BORDER, WS_CAPTION,
+    WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
     WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-fn detect_cursor_anchor_physical() -> Option<LogicalRect> {
+fn detect_win32_caret_anchor_physical() -> Option<LogicalRect> {
     unsafe {
         let mut info = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -76,39 +78,117 @@ fn detect_cursor_anchor_physical() -> Option<LogicalRect> {
                 }
             }
         }
-
-        let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_ok() {
-            return Some(LogicalRect {
-                x: pt.x as f64,
-                y: pt.y as f64,
-                w: 6.0,
-                h: 18.0,
-            });
-        }
     }
     None
+}
+
+fn detect_dialog_anchor_physical() -> Option<LogicalRect> {
+    unsafe {
+        let fg_hwnd = GetForegroundWindow();
+        if !fg_hwnd.0.is_null() {
+            let fg_class = foreground_window_class_name(fg_hwnd);
+            if is_non_editable_shell_class(&fg_class) {
+                return None;
+            }
+            let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let should_uninit = com_hr == S_OK || com_hr == S_FALSE;
+            let uia_anchor = (|| -> Option<LogicalRect> {
+                let uia: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+                let elem = uia.GetFocusedElement().ok()?;
+                if let Ok(enabled) = elem.CurrentIsEnabled() {
+                    if !enabled.as_bool() {
+                        return None;
+                    }
+                }
+                let mut editable = false;
+                if let Ok(unk) = elem.GetCurrentPattern(UIA_ValuePatternId) {
+                    if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+                        if let Ok(ro) = vp.CurrentIsReadOnly() {
+                            if !ro.as_bool() {
+                                editable = true;
+                            }
+                        }
+                    }
+                }
+                if !editable {
+                    if let Ok(ctrl) = elem.CurrentControlType() {
+                        if ctrl == UIA_EditControlTypeId
+                            || ctrl == UIA_ComboBoxControlTypeId
+                            || elem.GetCurrentPattern(UIA_TextEditPatternId).is_ok()
+                            || (ctrl == UIA_DocumentControlTypeId
+                                && is_terminal_window_class(&fg_class))
+                        {
+                            editable = true;
+                        }
+                    } else if elem.GetCurrentPattern(UIA_TextEditPatternId).is_ok() {
+                        editable = true;
+                    }
+                }
+                if !editable {
+                    return None;
+                }
+
+                let rect = elem.CurrentBoundingRectangle().ok()?;
+                let w = (rect.right - rect.left) as f64;
+                let h = (rect.bottom - rect.top) as f64;
+                if w <= 12.0 || h <= 12.0 {
+                    return None;
+                }
+                // Compact dialog / chat input boxes anchor cleanly at their top-left start origin;
+                // very tall multi-line editors try exact caret first, falling back to box origin.
+                if h <= 320.0 {
+                    return Some(LogicalRect {
+                        x: rect.left as f64,
+                        y: rect.top as f64,
+                        w: 4.0,
+                        h,
+                    });
+                }
+                if let Some(caret_rect) = detect_win32_caret_anchor_physical() {
+                    return Some(caret_rect);
+                }
+                Some(LogicalRect {
+                    x: rect.left as f64,
+                    y: rect.top as f64,
+                    w: 4.0,
+                    h: 24.0,
+                })
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            if uia_anchor.is_some() {
+                return uia_anchor;
+            }
+        }
+    }
+
+    // Classic Win32 caret fallback only (never mouse cursor position).
+    detect_win32_caret_anchor_physical()
 }
 
 pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
     let monitors = window.available_monitors().unwrap_or_default();
     let fallback_mon = window.primary_monitor().ok().flatten();
 
-    if let Some(anchor_phys) = detect_cursor_anchor_physical() {
-        let matched = monitors
+    let find_monitor_for_point = |px: f64, py: f64| {
+        monitors
             .iter()
             .find(|m| {
                 let p = m.position();
                 let s = m.size();
-                anchor_phys.x >= p.x as f64
-                    && anchor_phys.x <= (p.x + s.width as i32) as f64
-                    && anchor_phys.y >= p.y as f64
-                    && anchor_phys.y <= (p.y + s.height as i32) as f64
+                px >= p.x as f64
+                    && px <= (p.x + s.width as i32) as f64
+                    && py >= p.y as f64
+                    && py <= (p.y + s.height as i32) as f64
             })
             .or_else(|| monitors.first())
-            .or(fallback_mon.as_ref());
+            .or(fallback_mon.as_ref())
+    };
 
-        if let Some(m) = matched {
+    if let Some(anchor_phys) = detect_dialog_anchor_physical() {
+        if let Some(m) = find_monitor_for_point(anchor_phys.x, anchor_phys.y) {
             let scale = m.scale_factor().max(0.5);
             let mp = m.position();
             let ms = m.size();
@@ -134,12 +214,56 @@ pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
                 win_h,
                 mon_logical,
                 12.0,
-                64.0,
+                68.0,
                 12.0,
             );
             let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
             return;
         }
+    }
+
+    // No active dialog / input focus: fix overlay at bottom-center of the active display.
+    let fg_center = unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() {
+            let mut rect = RECT::default();
+            if GetWindowRect(fg, &mut rect).is_ok()
+                && rect.right > rect.left
+                && rect.bottom > rect.top
+            {
+                Some((
+                    (rect.left + rect.right) as f64 / 2.0,
+                    (rect.top + rect.bottom) as f64 / 2.0,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let target_mon = fg_center
+        .and_then(|(cx, cy)| find_monitor_for_point(cx, cy))
+        .or_else(|| monitors.first())
+        .or(fallback_mon.as_ref());
+
+    if let Some(m) = target_mon {
+        let scale = m.scale_factor().max(0.5);
+        let mp = m.position();
+        let ms = m.size();
+        let mon_logical = LogicalRect {
+            x: mp.x as f64 / scale,
+            y: mp.y as f64 / scale,
+            w: ms.width as f64 / scale,
+            h: ms.height as f64 / scale,
+        };
+        let (win_w, win_h) = window
+            .outer_size()
+            .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+            .unwrap_or((340.0, 44.0));
+        let (x, y) = compute_overlay_bottom_center_pos(win_w, win_h, mon_logical, 12.0, 76.0);
+        let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
+        return;
     }
 
     unsafe {
@@ -148,10 +272,15 @@ pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
         let scale = window.scale_factor().unwrap_or(1.0).max(0.5);
         let (win_w, win_h) = window
             .outer_size()
-            .map(|s| (s.width as f64, s.height as f64))
-            .unwrap_or((340.0 * scale, 44.0 * scale));
-        let x = ((screen_w as f64 - win_w) / 2.0).max(0.0) / scale;
-        let y = (screen_h as f64 - win_h - 88.0 * scale).max(0.0) / scale;
+            .map(|s| (s.width as f64 / scale, s.height as f64 / scale))
+            .unwrap_or((340.0, 44.0));
+        let mon_logical = LogicalRect {
+            x: 0.0,
+            y: 0.0,
+            w: screen_w as f64 / scale,
+            h: screen_h as f64 / scale,
+        };
+        let (x, y) = compute_overlay_bottom_center_pos(win_w, win_h, mon_logical, 12.0, 76.0);
         let _ = window.set_position(Position::Logical(LogicalPosition::new(x, y)));
     }
 }
@@ -861,25 +990,88 @@ pub fn vk_to_key_name(vk: u32) -> Option<String> {
     }
 }
 
+const MOD_BIT_LALT: u8 = 1 << 0;
+const MOD_BIT_RALT: u8 = 1 << 1;
+const MOD_BIT_LCTRL: u8 = 1 << 2;
+const MOD_BIT_RCTRL: u8 = 1 << 3;
+const MOD_BIT_LSHIFT: u8 = 1 << 4;
+const MOD_BIT_RSHIFT: u8 = 1 << 5;
+const MOD_BIT_LWIN: u8 = 1 << 6;
+const MOD_BIT_RWIN: u8 = 1 << 7;
+
+fn vk_to_mod_bits(vk: u32) -> u8 {
+    match vk {
+        0xA4 => MOD_BIT_LALT,
+        0xA5 => MOD_BIT_RALT,
+        0x12 => MOD_BIT_LALT | MOD_BIT_RALT,
+        0xA2 => MOD_BIT_LCTRL,
+        0xA3 => MOD_BIT_RCTRL,
+        0x11 => MOD_BIT_LCTRL | MOD_BIT_RCTRL,
+        0xA0 => MOD_BIT_LSHIFT,
+        0xA1 => MOD_BIT_RSHIFT,
+        0x10 => MOD_BIT_LSHIFT | MOD_BIT_RSHIFT,
+        0x5B => MOD_BIT_LWIN,
+        0x5C => MOD_BIT_RWIN,
+        _ => 0,
+    }
+}
+
+fn canonical_modifier_group(modifier: &str) -> Option<&'static str> {
+    match modifier.trim() {
+        "Alt" | "Option" => Some("Alt"),
+        "Ctrl" | "Control" => Some("Ctrl"),
+        "Shift" => Some("Shift"),
+        "Win" | "Super" | "Cmd" | "Command" | "Meta" => Some("Win"),
+        _ => None,
+    }
+}
+
+fn modifier_bits_for_group(group: &str) -> u8 {
+    match canonical_modifier_group(group) {
+        Some("Alt") => MOD_BIT_LALT | MOD_BIT_RALT,
+        Some("Ctrl") => MOD_BIT_LCTRL | MOD_BIT_RCTRL,
+        Some("Shift") => MOD_BIT_LSHIFT | MOD_BIT_RSHIFT,
+        Some("Win") => MOD_BIT_LWIN | MOD_BIT_RWIN,
+        _ => 0,
+    }
+}
+
+fn vk_intrinsic_modifier_group(vk: u32) -> Option<&'static str> {
+    match vk {
+        0x12 | 0xA4 | 0xA5 => Some("Alt"),
+        0x11 | 0xA2 | 0xA3 => Some("Ctrl"),
+        0x10 | 0xA0 | 0xA1 => Some("Shift"),
+        0x5B | 0x5C => Some("Win"),
+        _ => None,
+    }
+}
+
+fn digits_match_vk(vk: u32, target_vk: u32) -> bool {
+    if vk == target_vk {
+        return true;
+    }
+    (0x30..=0x39).contains(&target_vk) && vk == (0x60 + (target_vk - 0x30))
+}
+
 fn is_modifier_pressed(modifier: &str) -> bool {
     unsafe {
-        match modifier {
-            "Alt" => {
+        match canonical_modifier_group(modifier) {
+            Some("Alt") => {
                 (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA4) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA5) as u16 & 0x8000) != 0
             }
-            "Ctrl" => {
+            Some("Ctrl") => {
                 (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA2) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA3) as u16 & 0x8000) != 0
             }
-            "Shift" => {
+            Some("Shift") => {
                 (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA0) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0xA1) as u16 & 0x8000) != 0
             }
-            "Win" | "Super" => {
+            Some("Win") => {
                 (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
                     || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0
             }
@@ -888,12 +1080,16 @@ fn is_modifier_pressed(modifier: &str) -> bool {
     }
 }
 
+fn is_modifier_pressed_with_swallowed(swallowed_mods: u8, modifier: &str) -> bool {
+    (swallowed_mods & modifier_bits_for_group(modifier)) != 0 || is_modifier_pressed(modifier)
+}
+
 fn vk_matches_modifier(vk: u32, modifier: &str) -> bool {
-    match modifier {
-        "Alt" => vk == 0x12 || vk == 0xA4 || vk == 0xA5,
-        "Ctrl" => vk == 0x11 || vk == 0xA2 || vk == 0xA3,
-        "Shift" => vk == 0x10 || vk == 0xA0 || vk == 0xA1,
-        "Win" | "Super" => vk == 0x5B || vk == 0x5C,
+    match canonical_modifier_group(modifier) {
+        Some("Alt") => vk == 0x12 || vk == 0xA4 || vk == 0xA5,
+        Some("Ctrl") => vk == 0x11 || vk == 0xA2 || vk == 0xA3,
+        Some("Shift") => vk == 0x10 || vk == 0xA0 || vk == 0xA1,
+        Some("Win") => vk == 0x5B || vk == 0x5C,
         _ => false,
     }
 }
@@ -922,18 +1118,49 @@ fn send_menu_mask_key() {
     let _ = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
 }
 
-fn matches_binding(vk: u32, binding: &HotkeyBinding) -> bool {
+fn vk_matches_binding_with_state<F, G>(
+    vk: u32,
+    binding: &HotkeyBinding,
+    swallowed_mods: u8,
+    async_group_pressed: F,
+    async_vk_pressed: G,
+) -> bool
+where
+    F: Fn(&str) -> bool,
+    G: Fn(u32) -> bool,
+{
     if binding.key.trim().is_empty() {
         return false;
     }
     let Some(target_vk) = key_name_to_vk(&binding.key) else {
         return false;
     };
-    if vk == target_vk {
-        return binding
-            .modifiers
-            .iter()
-            .all(|m| is_modifier_pressed(m.as_str()));
+    let group_down = |g: &str| -> bool {
+        (swallowed_mods & modifier_bits_for_group(g)) != 0 || async_group_pressed(g)
+    };
+    let no_extra_modifiers = |allowed_intrinsic: Option<&str>| -> bool {
+        const GROUPS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
+        for g in GROUPS {
+            if allowed_intrinsic == Some(g) {
+                continue;
+            }
+            if binding
+                .modifiers
+                .iter()
+                .any(|m| canonical_modifier_group(m.as_str()) == Some(g))
+            {
+                continue;
+            }
+            if group_down(g) {
+                return false;
+            }
+        }
+        true
+    };
+
+    if digits_match_vk(vk, target_vk) {
+        return binding.modifiers.iter().all(|m| group_down(m.as_str()))
+            && no_extra_modifiers(vk_intrinsic_modifier_group(target_vk));
     }
     if is_modifier_vk(target_vk)
         && !binding.modifiers.is_empty()
@@ -942,14 +1169,49 @@ fn matches_binding(vk: u32, binding: &HotkeyBinding) -> bool {
             .iter()
             .any(|m| vk_matches_modifier(vk, m.as_str()))
     {
-        let target_held = unsafe { (GetAsyncKeyState(target_vk as i32) as u16 & 0x8000) != 0 };
+        let target_held =
+            (swallowed_mods & vk_to_mod_bits(target_vk)) != 0 || async_vk_pressed(target_vk);
         return target_held
             && binding
                 .modifiers
                 .iter()
-                .all(|m| vk_matches_modifier(vk, m.as_str()) || is_modifier_pressed(m.as_str()));
+                .all(|m| vk_matches_modifier(vk, m.as_str()) || group_down(m.as_str()))
+            && no_extra_modifiers(vk_intrinsic_modifier_group(target_vk));
     }
     false
+}
+
+fn matches_binding(vk: u32, binding: &HotkeyBinding, swallowed_mods: u8) -> bool {
+    vk_matches_binding_with_state(
+        vk,
+        binding,
+        swallowed_mods,
+        is_modifier_pressed,
+        |target_vk| unsafe { (GetAsyncKeyState(target_vk as i32) as u16 & 0x8000) != 0 },
+    )
+}
+
+static HOOK_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn hook_now_ms() -> u64 {
+    let origin = HOOK_EPOCH.get_or_init(Instant::now);
+    (origin.elapsed().as_millis().min((u64::MAX - 1) as u128) as u64).saturating_add(1)
+}
+
+fn try_latch_meeting_press(slot_ms: &AtomicU64, now_ms: u64) -> bool {
+    const REPEAT_DEBOUNCE_MS: u64 = 650;
+    loop {
+        let prev = slot_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < REPEAT_DEBOUNCE_MS {
+            return false;
+        }
+        if slot_ms
+            .compare_exchange_weak(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
 }
 
 struct HookSharedState {
@@ -957,14 +1219,46 @@ struct HookSharedState {
     capture_mode: Arc<AtomicBool>,
     capture_state: Mutex<HotkeyCaptureState>,
     suppress_vk_until_up: AtomicU32,
+    swallowed_modifiers: AtomicU8,
     toggle_active: Arc<AtomicBool>,
     event_tx: mpsc::Sender<HotkeyAction>,
     hold_held: AtomicBool,
     hold_menu_mask_pending: AtomicBool,
     toggle_key_held: AtomicBool,
     review_held: AtomicBool,
-    meeting_offline_held: AtomicBool,
-    meeting_online_held: AtomicBool,
+    meeting_offline_held_ms: AtomicU64,
+    meeting_online_held_ms: AtomicU64,
+    meeting_pause_held_ms: AtomicU64,
+}
+
+impl HookSharedState {
+    fn clear_key_up_latches(&self, cfg: &HotkeyRuntimeConfig, vk: u32) {
+        if let Some(ref tb) = cfg.toggle_binding {
+            if key_name_to_vk(&tb.key) == Some(vk) {
+                self.toggle_key_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref rb) = cfg.review_binding {
+            if key_name_to_vk(&rb.key) == Some(vk) {
+                self.review_held.store(false, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mb1) = cfg.meeting_offline_binding {
+            if key_name_to_vk(&mb1.key).is_some_and(|tv| digits_match_vk(vk, tv)) {
+                self.meeting_offline_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mb2) = cfg.meeting_online_binding {
+            if key_name_to_vk(&mb2.key).is_some_and(|tv| digits_match_vk(vk, tv)) {
+                self.meeting_online_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
+        if let Some(ref mb3) = cfg.meeting_pause_binding {
+            if key_name_to_vk(&mb3.key).is_some_and(|tv| digits_match_vk(vk, tv)) {
+                self.meeting_pause_held_ms.store(0, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 static HOOK_STATE: OnceLock<HookSharedState> = OnceLock::new();
@@ -975,9 +1269,14 @@ pub fn reset_hotkey_capture_state() {
             st.reset();
         }
         shared.suppress_vk_until_up.store(0, Ordering::SeqCst);
+        shared.swallowed_modifiers.store(0, Ordering::SeqCst);
         shared.hold_held.store(false, Ordering::SeqCst);
         shared.hold_menu_mask_pending.store(false, Ordering::SeqCst);
         shared.toggle_key_held.store(false, Ordering::SeqCst);
+        shared.review_held.store(false, Ordering::SeqCst);
+        shared.meeting_offline_held_ms.store(0, Ordering::SeqCst);
+        shared.meeting_online_held_ms.store(0, Ordering::SeqCst);
+        shared.meeting_pause_held_ms.store(0, Ordering::SeqCst);
     }
 }
 
@@ -1004,6 +1303,13 @@ unsafe extern "system" fn ll_keyboard_proc(
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let vk = kb.vkCode;
+
+    if is_up {
+        let mod_bits = vk_to_mod_bits(vk);
+        if mod_bits != 0 {
+            shared.swallowed_modifiers.fetch_and(!mod_bits, Ordering::SeqCst);
+        }
+    }
 
     if shared.capture_mode.load(Ordering::Relaxed) {
         if let Some(key_name) = vk_to_key_name(vk) {
@@ -1046,6 +1352,12 @@ unsafe extern "system" fn ll_keyboard_proc(
         return CallNextHookEx(None, n_code, w_param, l_param);
     }
 
+    if is_up {
+        if let Ok(cfg_guard) = shared.config.try_read() {
+            shared.clear_key_up_latches(&cfg_guard, vk);
+        }
+    }
+
     let suppressed_vk = shared.suppress_vk_until_up.load(Ordering::Relaxed);
     if suppressed_vk != 0 && vk == suppressed_vk {
         if is_down {
@@ -1063,7 +1375,7 @@ unsafe extern "system" fn ll_keyboard_proc(
         return CallNextHookEx(None, n_code, w_param, l_param);
     };
 
-    // Always release debounce latches on key-up so keys never stick if disabled mid-press.
+    // Always release hold menu mask and key latches on key-up.
     if is_up {
         if !shared.hold_held.load(Ordering::Relaxed)
             && cfg
@@ -1077,55 +1389,63 @@ unsafe extern "system" fn ll_keyboard_proc(
         {
             send_menu_mask_key();
         }
-        if let Some(ref tb) = cfg.toggle_binding {
-            if key_name_to_vk(&tb.key) == Some(vk) {
-                shared.toggle_key_held.store(false, Ordering::SeqCst);
-            }
-        }
-        if let Some(ref rb) = cfg.review_binding {
-            if key_name_to_vk(&rb.key) == Some(vk) {
-                shared.review_held.store(false, Ordering::SeqCst);
-            }
-        }
-        if let Some(ref mb1) = cfg.meeting_offline_binding {
-            if key_name_to_vk(&mb1.key) == Some(vk) {
-                shared.meeting_offline_held.store(false, Ordering::SeqCst);
-            }
-        }
-        if let Some(ref mb2) = cfg.meeting_online_binding {
-            if key_name_to_vk(&mb2.key) == Some(vk) {
-                shared.meeting_online_held.store(false, Ordering::SeqCst);
-            }
-        }
+        shared.clear_key_up_latches(&cfg, vk);
     }
 
-    // Meeting Mode hotkeys (default Alt+1 / Alt+2) take precedence even if RightAlt started Hold-to-Talk.
+    let swallowed_mods = shared.swallowed_modifiers.load(Ordering::Relaxed);
+
+    // Meeting Mode hotkeys (default Alt+1 / Alt+2 / Alt+3) take precedence even if RightAlt started Hold-to-Talk.
     if cfg.global_enabled && cfg.meeting_enabled && is_down {
-        if let Some(ref mb1) = cfg.meeting_offline_binding {
-            if matches_binding(vk, mb1) {
-                if shared.hold_held.swap(false, Ordering::SeqCst)
-                    || shared.toggle_active.load(Ordering::Relaxed)
-                {
-                    let _ = shared.event_tx.send(HotkeyAction::CancelListening);
-                }
-                if !shared.meeting_offline_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::MeetingOfflineToggle);
-                }
-                return LRESULT(1);
+        let matched_meeting = if cfg
+            .meeting_offline_binding
+            .as_ref()
+            .is_some_and(|b| matches_binding(vk, b, swallowed_mods))
+        {
+            Some((
+                &shared.meeting_offline_held_ms,
+                HotkeyAction::MeetingOfflineToggle,
+            ))
+        } else if cfg
+            .meeting_online_binding
+            .as_ref()
+            .is_some_and(|b| matches_binding(vk, b, swallowed_mods))
+        {
+            Some((
+                &shared.meeting_online_held_ms,
+                HotkeyAction::MeetingOnlineToggle,
+            ))
+        } else if cfg
+            .meeting_pause_binding
+            .as_ref()
+            .is_some_and(|b| matches_binding(vk, b, swallowed_mods))
+        {
+            Some((
+                &shared.meeting_pause_held_ms,
+                HotkeyAction::MeetingPauseToggle,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((held_slot, action)) = matched_meeting {
+            shared.hold_menu_mask_pending.store(false, Ordering::SeqCst);
+            if shared.hold_held.swap(false, Ordering::SeqCst)
+                || shared.toggle_active.load(Ordering::Relaxed)
+            {
+                let _ = shared.event_tx.send(HotkeyAction::CancelListening);
             }
-        }
-        if let Some(ref mb2) = cfg.meeting_online_binding {
-            if matches_binding(vk, mb2) {
-                if shared.hold_held.swap(false, Ordering::SeqCst)
-                    || shared.toggle_active.load(Ordering::Relaxed)
-                {
-                    let _ = shared.event_tx.send(HotkeyAction::CancelListening);
-                }
-                if !shared.meeting_online_held.swap(true, Ordering::SeqCst) {
-                    let _ = shared.event_tx.send(HotkeyAction::MeetingOnlineToggle);
-                }
-                return LRESULT(1);
+            if is_modifier_pressed_with_swallowed(swallowed_mods, "Alt")
+                || is_modifier_pressed_with_swallowed(swallowed_mods, "Win")
+            {
+                send_menu_mask_key();
             }
+            if !is_modifier_vk(vk) {
+                shared.suppress_vk_until_up.store(vk, Ordering::SeqCst);
+            }
+            if try_latch_meeting_press(held_slot, hook_now_ms()) {
+                let _ = shared.event_tx.send(action);
+            }
+            return LRESULT(1);
         }
     }
 
@@ -1186,7 +1506,7 @@ unsafe extern "system" fn ll_keyboard_proc(
             return LRESULT(1);
         }
         if let Some(ref toggle_hk) = cfg.toggle_binding {
-            if is_down && matches_binding(vk, toggle_hk) {
+            if is_down && matches_binding(vk, toggle_hk, swallowed_mods) {
                 if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
                     let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
                 }
@@ -1202,7 +1522,7 @@ unsafe extern "system" fn ll_keyboard_proc(
     // Check Toggle hotkey BEFORE Hold hotkey so combos (e.g. Ctrl+Shift+Space) take precedence over LeftCtrl.
     if cfg.toggle_enabled {
         if let Some(ref toggle_hk) = cfg.toggle_binding {
-            if is_down && matches_binding(vk, toggle_hk) {
+            if is_down && matches_binding(vk, toggle_hk, swallowed_mods) {
                 if !shared.toggle_key_held.swap(true, Ordering::SeqCst) {
                     let _ = shared.event_tx.send(HotkeyAction::ToggleTrigger);
                 }
@@ -1213,7 +1533,11 @@ unsafe extern "system" fn ll_keyboard_proc(
 
     if cfg.hold_enabled {
         if let Some(ref hold_hk) = cfg.hold_binding {
-            if is_down && matches_binding(vk, hold_hk) {
+            if is_down && matches_binding(vk, hold_hk, swallowed_mods) {
+                let mod_bits = vk_to_mod_bits(vk);
+                if mod_bits != 0 {
+                    shared.swallowed_modifiers.fetch_or(mod_bits, Ordering::SeqCst);
+                }
                 if !shared.hold_held.swap(true, Ordering::SeqCst) {
                     if is_menu_or_win_modifier_vk(vk) {
                         shared.hold_menu_mask_pending.store(true, Ordering::SeqCst);
@@ -1226,7 +1550,7 @@ unsafe extern "system" fn ll_keyboard_proc(
     }
 
     if let Some(ref review_hk) = cfg.review_binding {
-        if is_down && matches_binding(vk, review_hk) {
+        if is_down && matches_binding(vk, review_hk, swallowed_mods) {
             if !shared.review_held.swap(true, Ordering::SeqCst) {
                 let _ = shared.event_tx.send(HotkeyAction::ReviewToggle);
             }
@@ -1248,14 +1572,16 @@ pub fn start_hotkey_hook(
         capture_mode,
         capture_state: Mutex::new(HotkeyCaptureState::default()),
         suppress_vk_until_up: AtomicU32::new(0),
+        swallowed_modifiers: AtomicU8::new(0),
         toggle_active,
         event_tx,
         hold_held: AtomicBool::new(false),
         hold_menu_mask_pending: AtomicBool::new(false),
         toggle_key_held: AtomicBool::new(false),
         review_held: AtomicBool::new(false),
-        meeting_offline_held: AtomicBool::new(false),
-        meeting_online_held: AtomicBool::new(false),
+        meeting_offline_held_ms: AtomicU64::new(0),
+        meeting_online_held_ms: AtomicU64::new(0),
+        meeting_pause_held_ms: AtomicU64::new(0),
     });
 
     std::thread::spawn(|| unsafe {
@@ -1267,9 +1593,38 @@ pub fn start_hotkey_hook(
         if mouse_hook.is_none() {
             eprintln!("warning: failed to install WH_MOUSE_LL cursor guard hook");
         }
+        // Periodic 15s watchdog reconciles stale swallowed modifiers / keyup latches after UAC or sleep.
+        let _ = SetTimer(None, 0, 15_000, None);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {}
+        while GetMessageW(&mut msg, None, 0, 0).into() {
+            if msg.message == WM_TIMER {
+                if let Some(shared) = HOOK_STATE.get() {
+                    if !is_modifier_pressed("Alt")
+                        && !is_modifier_pressed("Ctrl")
+                        && !is_modifier_pressed("Shift")
+                        && !is_modifier_pressed("Win")
+                    {
+                        shared.swallowed_modifiers.store(0, Ordering::SeqCst);
+                    }
+                    let svk = shared.suppress_vk_until_up.load(Ordering::Relaxed);
+                    if svk != 0 && (GetAsyncKeyState(svk as i32) as u16 & 0x8000) == 0 {
+                        shared.suppress_vk_until_up.store(0, Ordering::SeqCst);
+                    }
+                    let now = hook_now_ms();
+                    for slot in [
+                        &shared.meeting_offline_held_ms,
+                        &shared.meeting_online_held_ms,
+                        &shared.meeting_pause_held_ms,
+                    ] {
+                        let prev = slot.load(Ordering::Relaxed);
+                        if prev != 0 && now.saturating_sub(prev) >= 650 {
+                            slot.store(0, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(mh) = mouse_hook {
             let _ = UnhookWindowsHookEx(mh);
         }
@@ -1478,34 +1833,34 @@ unsafe extern "system" fn daemon_keyboard_proc(
         && cfg
             .meeting_offline_binding
             .as_ref()
-            .is_some_and(|b| matches_binding(vk, b))
+            .is_some_and(|b| matches_binding(vk, b, 0))
     {
         Some("meeting_offline")
     } else if cfg.meeting_enabled
         && cfg
             .meeting_online_binding
             .as_ref()
-            .is_some_and(|b| matches_binding(vk, b))
+            .is_some_and(|b| matches_binding(vk, b, 0))
     {
         Some("meeting_online")
     } else if cfg.toggle_enabled
         && cfg
             .toggle_binding
             .as_ref()
-            .is_some_and(|b| matches_binding(vk, b))
+            .is_some_and(|b| matches_binding(vk, b, 0))
     {
         Some("toggle")
     } else if cfg.hold_enabled
         && cfg
             .hold_binding
             .as_ref()
-            .is_some_and(|b| matches_binding(vk, b))
+            .is_some_and(|b| matches_binding(vk, b, 0))
     {
         Some("hold")
     } else if cfg
         .review_binding
         .as_ref()
-        .is_some_and(|b| matches_binding(vk, b))
+        .is_some_and(|b| matches_binding(vk, b, 0))
     {
         Some("review")
     } else {
@@ -1751,5 +2106,49 @@ mod tests {
         for vk in [0x20, 0x77, 0x14] {
             assert!(should_swallow_hold_keyup(vk));
         }
+    }
+
+    #[test]
+    fn windows_meeting_hotkeys_work_with_swallowed_right_alt_numpad_and_reject_extra_mods() {
+        let meeting_off = HotkeyBinding {
+            modifiers: vec!["Alt".to_string()],
+            key: "Digit1".to_string(),
+        };
+        let meeting_pause = HotkeyBinding {
+            modifiers: vec!["Alt".to_string()],
+            key: "Digit3".to_string(),
+        };
+
+        // Even when GetAsyncKeyState returns false (RightAlt swallowed by Hold-to-Talk),
+        // tracked swallowed_mods allows Alt+1 and Alt+Numpad3 to match!
+        assert!(vk_matches_binding_with_state(
+            0x31,
+            &meeting_off,
+            MOD_BIT_RALT,
+            |_| false,
+            |_| false
+        ));
+        assert!(vk_matches_binding_with_state(
+            0x63, // Numpad3
+            &meeting_pause,
+            MOD_BIT_RALT,
+            |_| false,
+            |_| false
+        ));
+
+        // Extra modifier (Ctrl+Alt+1) must be rejected so editor/browser shortcuts don't collide.
+        assert!(!vk_matches_binding_with_state(
+            0x31,
+            &meeting_off,
+            MOD_BIT_RALT,
+            |g| g == "Ctrl",
+            |_| false
+        ));
+
+        // Meeting hotkey latch debounces rapid key-repeat within 650ms and auto-recovers even if KEYUP is missed.
+        let slot = AtomicU64::new(0);
+        assert!(try_latch_meeting_press(&slot, 1000));
+        assert!(!try_latch_meeting_press(&slot, 1120));
+        assert!(try_latch_meeting_press(&slot, 1650));
     }
 }

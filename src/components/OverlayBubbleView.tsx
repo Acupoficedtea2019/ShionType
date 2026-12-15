@@ -1,10 +1,11 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { OverlayStyle } from "../types";
 import {
   AppIcon,
   TRAY_MARK_SVG,
   type ShionPoseKey,
 } from "./AppIcon";
+import { BlueRibbonWave } from "./BlueRibbonWave";
 import { ShionSprite } from "./ShionSprite";
 
 export type OverlayVisualKind =
@@ -25,96 +26,112 @@ interface OverlayBubbleViewProps {
   badgeText?: string;
   speakingActive: boolean;
   audioLevel: number;
-  scrollRef?: RefObject<HTMLDivElement | null>;
 }
 
-const WAVE_PROFILE = [0.46, 0.72, 0.92, 1.0, 0.88, 1.0, 0.9, 0.7, 0.44];
+interface TextChunk {
+  id: number;
+  text: string;
+  fresh: boolean;
+}
 
-function IceWaveBars({
-  speakingActive,
-  audioLevel,
+function commonPrefixLen(a: string, b: string): number {
+  const aArr = Array.from(a);
+  const bArr = Array.from(b);
+  const limit = Math.min(aArr.length, bArr.length);
+  let k = 0;
+  while (k < limit && aArr[k] === bArr[k]) k += 1;
+  return aArr.slice(0, k).join("").length;
+}
+
+/**
+ * Gemini / ChatGPT-style progressive opacity fade-in text renderer.
+ * Only newly emitted words fade smoothly from soft mist to crisp contrast
+ * without slow horizontal scrolling lag.
+ */
+function StreamingFadeText({
+  text,
+  toneClass,
 }: {
-  speakingActive: boolean;
-  audioLevel: number;
+  text: string;
+  toneClass: string;
 }) {
-  const barRefs = useRef<(HTMLElement | null)[]>([]);
-  const levelRef = useRef<number>(audioLevel);
-  const speakingRef = useRef<boolean>(speakingActive);
-
-  levelRef.current = audioLevel;
-  speakingRef.current = speakingActive;
+  const prevTextRef = useRef<string>(text);
+  const nextIdRef = useRef<number>(1);
+  const outerRef = useRef<HTMLDivElement | null>(null);
+  const innerRef = useRef<HTMLSpanElement | null>(null);
+  const [overflowing, setOverflowing] = useState<boolean>(false);
+  const [chunks, setChunks] = useState<TextChunk[]>(() =>
+    text ? [{ id: 0, text, fresh: false }] : [],
+  );
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    if (reduced) {
-      WAVE_PROFILE.forEach((profile, idx) => {
-        const el = barRefs.current[idx];
-        if (!el) return;
-        const perceptual = Math.min(1, Math.log1p(Math.max(0, levelRef.current) * 34) / Math.log1p(5.2));
-        const scale = speakingRef.current
-          ? Math.min(1, 0.28 + profile * (0.25 + 0.47 * perceptual))
-          : 0.16 + profile * 0.16;
-        el.style.transform = `scaleY(${scale.toFixed(3)}) translateZ(0)`;
+    const prev = prevTextRef.current;
+    if (text === prev) return;
+    prevTextRef.current = text;
+
+    if (!text) {
+      setChunks([]);
+      return;
+    }
+
+    if (prev && text.startsWith(prev)) {
+      const added = text.slice(prev.length);
+      setChunks((cur) => {
+        const merged = [...cur];
+        if (merged.length > 8) {
+          const headText = merged
+            .slice(0, merged.length - 7)
+            .map((c) => c.text)
+            .join("");
+          const tail = merged.slice(merged.length - 7);
+          return [
+            { id: 0, text: headText, fresh: false },
+            ...tail,
+            { id: nextIdRef.current++, text: added, fresh: true },
+          ];
+        }
+        merged.push({ id: nextIdRef.current++, text: added, fresh: true });
+        return merged;
       });
       return;
     }
 
-    let rafId: number | null = null;
-    let smoothed = 0;
-    let lastTs = performance.now();
+    const prefixBytes = prev ? commonPrefixLen(prev, text) : 0;
+    const stableHead = prefixBytes > 0 ? text.slice(0, prefixBytes) : "";
+    const changedTail = text.slice(prefixBytes);
+    const nextChunks: TextChunk[] = [];
+    if (stableHead) {
+      nextChunks.push({ id: 0, text: stableHead, fresh: false });
+    }
+    if (changedTail) {
+      nextChunks.push({ id: nextIdRef.current++, text: changedTail, fresh: true });
+    }
+    setChunks(nextChunks);
+  }, [text]);
 
-    const tick = (now: number) => {
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) * 0.001));
-      lastTs = now;
-      const t = now * 0.001;
-
-      const raw = Math.max(0, levelRef.current);
-      const perceptual = Math.min(1, Math.log1p(raw * 34) / Math.log1p(5.2));
-      const target = speakingRef.current ? Math.max(0.32, perceptual) : Math.max(0.06, perceptual * 0.6);
-      const rate = target > smoothed ? 0.38 : 0.14;
-      smoothed += (target - smoothed) * Math.min(1, rate * (dt * 60));
-
-      for (let i = 0; i < WAVE_PROFILE.length; i += 1) {
-        const el = barRefs.current[i];
-        if (!el) continue;
-        const profile = WAVE_PROFILE[i];
-        let scale: number;
-        if (speakingRef.current) {
-          const waveA = 0.5 + 0.5 * Math.sin(t * 11.5 - i * 0.85);
-          const waveB = 0.5 + 0.5 * Math.cos(t * 7.2 + i * 1.15);
-          const ripple = 0.62 * waveA + 0.38 * waveB;
-          const energy = Math.min(1, 0.24 + smoothed * (0.45 + 0.65 * ripple));
-          scale = Math.max(0.18, Math.min(1.0, energy * profile));
-        } else {
-          const idleWave = 0.5 + 0.5 * Math.sin(t * 3.1 - i * 0.55);
-          const idleBoost = smoothed * 0.55;
-          scale = Math.max(0.14, Math.min(0.46, 0.14 + (0.14 + 0.12 * idleWave + idleBoost) * profile));
-        }
-        el.style.transform = `scaleY(${scale.toFixed(3)}) translateZ(0)`;
-      }
-
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    rafId = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-    };
-  }, []);
+  useEffect(() => {
+    const outer = outerRef.current;
+    const inner = innerRef.current;
+    if (!outer || !inner) return;
+    setOverflowing(inner.scrollWidth > outer.clientWidth + 2);
+  }, [chunks, text]);
 
   return (
-    <span className={`shion-wave ${speakingActive ? "active" : ""}`} aria-hidden="true">
-      {WAVE_PROFILE.map((w, idx) => (
-        <i
-          key={idx}
-          ref={(el) => {
-            barRefs.current[idx] = el;
-          }}
-          style={{ transform: `scaleY(${(0.16 + w * 0.18).toFixed(3)}) translateZ(0)` }}
-        />
-      ))}
-    </span>
+    <div
+      ref={outerRef}
+      className={`shion-stream-viewport ${overflowing ? "is-overflow" : ""} ${toneClass}`.trim()}
+    >
+      <span ref={innerRef} className="shion-stream-track">
+        {chunks.map((chunk) => (
+          <span
+            key={chunk.id}
+            className={chunk.fresh ? "shion-stream-fresh" : "shion-stream-stable"}
+          >
+            {chunk.text}
+          </span>
+        ))}
+      </span>
+    </div>
   );
 }
 
@@ -126,12 +143,12 @@ export function OverlayBubbleView({
   badgeText,
   speakingActive,
   audioLevel,
-  scrollRef,
 }: OverlayBubbleViewProps) {
   const showWave = kind === "listening" || kind === "recording" || kind === "meeting_rec";
   const showSpinner = kind === "polishing" || kind === "meeting_proc";
   const isSuccess = kind === "done" || kind === "copied";
   const isError = kind === "error";
+  const toneClass = isError ? "err" : isSuccess ? "strong" : "";
 
   const bubbleContent = (
     <>
@@ -156,14 +173,17 @@ export function OverlayBubbleView({
           <i />
         </span>
       )}
-      {showWave && <IceWaveBars speakingActive={speakingActive} audioLevel={audioLevel} />}
+      {showWave && (
+        <BlueRibbonWave
+          speakingActive={speakingActive}
+          audioLevel={audioLevel}
+          variant={kind === "meeting_rec" ? "meeting" : "blue"}
+          width={86}
+          height={28}
+        />
+      )}
       {badgeText && <span className="bubble-meta-pill">{badgeText}</span>}
-      <div
-        className={`shion-bubble-scroll ${isError ? "err" : isSuccess ? "strong" : ""}`}
-        ref={scrollRef}
-      >
-        {text}
-      </div>
+      <StreamingFadeText text={text} toneClass={toneClass} />
     </>
   );
 

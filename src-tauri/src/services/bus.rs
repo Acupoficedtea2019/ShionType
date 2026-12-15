@@ -510,6 +510,7 @@ impl AppEventBus {
                 matches!(
                     rt.meeting.status,
                     MeetingStatus::Recording
+                        | MeetingStatus::Paused
                         | MeetingStatus::DownloadingModels
                         | MeetingStatus::Diarizing
                         | MeetingStatus::Transcribing

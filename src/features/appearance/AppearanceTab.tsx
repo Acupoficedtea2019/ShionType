@@ -147,7 +147,7 @@ export function AppearanceTab() {
               previewStage === "record" ? msg.overlay.tagDraft : undefined
             }
             speakingActive={previewStage === "record"}
-            audioLevel={previewStage === "record" ? 0.28 : 0}
+            audioLevel={previewStage === "record" ? 0.56 : 0.14}
           />
         </div>
       </div>

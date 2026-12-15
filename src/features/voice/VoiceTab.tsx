@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { formatHotkeyLocalized } from "../../i18n";
 import { AppIcon } from "../../components/AppIcon";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
@@ -11,7 +11,8 @@ import {
 } from "../../components/WorkbenchControls";
 import { ipc } from "../../services/ipc";
 import { useAppStore } from "../../stores/appStore";
-import type { PolishTemplate, PunctuationStyle } from "../../types";
+import type { PunctuationStyle } from "../../types";
+import { MeetingTab } from "../meeting/MeetingTab";
 
 export function VoiceTab() {
   const {
@@ -25,6 +26,10 @@ export function VoiceTab() {
     macPerm,
     vaultStatus,
     recentEntries,
+    voiceSubTab,
+    setVoiceSubTab,
+    isMeetingRecording,
+    isMeetingProcessing,
     recordingTarget,
     setRecordingTarget,
     recordingPreview,
@@ -39,19 +44,7 @@ export function VoiceTab() {
   } = useAppStore();
 
   const [manualPending, setManualPending] = useState<boolean>(false);
-  const [voiceModeOpen, setVoiceModeOpen] = useState<boolean>(false);
-  const voiceModeRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!voiceModeOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (voiceModeRef.current && !voiceModeRef.current.contains(e.target as Node)) {
-        setVoiceModeOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    return () => window.removeEventListener("mousedown", onPointerDown);
-  }, [voiceModeOpen]);
+  const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
 
   const handleCopyDiagnostics = useCallback(() => {
     void ipc
@@ -67,10 +60,6 @@ export function VoiceTab() {
 
   if (!cfg) return null;
 
-  const activeVoiceTemplate: PolishTemplate = cfg.polish_template ?? "auto";
-  const activeTemplateMeta =
-    wt.templates.find((item) => item.value === activeVoiceTemplate) ?? wt.templates[0];
-
   return (
     <>
       <h1 className="wx-page-title">{wt.voice.title}</h1>
@@ -78,50 +67,7 @@ export function VoiceTab() {
       <div className="shion-hero">
         <div className="shion-hero-bg" aria-hidden="true" />
         <div className="shion-hero-content">
-          <div className="shion-hero-title-row">
-            <h2 className="shion-hero-title">{wt.voice.heroTitle}</h2>
-            <div className="voice-mode-wrap" ref={voiceModeRef}>
-              <button
-                type="button"
-                className={`voice-mode-pill ${voiceModeOpen ? "open" : ""}`}
-                onClick={() => setVoiceModeOpen((v) => !v)}
-                title={activeTemplateMeta?.hint ?? ""}
-              >
-                <AppIcon name="spark" size={13} />
-                <span>{activeTemplateMeta?.label ?? wt.templates[0]?.label}</span>
-                <span className="voice-mode-caret" aria-hidden="true">▾</span>
-              </button>
-              {voiceModeOpen && (
-                <div className="voice-mode-popover" role="menu">
-                  {wt.templates.map((item) => {
-                    const selected = activeVoiceTemplate === item.value;
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={selected}
-                        className={`voice-mode-option ${selected ? "active" : ""}`}
-                        onClick={() => {
-                          setVoiceModeOpen(false);
-                          void persistConfigPatch(
-                            { polish_template: item.value },
-                            wt.voiceModeUpdated(item.label),
-                          );
-                        }}
-                      >
-                        <div className="voice-mode-option-top">
-                          <span className="voice-mode-option-label">{item.label}</span>
-                          {selected && <AppIcon name="check" size={13} />}
-                        </div>
-                        <div className="voice-mode-option-hint">{item.hint}</div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
+          <h2 className="shion-hero-title">{wt.voice.heroTitle}</h2>
           <div className="shion-hero-kbd-row">
             <button
               type="button"
@@ -151,10 +97,47 @@ export function VoiceTab() {
               ? "listening"
               : snapshot?.phase === "polishing"
                 ? "polishing"
-                : "idle"
+                : isMeetingRecording
+                  ? "recording"
+                  : isMeetingProcessing
+                    ? "processing"
+                    : "idle"
           }
         />
       </div>
+
+      <div className="voice-subtabs-wrap">
+        <div className="voice-subtabs-seg" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={voiceSubTab === "dictation"}
+            className={`voice-subtab-btn ${voiceSubTab === "dictation" ? "active" : ""}`}
+            onClick={() => setVoiceSubTab("dictation")}
+          >
+            <AppIcon name="voice" size={14} />
+            <span>{wt.voice.subTabDictation}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={voiceSubTab === "meeting"}
+            className={`voice-subtab-btn ${voiceSubTab === "meeting" ? "active" : ""}`}
+            onClick={() => setVoiceSubTab("meeting")}
+          >
+            <AppIcon name="wave" size={14} />
+            <span>{wt.voice.subTabMeeting}</span>
+            {(isMeetingRecording || isMeetingProcessing) && (
+              <span className={`wx-status-dot ${isMeetingRecording ? "err" : "warn"}`} />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {voiceSubTab === "meeting" ? (
+        <MeetingTab embedded />
+      ) : (
+        <>
 
       {macPerm?.is_macos &&
         (!macPerm.accessibility_trusted ||
@@ -243,7 +226,7 @@ export function VoiceTab() {
           </div>
         )}
 
-      {snapshot?.last_error && (
+      {snapshot?.last_error && dismissedErrorText !== snapshot.last_error && (
         <div
           className="wx-card-pad"
           style={{
@@ -262,14 +245,24 @@ export function VoiceTab() {
             </div>
             <div style={{ fontSize: 13, lineHeight: 1.5 }}>{snapshot.last_error}</div>
           </div>
-          <button
-            type="button"
-            className="wx-btn"
-            style={{ flexShrink: 0 }}
-            onClick={handleCopyDiagnostics}
-          >
-            {wt.voice.copyDiagBtn}
-          </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="wx-btn"
+              onClick={handleCopyDiagnostics}
+            >
+              {wt.voice.copyDiagBtn}
+            </button>
+            <button
+              type="button"
+              className="wx-btn"
+              aria-label="Close"
+              onClick={() => setDismissedErrorText(snapshot.last_error ?? null)}
+              style={{ padding: "6px 10px" }}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -565,13 +558,40 @@ export function VoiceTab() {
             onClear={clearHotkey}
           />
         </div>
+
+        <div className="wx-row">
+          <div className="wx-row-left">
+            <Checkbox
+              checked={cfg.meeting_hotkeys_enabled}
+              ariaLabel={wt.voice.meetingPauseAria}
+              onToggle={() =>
+                void persistConfigPatch({
+                  meeting_hotkeys_enabled: !cfg.meeting_hotkeys_enabled,
+                })
+              }
+            />
+            <div className="wx-row-text">
+              <div className="wx-row-title">{wt.voice.meetingPauseTitle}</div>
+              <div className="wx-row-desc">{wt.voice.meetingPauseDesc}</div>
+            </div>
+          </div>
+          <KeyPill
+            target="meeting_pause"
+            binding={cfg.meeting_pause_hotkey ?? { modifiers: ["Alt"], key: "Digit3" }}
+            recordingTarget={recordingTarget}
+            recordingPreview={recordingPreview}
+            resolvedLang={resolvedLang}
+            wt={wt}
+            onStartRecord={setRecordingTarget}
+            onClear={clearHotkey}
+          />
+        </div>
       </div>
 
       <div className="wx-card">
         <div className="wx-row">
           <div className="wx-row-text">
             <div className="wx-row-title">{wt.voice.globalTitle}</div>
-            <div className="wx-row-desc">{wt.voice.globalDesc}</div>
           </div>
           <Switch
             checked={cfg.hotkeys_enabled}
@@ -587,7 +607,6 @@ export function VoiceTab() {
         <div className="wx-row">
           <div className="wx-row-text">
             <div className="wx-row-title">{wt.voice.autoStartTitle}</div>
-            <div className="wx-row-desc">{wt.voice.autoStartDesc}</div>
           </div>
           <Switch
             checked={cfg.auto_start_on_login ?? true}
@@ -604,7 +623,6 @@ export function VoiceTab() {
         <div className="wx-row">
           <div className="wx-row-text">
             <div className="wx-row-title">{wt.voice.wakeDaemonTitle}</div>
-            <div className="wx-row-desc">{wt.voice.wakeDaemonDesc}</div>
           </div>
           <Switch
             checked={cfg.hotkey_wake_daemon_enabled ?? true}
@@ -826,6 +844,8 @@ export function VoiceTab() {
           ))
         )}
       </div>
+        </>
+      )}
     </>
   );
 }

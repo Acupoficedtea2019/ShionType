@@ -4,13 +4,22 @@ use crate::services::AppState;
 use tauri::{AppHandle, Manager, State};
 
 #[tauri::command]
-pub fn start_meeting(app: AppHandle, mode: MeetingMode) -> Result<MeetingLiveState, String> {
-    app.state::<AppState>().meeting.start_meeting(&app, mode)
+pub async fn start_meeting(app: AppHandle, mode: MeetingMode) -> Result<MeetingLiveState, String> {
+    tokio::task::spawn_blocking(move || app.state::<AppState>().meeting.start_meeting(&app, mode))
+        .await
+        .map_err(|e| format!("启动会议任务异常: {e}"))?
 }
 
 #[tauri::command]
-pub fn stop_meeting(app: AppHandle) -> Result<MeetingLiveState, String> {
-    app.state::<AppState>().meeting.stop_meeting(&app)
+pub async fn stop_meeting(app: AppHandle) -> Result<MeetingLiveState, String> {
+    tokio::task::spawn_blocking(move || app.state::<AppState>().meeting.stop_meeting(&app))
+        .await
+        .map_err(|e| format!("停止会议任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn toggle_pause_meeting(app: AppHandle) -> Result<MeetingLiveState, String> {
+    app.state::<AppState>().meeting.toggle_pause_meeting(&app)
 }
 
 #[tauri::command]

@@ -24,19 +24,23 @@ export function PromptsTab() {
 
   useEffect(() => {
     setEditingText(null);
-  }, [activePromptKey]);
+    if (activePromptKey === "longform") {
+      setActivePromptKey("quick_clean");
+    }
+  }, [activePromptKey, setActivePromptKey]);
 
   if (!cfg) return null;
 
+  const effectivePromptKey: PromptScenarioKey =
+    activePromptKey === "longform" ? "quick_clean" : activePromptKey;
   const scenarioKeys: Array<{ key: PromptScenarioKey; icon: AppIconName }> = [
     { key: "quick_clean", icon: "voice" },
-    { key: "longform", icon: "longform" },
     { key: "meeting_minutes", icon: "wave" },
     { key: "history_projects", icon: "logs" },
   ];
-  const scenarioMeta = wt.prompts.scenarios[activePromptKey];
-  const currentCustom = draftPrompts[activePromptKey] ?? "";
-  const currentDefault = defaultPrompts[activePromptKey] ?? "";
+  const scenarioMeta = wt.prompts.scenarios[effectivePromptKey];
+  const currentCustom = draftPrompts[effectivePromptKey] ?? "";
+  const currentDefault = defaultPrompts[effectivePromptKey] ?? "";
   const activeValue = editingText !== null ? editingText : currentCustom;
   const isCustomized =
     editingText !== null
@@ -45,9 +49,9 @@ export function PromptsTab() {
   const displayedValue =
     editingText !== null ? editingText : isCustomized ? currentCustom : currentDefault;
   const availableVars =
-    activePromptKey === "quick_clean"
+    effectivePromptKey === "quick_clean"
       ? ["{{hotwords}}", "{{punctuation_rule}}"]
-      : activePromptKey === "history_projects"
+      : effectivePromptKey === "history_projects"
         ? []
         : ["{{hotwords}}"];
 
@@ -67,7 +71,7 @@ export function PromptsTab() {
       <div className="wx-prompt-tabs">
         {scenarioKeys.map(({ key, icon }) => {
           const info = wt.prompts.scenarios[key];
-          const active = activePromptKey === key;
+          const active = effectivePromptKey === key;
           const custom = Boolean((draftPrompts[key] ?? "").trim());
           return (
             <button
@@ -88,7 +92,7 @@ export function PromptsTab() {
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
           <div>
             <div className="wx-row-title">{scenarioMeta.title}</div>
-            <div className="wx-row-desc">{scenarioMeta.desc}</div>
+            {scenarioMeta.desc && <div className="wx-row-desc">{scenarioMeta.desc}</div>}
           </div>
           <span
             className="wx-tier-badge"
@@ -110,7 +114,7 @@ export function PromptsTab() {
             setEditingText(val);
             setDraftPrompts((prev) => ({
               ...prev,
-              [activePromptKey]: val,
+              [effectivePromptKey]: val,
             }));
           }}
         />
@@ -132,7 +136,7 @@ export function PromptsTab() {
                   setEditingText(nextVal);
                   setDraftPrompts((prev) => ({
                     ...prev,
-                    [activePromptKey]: nextVal,
+                    [effectivePromptKey]: nextVal,
                   }));
                 }}
               >
@@ -155,7 +159,7 @@ export function PromptsTab() {
                 setEditingText(null);
                 const updated: SystemPromptConfig = {
                   ...draftPrompts,
-                  [activePromptKey]: "",
+                  [effectivePromptKey]: "",
                 };
                 setDraftPrompts(updated);
                 void persistConfigPatch(
@@ -187,12 +191,12 @@ export function PromptsTab() {
             className="wx-btn primary"
             onClick={() => {
               const rawVal =
-                editingText !== null ? editingText : (draftPrompts[activePromptKey] ?? "");
+                editingText !== null ? editingText : (draftPrompts[effectivePromptKey] ?? "");
               const normalizedVal =
                 rawVal.trim() === "" || rawVal.trim() === currentDefault.trim() ? "" : rawVal;
               const nextPrompts: SystemPromptConfig = {
                 ...draftPrompts,
-                [activePromptKey]: normalizedVal,
+                [effectivePromptKey]: normalizedVal,
               };
               setDraftPrompts(nextPrompts);
               setEditingText(null);

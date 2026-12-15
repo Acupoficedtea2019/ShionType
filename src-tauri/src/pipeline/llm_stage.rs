@@ -6,15 +6,16 @@ use std::time::Duration;
 pub(super) fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, diag: Option<&str>) {
     if let Some(d) = diag {
         ctx.diag_notes.push(d.to_string());
+    } else {
+        ctx.diag_notes.push(format!("[dictation] fallback: {reason}"));
     }
-    let short_reason: String = reason.chars().take(42).collect();
     ctx.is_local_fallback = true;
     ctx.bypass_fact_guard = true;
     ctx.draft_text = ctx.pre_corrected.clone();
     ctx.duration_ms = Some(0);
     ctx.model_used = "ASR 直出（本地整理跳过）".to_string();
-    ctx.template_label = format!("降级直出 · {short_reason}");
-    ctx.local_fallback_notice = Some(reason);
+    ctx.template_label = "语音整理（直出）".to_string();
+    ctx.local_fallback_notice = Some(crate::domain::summarize_user_error(&reason));
 }
 
 pub(super) fn check_post_llm_quick_shortcuts(
@@ -108,6 +109,7 @@ impl FastPathOrLlmStage {
 
         if let Some(transform_cmd) = ctx.voice_transform_cmd.clone() {
             if !ctx.endpoint.is_cloud
+                && !llm::is_local_server_healthy_cached(15_000)
                 && !llm::is_local_server_ready_fast(
                     &ctx.endpoint.base_url,
                     Duration::from_millis(1200),
@@ -123,7 +125,10 @@ impl FastPathOrLlmStage {
                 return StageFlow::Continue;
             }
 
-            let outer_secs = if ctx.endpoint.is_cloud { 25 } else { 8 };
+            let outer_secs = llm::compute_quick_polish_timeout_secs(
+                ctx.endpoint.is_cloud,
+                ctx.pre_corrected.chars().count(),
+            );
             match tokio::time::timeout(
                 Duration::from_secs(outer_secs),
                 llm::apply_voice_transform_via_endpoint(
@@ -167,13 +172,15 @@ impl FastPathOrLlmStage {
                     if !ctx.endpoint.is_cloud {
                         activate_local_fallback(
                             ctx,
-                            "本地模型响应超时 (8s)，已直接输出识别结果".to_string(),
-                            Some("[dictation] 4_llm_fallback (transform) outer_timeout=8s"),
+                            format!("本地模型响应超时 ({outer_secs}s)，已直接输出识别结果"),
+                            Some(&format!(
+                                "[dictation] 4_llm_fallback (transform) outer_timeout={outer_secs}s"
+                            )),
                         );
                         return StageFlow::Continue;
                     }
                     return StageFlow::ShortCircuit(PipelineOutcome::Failed {
-                        error: "云端模型响应超时 (25s)".to_string(),
+                        error: format!("云端模型响应超时 ({outer_secs}s)"),
                         model_attempted: ctx.endpoint.model.clone(),
                         template_label: llm::punctuation_style_label(ctx.punctuation_style)
                             .to_string(),
@@ -185,6 +192,7 @@ impl FastPathOrLlmStage {
 
         if ctx.mode == PipelineMode::QuickDictation
             && !ctx.endpoint.is_cloud
+            && !llm::is_local_server_healthy_cached(15_000)
             && !llm::is_local_server_ready_fast(&ctx.endpoint.base_url, Duration::from_millis(1200))
                 .await
         {
@@ -210,7 +218,8 @@ impl FastPathOrLlmStage {
         let prompts = ctx.system_prompts.clone();
 
         let draft_res = if ctx.mode == PipelineMode::QuickDictation {
-            let outer_secs = if endpoint.is_cloud { 15 } else { 8 };
+            let outer_secs =
+                llm::compute_quick_polish_timeout_secs(endpoint.is_cloud, pre_corrected.chars().count());
             let deadline = std::time::Instant::now() + Duration::from_secs(outer_secs);
             ctx.quick_llm_deadline = Some(deadline);
             match tokio::time::timeout_at(
@@ -235,13 +244,15 @@ impl FastPathOrLlmStage {
                     if !endpoint.is_cloud {
                         activate_local_fallback(
                             ctx,
-                            "本地模型响应超时 (8s)，已直接输出识别结果".to_string(),
-                            Some("[dictation] 4_llm_fallback outer_timeout=8s"),
+                            format!("本地模型响应超时 ({outer_secs}s)，已直接输出识别结果"),
+                            Some(&format!(
+                                "[dictation] 4_llm_fallback outer_timeout={outer_secs}s"
+                            )),
                         );
                         return StageFlow::Continue;
                     }
                     return StageFlow::ShortCircuit(PipelineOutcome::Failed {
-                        error: "云端模型响应超时 (15s)".to_string(),
+                        error: format!("云端模型响应超时 ({outer_secs}s)"),
                         model_attempted: ctx.endpoint.model.clone(),
                         template_label: llm::punctuation_style_label(ctx.punctuation_style)
                             .to_string(),

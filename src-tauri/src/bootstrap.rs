@@ -1,4 +1,4 @@
-use crate::domain::{AppConfig, MeetingMode, TriggerMode};
+use crate::domain::{AppConfig, TriggerMode};
 use crate::services::bus::{self, AppEventBus, TrayMenuHandles};
 use crate::services::history_worker;
 use crate::services::supervisor::EngineSupervisor;
@@ -140,6 +140,7 @@ pub fn setup_app(
         today_log_path,
         setup_required,
     );
+    crate::cloud_usage::init_cloud_usage_store(data_dir.clone());
     state.repo.hydrate_memories_if_unsealed();
     state.repo.spawn_boot_meeting_migration();
 
@@ -381,12 +382,16 @@ fn spawn_initial_trigger(app: AppHandle, cfg: AppConfig, trigger: StartupTrigger
                 st.dictation.dispatch_review_hotkey(&app);
             }
             StartupTrigger::MeetingOffline => {
-                st.meeting
-                    .handle_meeting_hotkey(&app, MeetingMode::OfflineMic);
+                st.meeting.handle_meeting_hotkey(
+                    &app,
+                    crate::services::meeting_svc::MeetingHotkeyIntent::OfflineToggle,
+                );
             }
             StartupTrigger::MeetingOnline => {
-                st.meeting
-                    .handle_meeting_hotkey(&app, MeetingMode::OnlineDual);
+                st.meeting.handle_meeting_hotkey(
+                    &app,
+                    crate::services::meeting_svc::MeetingHotkeyIntent::OnlineToggle,
+                );
             }
         }
     });

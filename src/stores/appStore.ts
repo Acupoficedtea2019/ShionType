@@ -30,6 +30,7 @@ import type {
   AsrModelStatus,
   AudioDeviceInfo,
   CloudApiConfig,
+  CloudUsageSummary,
   DayReviewDetail,
   DetectedCloudEndpoint,
   EngineSource,
@@ -53,6 +54,7 @@ import type {
 
 function useCreateAppStore(systemLang: ResolvedLanguage) {
   const [tab, setTab] = useState<NavTab>("voice");
+  const [voiceSubTab, setVoiceSubTab] = useState<"dictation" | "meeting">("dictation");
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const resolvedLang = resolveUiLanguage(snapshot?.config.ui_language, systemLang);
   const msg = getMessages(resolvedLang);
@@ -117,6 +119,15 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
 
   const [draftCloudApi, setDraftCloudApi] = useState<CloudApiConfig>(DEFAULT_CLOUD_API);
   const [detectedCloud, setDetectedCloud] = useState<DetectedCloudEndpoint | null>(null);
+  const [cloudUsage, setCloudUsage] = useState<CloudUsageSummary | null>(null);
+  const [localLlmAction, setLocalLlmAction] = useState<"starting" | "stopping" | "checking" | null>(
+    null,
+  );
+  const [localLlmBanner, setLocalLlmBanner] = useState<{
+    tone: "ok" | "warn" | "err" | "off";
+    text: string;
+  } | null>(null);
+  const localBannerTimerRef = useRef<number | null>(null);
 
   const [defaultPrompts, setDefaultPrompts] = useState<SystemPromptConfig>(
     DEFAULT_SYSTEM_PROMPTS_FALLBACK,
@@ -292,18 +303,107 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     [meetingScope],
   );
 
+  const refreshCloudUsage = useCallback(async () => {
+    const sum = await ipc.getCloudUsageSummary().catch(() => null);
+    if (sum) setCloudUsage(sum);
+  }, []);
+
   const refreshEngines = useCallback(async () => {
-    const [devs, llm, asr, whisper] = await Promise.all([
+    const [devs, llm, asr, whisper, usage] = await Promise.all([
       ipc.listAudioDevices().catch(() => []),
       ipc.checkLlmHealth().catch(() => null),
       ipc.checkAsrStatus().catch(() => null),
       ipc.checkWhisperStatus().catch(() => null),
+      ipc.getCloudUsageSummary().catch(() => null),
     ]);
     setDevices(devs);
     if (llm) setLlmHealth(llm);
     if (asr) setAsrStatus(asr);
     if (whisper) setWhisperStatus(whisper);
+    if (usage) setCloudUsage(usage);
   }, []);
+
+  const setTimedLocalBanner = useCallback(
+    (tone: "ok" | "warn" | "err" | "off", text: string, autoClearMs = 6000) => {
+      setLocalLlmBanner({ tone, text });
+      if (localBannerTimerRef.current !== null) {
+        window.clearTimeout(localBannerTimerRef.current);
+        localBannerTimerRef.current = null;
+      }
+      if (autoClearMs > 0) {
+        localBannerTimerRef.current = window.setTimeout(() => {
+          setLocalLlmBanner(null);
+          localBannerTimerRef.current = null;
+        }, autoClearMs);
+      }
+    },
+    [],
+  );
+
+  const runLocalLlmAction = useCallback(
+    async (kind: "start" | "stop" | "check") => {
+      if (kind === "start") {
+        setLocalLlmAction("starting");
+        setTimedLocalBanner("warn", wt.engine.bottomStatusStarting, 0);
+        try {
+          await ipc.startLlmServer();
+          const st = await ipc.checkLlmHealth().catch(() => null);
+          if (st) setLlmHealth(st);
+          if (st?.reachable) {
+            setLocalLlmAction(null);
+            setTimedLocalBanner("ok", wt.engine.bottomStatusOnline, 5000);
+          }
+        } catch (err) {
+          setLocalLlmAction(null);
+          setTimedLocalBanner("err", wt.toasts.llmStartFailed(String(err)), 6500);
+          showToast(wt.toasts.llmStartFailed(String(err)));
+        }
+        return;
+      }
+      if (kind === "stop") {
+        setLocalLlmAction("stopping");
+        setTimedLocalBanner("warn", wt.engine.bottomStatusStopping, 0);
+        try {
+          await ipc.stopLlmServer();
+          const st = await ipc.checkLlmHealth().catch(() => null);
+          if (st) setLlmHealth(st);
+          setLocalLlmAction(null);
+          setTimedLocalBanner("off", wt.engine.bottomStatusStopped, 5000);
+        } catch (err) {
+          setLocalLlmAction(null);
+          setTimedLocalBanner("err", String(err), 6000);
+          showToast(String(err));
+        }
+        return;
+      }
+      setLocalLlmAction("checking");
+      setTimedLocalBanner("warn", wt.engine.bottomStatusChecking, 0);
+      try {
+        const st = await ipc.checkLlmHealth();
+        setLlmHealth(st);
+        setLocalLlmAction(null);
+        if (st.reachable) {
+          setTimedLocalBanner("ok", wt.engine.bottomStatusOnline, 4500);
+        } else {
+          setTimedLocalBanner("err", wt.engine.bottomStatusOffline, 5000);
+        }
+      } catch {
+        setLocalLlmAction(null);
+        setTimedLocalBanner("err", wt.engine.bottomStatusOffline, 5000);
+      }
+    },
+    [
+      setTimedLocalBanner,
+      showToast,
+      wt.engine.bottomStatusChecking,
+      wt.engine.bottomStatusOffline,
+      wt.engine.bottomStatusOnline,
+      wt.engine.bottomStatusStarting,
+      wt.engine.bottomStatusStopped,
+      wt.engine.bottomStatusStopping,
+      wt.toasts,
+    ],
+  );
 
   const persistConfigPatch = useCallback(
     async (patch: Partial<AppConfig>, toastMsg?: string) => {
@@ -403,6 +503,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
         });
       }
       if (wasPolishing && payload.phase === "idle") {
+        void refreshCloudUsage();
         const vst = vaultStatusRef.current;
         if (!vst || !vst.initialized || vst.unlocked) {
           void refreshHistoryTimelineRef.current(
@@ -522,8 +623,11 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
       if (noticeTimerRef.current !== null) {
         window.clearTimeout(noticeTimerRef.current);
       }
+      if (localBannerTimerRef.current !== null) {
+        window.clearTimeout(localBannerTimerRef.current);
+      }
     };
-  }, []);
+  }, [refreshCloudUsage]);
 
   const macPermIncomplete =
     IS_MAC &&
@@ -601,7 +705,13 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
   }, [effectiveCloudApiKey, draftCloudApi.base_url, draftCloudApi.api_format, draftCloudApi.model]);
 
   useEffect(() => {
-    if (isCloudEngine || !snapshot?.llm_server_running || llmOnline) return;
+    if (isCloudEngine || !snapshot?.llm_server_running || llmOnline) {
+      if (llmOnline && localLlmAction === "starting") {
+        setLocalLlmAction(null);
+        setTimedLocalBanner("ok", wt.engine.bottomStatusOnline, 5000);
+      }
+      return;
+    }
     const timer = window.setInterval(() => {
       void ipc
         .checkLlmHealth()
@@ -613,7 +723,14 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     return () => {
       window.clearInterval(timer);
     };
-  }, [isCloudEngine, snapshot?.llm_server_running, llmOnline]);
+  }, [
+    isCloudEngine,
+    snapshot?.llm_server_running,
+    llmOnline,
+    localLlmAction,
+    setTimedLocalBanner,
+    wt.engine.bottomStatusOnline,
+  ]);
 
   const requestCloudActivation = useCallback(
     (action: (privacyPatch: Partial<AppConfig>) => Promise<void>) => {
@@ -695,7 +812,9 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
               ? { meeting_offline_hotkey: binding }
               : target === "meeting_online"
                 ? { meeting_online_hotkey: binding }
-                : { review_hotkey: binding };
+                : target === "meeting_pause"
+                  ? { meeting_pause_hotkey: binding }
+                  : { review_hotkey: binding };
 
       void persistConfigPatchRef.current(
         patch,
@@ -810,33 +929,59 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
               ? { meeting_offline_hotkey: null }
               : target === "meeting_online"
                 ? { meeting_online_hotkey: null }
-                : { review_hotkey: null };
+                : target === "meeting_pause"
+                  ? { meeting_pause_hotkey: null }
+                  : { review_hotkey: null };
       void persistConfigPatch(patch, wt.toasts.hotkeyCleared);
     },
     [persistConfigPatch, wt.toasts.hotkeyCleared],
   );
 
+  const refreshMeetingVaultSnapshot = useCallback(() => {
+    void ipc
+      .getVaultStatus()
+      .then((st) => {
+        setVaultStatus(st);
+        if (st.unlocked) {
+          void refreshMeetingHistory(meetingScope);
+        } else {
+          setMeetingHistory([]);
+        }
+      })
+      .catch(() => {});
+  }, [meetingScope, refreshMeetingHistory]);
+
+  const selectVoiceSubTab = useCallback(
+    (nextSub: "dictation" | "meeting") => {
+      setVoiceSubTab(nextSub);
+      if (nextSub === "meeting") {
+        refreshMeetingVaultSnapshot();
+      }
+    },
+    [refreshMeetingVaultSnapshot],
+  );
+
   const navigateToTab = useCallback(
     (nextTab: NavTab) => {
       setRecordingTarget(null);
+      if (nextTab === "meeting") {
+        setTab("voice");
+        setVoiceSubTab("meeting");
+        refreshMeetingVaultSnapshot();
+        void refreshEngines();
+        return;
+      }
       setTab(nextTab);
       if (nextTab === "logs") void openLogsWithVaultGuard();
-      if (nextTab === "meeting") {
-        void ipc
-          .getVaultStatus()
-          .then((st) => {
-            setVaultStatus(st);
-            if (st.unlocked) {
-              void refreshMeetingHistory(meetingScope);
-            } else {
-              setMeetingHistory([]);
-            }
-          })
-          .catch(() => {});
+      if (nextTab === "voice") {
+        if (voiceSubTab === "meeting") {
+          refreshMeetingVaultSnapshot();
+        }
+        void refreshEngines();
       }
-      if (nextTab === "voice" || nextTab === "engine") void refreshEngines();
+      if (nextTab === "engine") void refreshEngines();
     },
-    [meetingScope, openLogsWithVaultGuard, refreshEngines, refreshMeetingHistory],
+    [openLogsWithVaultGuard, refreshEngines, refreshMeetingVaultSnapshot, voiceSubTab],
   );
 
   const lockVaultNow = useCallback(() => {
@@ -896,7 +1041,9 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
 
   const cfg = snapshot?.config;
   const engineDotClass = llmOnline ? "ok" : snapshot?.llm_server_running ? "warn" : "err";
-  const isMeetingRecording = meetingState?.status === "recording";
+  const isMeetingRecording =
+    meetingState?.status === "recording" || meetingState?.status === "paused";
+  const isMeetingPaused = meetingState?.status === "paused";
   const isMeetingProcessing =
     meetingState?.status === "downloading_models" ||
     meetingState?.status === "diarizing" ||
@@ -907,6 +1054,8 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
   return {
     tab,
     setTab,
+    voiceSubTab,
+    setVoiceSubTab: selectVoiceSubTab,
     navigateToTab,
     systemLang,
     resolvedLang,
@@ -984,6 +1133,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     meetingTab,
     setMeetingTab,
     isMeetingRecording,
+    isMeetingPaused,
     isMeetingProcessing,
     activeMeetingRec,
     cloudConsentOpen,
@@ -1007,6 +1157,12 @@ function useCreateAppStore(systemLang: ResolvedLanguage) {
     cloudHasKey,
     effectiveCloudApiKey,
     llmOnline,
+    localLlmAction,
+    localLlmBanner,
+    runLocalLlmAction,
+    cloudUsage,
+    setCloudUsage,
+    refreshCloudUsage,
     asrEngineMode,
     whisperOnline,
     engineDotClass,

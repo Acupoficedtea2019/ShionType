@@ -34,6 +34,7 @@ pub fn spawn_idle_history_worker(app: AppHandle) {
                     let meeting_busy = matches!(
                         rt.meeting.status,
                         MeetingStatus::Recording
+                            | MeetingStatus::Paused
                             | MeetingStatus::DownloadingModels
                             | MeetingStatus::Diarizing
                             | MeetingStatus::Transcribing
@@ -274,7 +275,13 @@ pub fn spawn_idle_history_worker(app: AppHandle) {
                                 Instant::now() + Duration::from_secs(backoff_secs),
                             ),
                         );
-                        let err_st = HistoryWorkerStatus::idle(format!("等待重试: {e}"));
+                        st.bus.append_diag(&format!(
+                            "[history-worker] scope={target_scope_key} date={target_date} err={e}"
+                        ));
+                        let err_st = HistoryWorkerStatus::idle(format!(
+                            "等待重试（{}）",
+                            crate::domain::short_history_status_tag(&e)
+                        ));
                         last_emitted_sig = format!("{}|{}", err_st.state, err_st.message);
                         st.repo.emit_history_worker_status(&app, err_st);
                         tokio::time::sleep(Duration::from_secs(5)).await;

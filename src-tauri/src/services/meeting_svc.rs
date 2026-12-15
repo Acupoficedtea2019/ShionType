@@ -11,9 +11,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeetingHotkeyIntent {
+    OfflineToggle,
+    OnlineToggle,
+    PauseToggle,
+}
+
+struct AtomicFlagResetGuard<'a>(&'a AtomicBool);
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct MeetingService {
     recorder: Mutex<Option<MeetingRecorderHandle>>,
     processing: AtomicBool,
+    transitioning: AtomicBool,
 }
 
 impl Default for MeetingService {
@@ -27,7 +42,15 @@ impl MeetingService {
         Self {
             recorder: Mutex::new(None),
             processing: AtomicBool::new(false),
+            transitioning: AtomicBool::new(false),
         }
+    }
+
+    pub fn has_active_recorder(&self) -> bool {
+        self.recorder
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
     }
 
     pub fn shutdown_recorder(&self) {
@@ -219,9 +242,38 @@ impl MeetingService {
         let final_meeting_dir =
             meeting::scoped_meetings_dir(&meetings_dir, meeting_scope).join(&stop_info.session_id);
         tauri::async_runtime::spawn(async move {
+            let st_proc = app_clone.state::<super::AppState>();
+            let _proc_guard = AtomicFlagResetGuard(&st_proc.meeting.processing);
+
+            // Checkpoint 1: Persist a recoverable draft record IMMEDIATELY before diarization/ASR/LLM,
+            // keeping raw WAVs intact on disk so long meetings (10-30+ min) can never vanish.
+            let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+            let title_prefix = match stop_info.mode {
+                MeetingMode::OfflineMic => "线下会议",
+                MeetingMode::OnlineDual => "线上会议",
+            };
+            let fallback_title = format!("{title_prefix} {created_at}");
+            let mut draft_record = meeting::build_recoverable_draft_record(
+                &stop_info.session_id,
+                stop_info.mode,
+                &created_at,
+                stop_info.duration_sec,
+                "> 会议录音已安全保存，正在后台声纹分离与转写...",
+            );
+            if let Err(e) = meeting::save_meeting_record_vault(
+                &meetings_dir,
+                meeting_scope,
+                &logs_dir,
+                &mut draft_record,
+            ) {
+                st_proc
+                    .bus
+                    .append_diag(&format!("[meeting] checkpoint-1 draft save warning: {e}"));
+            }
+
             let diar_dir = meeting::resolve_diarization_dir(&asr_dir);
             let app_dl = app_clone.clone();
-            let (seg_model, emb_model) = match meeting::ensure_diarization_models(
+            let diar_models = meeting::ensure_diarization_models(
                 &diar_dir,
                 mirror,
                 &custom_mirror,
@@ -238,20 +290,12 @@ impl MeetingService {
                         );
                 },
             )
-            .await
-            {
-                Ok(paths) => paths,
-                Err(e) => {
-                    let _ = meeting::encrypt_meeting_audio_files_if_vault(
-                        &logs_dir,
-                        &final_meeting_dir,
-                        &stop_info.mic_wav,
-                        stop_info.sys_wav.as_deref(),
-                    );
-                    fail_meeting_pipeline(&app_clone, e);
-                    return;
-                }
-            };
+            .await;
+            if let Err(ref e) = diar_models {
+                app_clone.state::<super::AppState>().bus.append_diag(&format!(
+                    "[meeting] diarization models unavailable ({e}), falling back to VAD turn segmentation"
+                ));
+            }
 
             app_clone
                 .state::<super::AppState>()
@@ -301,29 +345,28 @@ impl MeetingService {
             let sys_wav = stop_info.sys_wav.clone();
             let app_diar = app_clone.clone();
             let asr_for_diar = Arc::clone(&asr_engine);
-            let logs_dir_for_enc = logs_dir.clone();
-            let final_dir_for_enc = final_meeting_dir.clone();
+            let diar_models_ok = diar_models.ok();
 
             let diar_res = tokio::task::spawn_blocking(
                 move || -> Result<(Vec<meeting::RawSpeakerTurn>, Vec<f32>, Option<Vec<f32>>), String> {
-                    let mic_res = meeting::read_wav_16k_f32(&mic_wav);
-                    let sys_res = sys_wav.as_ref().map(|sp| meeting::read_wav_16k_f32(sp));
-                    let _ = meeting::encrypt_meeting_audio_files_if_vault(
-                        &logs_dir_for_enc,
-                        &final_dir_for_enc,
-                        &mic_wav,
-                        sys_wav.as_deref(),
-                    );
-                    let mic_samples = mic_res?;
-                    let sys_samples = match sys_res {
-                        Some(res) => Some(res?),
-                        None => None,
-                    };
+                    let mic_samples = meeting::read_wav_16k_f32(&mic_wav)?;
+                    let sys_samples = sys_wav.as_ref().and_then(|sp| {
+                        match meeting::read_wav_16k_f32(sp) {
+                            Ok(s) => Some(s),
+                            Err(err) => {
+                                app_diar.state::<super::AppState>().bus.append_diag(&format!(
+                                    "[meeting] sys.wav read fallback to mic-only ({err})"
+                                ));
+                                None
+                            }
+                        }
+                    });
+                    let vad_path = asr_for_diar.vad_model_path();
 
-                    let turns = match mode {
-                        MeetingMode::OfflineMic => {
+                    let turns = match (mode, diar_models_ok) {
+                        (MeetingMode::OfflineMic, Some((seg_model, emb_model))) => {
                             let app_cb = app_diar.clone();
-                            let raw = meeting::diarize_samples(
+                            match meeting::diarize_samples(
                                 &mic_samples,
                                 &seg_model,
                                 &emb_model,
@@ -341,13 +384,39 @@ impl MeetingService {
                                             format!("正在做离线声纹分离 ({:.0}%)...", ratio * 100.0),
                                         );
                                 },
-                            )?;
-                            meeting::merge_and_sort_turns(raw, 1.2, 22.0)
+                            ) {
+                                Ok(raw) => meeting::merge_and_sort_turns(raw, 1.2, 22.0),
+                                Err(err) => {
+                                    app_diar.state::<super::AppState>().bus.append_diag(&format!(
+                                        "[meeting] offline diarization fallback to VAD ({err})"
+                                    ));
+                                    meeting::merge_and_sort_turns(
+                                        meeting::segment_fallback_turns(
+                                            &mic_samples,
+                                            vad_path,
+                                            "spk",
+                                            "说话人 1",
+                                        ),
+                                        1.2,
+                                        22.0,
+                                    )
+                                }
+                            }
                         }
-                        MeetingMode::OnlineDual => {
+                        (MeetingMode::OfflineMic, None) => meeting::merge_and_sort_turns(
+                            meeting::segment_fallback_turns(
+                                &mic_samples,
+                                vad_path,
+                                "spk",
+                                "说话人 1",
+                            ),
+                            1.2,
+                            22.0,
+                        ),
+                        (MeetingMode::OnlineDual, Some((seg_model, emb_model))) => {
                             let sys_ref = sys_samples.as_deref().unwrap_or(&[]);
                             let app_cb = app_diar.clone();
-                            let mut remote_turns = meeting::diarize_samples(
+                            let mut remote_turns = match meeting::diarize_samples(
                                 sys_ref,
                                 &seg_model,
                                 &emb_model,
@@ -368,11 +437,33 @@ impl MeetingService {
                                             ),
                                         );
                                 },
-                            )?;
-                            let mut mic_turns = meeting::segment_mic_turns(
-                                &mic_samples,
-                                asr_for_diar.vad_model_path(),
+                            ) {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    app_diar.state::<super::AppState>().bus.append_diag(&format!(
+                                        "[meeting] online remote diarization fallback ({err})"
+                                    ));
+                                    meeting::segment_fallback_turns(
+                                        sys_ref,
+                                        vad_path,
+                                        "remote",
+                                        "参会人 1",
+                                    )
+                                }
+                            };
+                            let mut mic_turns = meeting::segment_mic_turns(&mic_samples, vad_path);
+                            remote_turns.append(&mut mic_turns);
+                            meeting::merge_and_sort_turns(remote_turns, 1.2, 22.0)
+                        }
+                        (MeetingMode::OnlineDual, None) => {
+                            let sys_ref = sys_samples.as_deref().unwrap_or(&[]);
+                            let mut remote_turns = meeting::segment_fallback_turns(
+                                sys_ref,
+                                vad_path,
+                                "remote",
+                                "参会人 1",
                             );
+                            let mut mic_turns = meeting::segment_mic_turns(&mic_samples, vad_path);
                             remote_turns.append(&mut mic_turns);
                             meeting::merge_and_sort_turns(remote_turns, 1.2, 22.0)
                         }
@@ -386,10 +477,22 @@ impl MeetingService {
             let (turns, mic_samples, sys_samples) = match diar_res {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => {
+                    let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                        &logs_dir,
+                        &final_meeting_dir,
+                        &stop_info.mic_wav,
+                        stop_info.sys_wav.as_deref(),
+                    );
                     fail_meeting_pipeline(&app_clone, e);
                     return;
                 }
                 Err(e) => {
+                    let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                        &logs_dir,
+                        &final_meeting_dir,
+                        &stop_info.mic_wav,
+                        stop_info.sys_wav.as_deref(),
+                    );
                     fail_meeting_pipeline(&app_clone, format!("声纹分离任务异常: {e}"));
                     return;
                 }
@@ -430,12 +533,35 @@ impl MeetingService {
             .await
             .unwrap_or_default();
 
-            let created_at = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
-            let title_prefix = match mode {
-                MeetingMode::OfflineMic => "线下会议",
-                MeetingMode::OnlineDual => "线上会议",
+            let speaker_count = meeting::count_distinct_speakers(&utterances);
+            let mut transcript_record = MeetingRecord {
+                id: stop_info.session_id.clone(),
+                title: fallback_title.clone(),
+                mode,
+                created_at: created_at.clone(),
+                duration_sec: stop_info.duration_sec,
+                speaker_count,
+                utterances,
+                summary_markdown: "> 完整逐字稿已保存，正在生成 AI 会议纪要...".to_string(),
+                markdown_path: String::new(),
             };
-            let fallback_title = format!("{title_prefix} {}", &created_at);
+
+            // Checkpoint 2: Persist full transcript BEFORE calling LLM or encrypting WAVs.
+            if let Err(e) = meeting::save_meeting_record_vault(
+                &meetings_dir,
+                meeting_scope,
+                &logs_dir,
+                &mut transcript_record,
+            ) {
+                let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                    &logs_dir,
+                    &final_meeting_dir,
+                    &stop_info.mic_wav,
+                    stop_info.sys_wav.as_deref(),
+                );
+                fail_meeting_pipeline(&app_clone, e);
+                return;
+            }
 
             app_clone
                 .state::<super::AppState>()
@@ -454,7 +580,7 @@ impl MeetingService {
                 &llm_hotwords,
                 &fallback_title,
                 mode,
-                &utterances,
+                &transcript_record.utterances,
                 |done, total| {
                     let ratio = done as f64 / total.max(1) as f64;
                     app_sum
@@ -479,7 +605,7 @@ impl MeetingService {
                     96.0,
                     "正在自动提炼会议标题...".to_string(),
                 );
-            let transcript_preview = build_meeting_transcript_preview(&utterances);
+            let transcript_preview = build_meeting_transcript_preview(&transcript_record.utterances);
             let title = llm::generate_meeting_title_via_endpoint(
                 &endpoint,
                 &summary_markdown,
@@ -488,21 +614,22 @@ impl MeetingService {
             .await
             .unwrap_or(fallback_title);
 
-            let mut record = MeetingRecord {
-                id: stop_info.session_id.clone(),
-                title,
-                mode,
-                created_at,
-                duration_sec: stop_info.duration_sec,
-                speaker_count: meeting::count_distinct_speakers(&utterances),
-                utterances,
-                summary_markdown,
-                markdown_path: String::new(),
-            };
+            transcript_record.title = title;
+            transcript_record.summary_markdown = summary_markdown;
 
-            if let Err(e) =
-                meeting::save_meeting_record_vault(&meetings_dir, meeting_scope, &logs_dir, &mut record)
-            {
+            // Checkpoint 3: Save final summary + title, then seal plaintext WAV files.
+            if let Err(e) = meeting::save_meeting_record_vault(
+                &meetings_dir,
+                meeting_scope,
+                &logs_dir,
+                &mut transcript_record,
+            ) {
+                let _ = meeting::encrypt_meeting_audio_files_if_vault(
+                    &logs_dir,
+                    &final_meeting_dir,
+                    &stop_info.mic_wav,
+                    stop_info.sys_wav.as_deref(),
+                );
                 fail_meeting_pipeline(&app_clone, e);
                 return;
             }
@@ -515,13 +642,12 @@ impl MeetingService {
 
             let st_done = app_clone.state::<super::AppState>();
             let vault_allows_view = st_done.repo.is_vault_view_allowed();
-            st_done.meeting.processing.store(false, Ordering::SeqCst);
             let _ = st_done.bus.write_runtime(|rt| {
                 rt.meeting.status = MeetingStatus::Completed;
                 rt.meeting.progress_percent = 100.0;
                 if vault_allows_view {
                     rt.meeting.progress_detail = "会议整理完成".to_string();
-                    rt.meeting.current_record = Some(record);
+                    rt.meeting.current_record = Some(transcript_record);
                 } else {
                     rt.meeting.progress_detail =
                         "会议已加密归档，请解锁隐私锁后查看".to_string();
@@ -536,32 +662,158 @@ impl MeetingService {
         Ok(live_snap)
     }
 
-    pub fn handle_meeting_hotkey(&self, app: &AppHandle, target_mode: MeetingMode) {
+    pub fn toggle_pause_meeting(&self, app: &AppHandle) -> Result<MeetingLiveState, String> {
         let st = app.state::<super::AppState>();
-        let active_rec = self
-            .recorder
-            .lock()
-            .map(|g| g.is_some())
-            .unwrap_or(false);
-        let cur_mode = st.bus.read_runtime(|rt| rt.meeting.mode).ok().flatten();
-        let proc_busy = self.processing.load(Ordering::SeqCst);
+        let (now_paused, elapsed_sec) = {
+            let guard = self
+                .recorder
+                .lock()
+                .map_err(|_| "meeting recorder lock poisoned".to_string())?;
+            let Some(rec) = guard.as_ref() else {
+                return Err("当前没有正在录制的会议".to_string());
+            };
+            let next_paused = !rec.is_paused();
+            rec.set_paused(next_paused);
+            (next_paused, rec.active_elapsed_sec())
+        };
 
+        st.bus.mark_user_activity();
+        let live = st.bus.write_runtime(|rt| {
+            rt.meeting.status = if now_paused {
+                MeetingStatus::Paused
+            } else {
+                MeetingStatus::Recording
+            };
+            rt.meeting.elapsed_sec = elapsed_sec;
+            rt.meeting.progress_detail = if now_paused {
+                "会议录制已暂停".to_string()
+            } else {
+                "正在录制会议...".to_string()
+            };
+            rt.meeting.error_message = None;
+            rt.meeting.clone()
+        })?;
+        st.bus.emit_meeting_state(app);
+        let msg = if now_paused {
+            "会议录制已暂停"
+        } else {
+            "会议录制已继续"
+        };
+        st.bus.schedule_overlay_toast_hide(
+            app,
+            serde_json::json!({ "kind": "preview", "message": msg }),
+            1400,
+        );
+        Ok(live)
+    }
+
+    pub fn handle_meeting_hotkey(&self, app: &AppHandle, intent: MeetingHotkeyIntent) -> bool {
+        let st = app.state::<super::AppState>();
+        let proc_busy = self.processing.load(Ordering::SeqCst);
         if proc_busy {
-            return;
+            st.bus.schedule_overlay_toast_hide(
+                app,
+                serde_json::json!({ "kind": "error", "message": "上一场会议正在整理纪要，请稍候" }),
+                1800,
+            );
+            return false;
         }
 
-        if active_rec {
-            if cur_mode == Some(target_mode) {
-                let _ = self.stop_meeting(app);
-            } else {
-                let _ = st.bus.write_runtime(|rt| {
-                    rt.meeting.progress_detail =
-                        "已有另一场会议正在录制，请先按原快捷键结束".to_string();
-                });
-                st.bus.emit_meeting_state(app);
+        let active_rec = self.has_active_recorder();
+
+        match intent {
+            MeetingHotkeyIntent::PauseToggle => {
+                if !active_rec {
+                    st.bus.schedule_overlay_toast_hide(
+                        app,
+                        serde_json::json!({ "kind": "error", "message": "当前没有正在录制的会议" }),
+                        1500,
+                    );
+                    return false;
+                }
+                match self.toggle_pause_meeting(app) {
+                    Ok(_) => true,
+                    Err(e) => {
+                        let friendly = crate::domain::summarize_user_error(&e);
+                        st.bus.append_diag(&format!("[meeting] pause toggle failed: {e}"));
+                        st.bus.schedule_overlay_toast_hide(
+                            app,
+                            serde_json::json!({ "kind": "error", "message": friendly }),
+                            1800,
+                        );
+                        false
+                    }
+                }
             }
-        } else {
-            let _ = self.start_meeting(app, target_mode);
+            MeetingHotkeyIntent::OfflineToggle | MeetingHotkeyIntent::OnlineToggle => {
+                if self.transitioning.swap(true, Ordering::SeqCst) {
+                    st.bus.schedule_overlay_toast_hide(
+                        app,
+                        serde_json::json!({ "kind": "preview", "message": "会议状态切换中，请稍候" }),
+                        1200,
+                    );
+                    return true;
+                }
+
+                let app_clone = app.clone();
+                if active_rec {
+                    st.bus.schedule_overlay_toast_hide(
+                        app,
+                        serde_json::json!({ "kind": "preview", "message": "正在结束会议并生成纪要..." }),
+                        1800,
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        let st_bg = app_clone.state::<super::AppState>();
+                        let _guard = AtomicFlagResetGuard(&st_bg.meeting.transitioning);
+                        let app_stop = app_clone.clone();
+                        let res = tauri::async_runtime::spawn_blocking(move || {
+                            app_stop.state::<super::AppState>().meeting.stop_meeting(&app_stop)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => report_meeting_hotkey_error(&app_clone, &e),
+                            Err(e) => {
+                                report_meeting_hotkey_error(&app_clone, &format!("结束会议任务异常: {e}"))
+                            }
+                        }
+                    });
+                } else {
+                    let target_mode = match intent {
+                        MeetingHotkeyIntent::OfflineToggle => MeetingMode::OfflineMic,
+                        MeetingHotkeyIntent::OnlineToggle => MeetingMode::OnlineDual,
+                        MeetingHotkeyIntent::PauseToggle => unreachable!(),
+                    };
+                    st.bus.schedule_overlay_toast_hide(
+                        app,
+                        serde_json::json!({ "kind": "preview", "message": "正在启动会议录制..." }),
+                        1600,
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        let st_bg = app_clone.state::<super::AppState>();
+                        let _guard = AtomicFlagResetGuard(&st_bg.meeting.transitioning);
+                        // Give any concurrently cancelled dictation recorder a brief moment to close.
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        let app_start = app_clone.clone();
+                        let res = tauri::async_runtime::spawn_blocking(move || {
+                            app_start
+                                .state::<super::AppState>()
+                                .meeting
+                                .start_meeting(&app_start, target_mode)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(e)) => report_meeting_hotkey_error(&app_clone, &e),
+                            Err(e) => report_meeting_hotkey_error(
+                                &app_clone,
+                                &format!("启动会议任务异常: {e}"),
+                            ),
+                        }
+                    });
+                }
+                true
+            }
         }
     }
 
@@ -657,6 +909,106 @@ impl MeetingService {
             )
         })??;
 
+        // Recover utterances from saved .shionwav / .wav audio if a draft/orphan meeting has no transcript yet.
+        if rec.utterances.is_empty() {
+            let mic_opt = repo.with_vault(|vault| {
+                meeting::read_meeting_audio_samples(
+                    repo.meetings_dir(),
+                    scope,
+                    repo.logs_dir(),
+                    vault,
+                    &id,
+                    "mic",
+                )
+            })??;
+            let sys_opt = if rec.mode == MeetingMode::OnlineDual {
+                repo.with_vault(|vault| {
+                    meeting::read_meeting_audio_samples(
+                        repo.meetings_dir(),
+                        scope,
+                        repo.logs_dir(),
+                        vault,
+                        &id,
+                        "sys",
+                    )
+                })
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+            } else {
+                None
+            };
+            if let Some(mic_samples) = mic_opt {
+                let (asr_dir, asr_lang, asr_mode, asr_hw) = bus.read_runtime(|rt| {
+                    (
+                        rt.config.asr_model_dir.clone(),
+                        rt.config.asr_language.clone(),
+                        rt.config.asr_engine_mode,
+                        rt.config.hotwords.clone(),
+                    )
+                })?;
+                let app_asr = app.clone();
+                if let Some(asr_engine) = tokio::task::spawn_blocking(move || {
+                    let st_a = app_asr.state::<super::AppState>();
+                    st_a.engines.ensure_asr_loaded(
+                        &app_asr,
+                        &st_a.bus,
+                        &asr_dir,
+                        &asr_lang,
+                        asr_mode,
+                        &asr_hw,
+                    )
+                })
+                .await
+                .ok()
+                .flatten()
+                {
+                    let recovered_utts = tokio::task::spawn_blocking(move || {
+                        let vad_path = asr_engine.vad_model_path();
+                        let mut turns = match rec.mode {
+                            MeetingMode::OfflineMic => meeting::segment_fallback_turns(
+                                &mic_samples,
+                                vad_path,
+                                "spk",
+                                "说话人 1",
+                            ),
+                            MeetingMode::OnlineDual => {
+                                let sys_ref = sys_opt.as_deref().unwrap_or(&[]);
+                                let mut rt_turns = meeting::segment_fallback_turns(
+                                    sys_ref,
+                                    vad_path,
+                                    "remote",
+                                    "参会人 1",
+                                );
+                                rt_turns.extend(meeting::segment_mic_turns(&mic_samples, vad_path));
+                                rt_turns
+                            }
+                        };
+                        turns = meeting::merge_and_sort_turns(turns, 1.2, 22.0);
+                        meeting::transcribe_merged_turns(
+                            &turns,
+                            &mic_samples,
+                            sys_opt.as_deref(),
+                            &asr_engine,
+                            |_, _| {},
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !recovered_utts.is_empty() {
+                        rec.speaker_count = meeting::count_distinct_speakers(&recovered_utts);
+                        rec.utterances = recovered_utts;
+                        let _ = meeting::save_meeting_record_vault(
+                            repo.meetings_dir(),
+                            scope,
+                            repo.logs_dir(),
+                            &mut rec,
+                        );
+                    }
+                }
+            }
+        }
+
         let (endpoint, custom_meeting_prompt, hotwords) = bus.read_runtime(|rt| {
             let ep = match scope {
                 RecordScope::Local => {
@@ -747,6 +1099,25 @@ impl MeetingService {
         bus.emit_meeting_state(app);
         Ok(())
     }
+}
+
+fn report_meeting_hotkey_error(app: &AppHandle, raw_err: &str) {
+    let st = app.state::<super::AppState>();
+    st.bus.append_diag(&format!("[meeting] hotkey error: {raw_err}"));
+    let friendly = crate::domain::summarize_user_error(raw_err);
+    let _ = st.bus.write_runtime(|rt| {
+        if !matches!(rt.meeting.status, MeetingStatus::Recording | MeetingStatus::Paused) {
+            rt.meeting.status = MeetingStatus::Error;
+            rt.meeting.progress_detail = friendly.clone();
+            rt.meeting.error_message = Some(friendly.clone());
+        }
+    });
+    st.bus.emit_meeting_state(app);
+    st.bus.schedule_overlay_toast_hide(
+        app,
+        serde_json::json!({ "kind": "error", "message": friendly }),
+        2400,
+    );
 }
 
 fn fail_meeting_pipeline(app: &AppHandle, err: String) {

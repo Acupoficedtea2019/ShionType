@@ -11,10 +11,10 @@ pub struct TierModelSpec {
 pub fn tier_spec(tier: LlmTier) -> TierModelSpec {
     match tier {
         LlmTier::Low2B => TierModelSpec {
-            model_label: "Qwen3.5-2B",
-            hf_repo: "unsloth/Qwen3.5-2B-GGUF",
-            filename: "Qwen3.5-2B-Q4_K_M.gguf",
-            size_mb: 1222,
+            model_label: "Qwen3-1.7B-Dictation-Polish",
+            hf_repo: "liangyue36/qwen3-1.7b-dictation-polish-GGUF",
+            filename: "qwen3-1.7b-lora-v2_1-dpo-q6_k.gguf",
+            size_mb: 1352,
         },
         LlmTier::Standard4B => TierModelSpec {
             model_label: "Qwen3.5-4B",

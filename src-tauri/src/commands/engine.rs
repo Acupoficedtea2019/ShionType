@@ -1,5 +1,5 @@
 use crate::asr::AsrModelStatus;
-use crate::domain::{CloudApiConfig, CloudApiFormat};
+use crate::domain::{CloudApiConfig, CloudApiFormat, CloudUsageSummary};
 use crate::llm;
 use crate::services::bus::AppSnapshot;
 use crate::services::AppState;
@@ -76,6 +76,28 @@ pub fn start_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<Ap
 #[tauri::command]
 pub fn stop_llm_server(app: AppHandle, state: State<'_, AppState>) -> Result<AppSnapshot, String> {
     state.engines.stop_llm_server(&app, &state.bus)
+}
+
+#[tauri::command]
+pub fn get_cloud_usage_summary(state: State<'_, AppState>) -> Result<CloudUsageSummary, String> {
+    state.engines.get_cloud_usage_summary(&state.bus)
+}
+
+#[tauri::command]
+pub fn reset_cloud_usage(state: State<'_, AppState>) -> Result<CloudUsageSummary, String> {
+    state.engines.reset_cloud_usage(&state.bus)
+}
+
+#[tauri::command]
+pub fn set_cloud_usage_rates(
+    state: State<'_, AppState>,
+    input_per_m: Option<f64>,
+    output_per_m: Option<f64>,
+    currency: String,
+) -> Result<CloudUsageSummary, String> {
+    state
+        .engines
+        .set_cloud_usage_rates(&state.bus, input_per_m, output_per_m, currency)
 }
 
 #[tauri::command]

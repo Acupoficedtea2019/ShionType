@@ -59,6 +59,11 @@ export function EngineTab({
     cloudHasKey,
     effectiveCloudApiKey,
     llmOnline,
+    localLlmAction,
+    runLocalLlmAction,
+    cloudUsage,
+    setCloudUsage,
+    refreshCloudUsage,
     asrEngineMode,
     whisperOnline,
     draftCloudApi,
@@ -75,6 +80,10 @@ export function EngineTab({
   const [cloudTestResult, setCloudTestResult] = useState<LlmHealthStatus | null>(null);
   const [cloudEditorOpen, setCloudEditorOpen] = useState<boolean>(false);
   const [inlineCloudRiskAck, setInlineCloudRiskAck] = useState<boolean>(false);
+  const [rateEditorOpen, setRateEditorOpen] = useState<boolean>(false);
+  const [customInRate, setCustomInRate] = useState<string>("");
+  const [customOutRate, setCustomOutRate] = useState<string>("");
+  const [customRateCurrency, setCustomRateCurrency] = useState<"CNY" | "USD">("CNY");
 
   if (!cfg) return null;
 
@@ -154,11 +163,9 @@ export function EngineTab({
                 <span className="wx-row-title">{wt.engine.asrTitle}</span>
                 <span className="wx-tier-badge">{wt.engine.asrMandatoryBadge}</span>
               </div>
-              <div className="wx-row-desc">
-                {asrStatus?.ready
-                  ? asrStatus.active_engine_label
-                  : asrStatus?.message ?? wt.engine.asrUnchecked}
-              </div>
+              {!asrStatus?.ready && asrStatus?.message && (
+                <div className="wx-row-desc">{asrStatus.message}</div>
+              )}
             </div>
           </div>
           <button
@@ -198,7 +205,6 @@ export function EngineTab({
                   <span className="wx-tier-badge">{wt.engine.activeBadge}</span>
                 )}
               </div>
-              <div className="wx-row-desc">{wt.engine.asrSenseVoiceDesc}</div>
             </button>
 
             <button
@@ -223,7 +229,6 @@ export function EngineTab({
                       : wt.engine.whisperBadgeNotInstalled}
                 </span>
               </div>
-              <div className="wx-row-desc">{wt.engine.asrWhisperDesc}</div>
             </button>
 
             <button
@@ -248,7 +253,6 @@ export function EngineTab({
                       : wt.engine.whisperBadgeNotInstalled}
                 </span>
               </div>
-              <div className="wx-row-desc">{wt.engine.asrQwen306Desc}</div>
             </button>
 
             <button
@@ -273,7 +277,6 @@ export function EngineTab({
                       : wt.engine.whisperBadgeNotInstalled}
                 </span>
               </div>
-              <div className="wx-row-desc">{wt.engine.asrQwen317Desc}</div>
             </button>
           </div>
 
@@ -345,9 +348,6 @@ export function EngineTab({
             <div className="wx-whisper-panel">
               {!whisperStatus?.installed || whisperInstalling ? (
                 <>
-                  <div className="wx-row-desc" style={{ marginTop: 0 }}>
-                    {wt.engine.whisperInstallHint}
-                  </div>
                   {whisperProgress && (whisperInstalling || whisperProgress.failed) && (
                     <div className="wx-whisper-progress-box">
                       <div className="wx-progress-track">
@@ -413,9 +413,6 @@ export function EngineTab({
                           ? wt.engine.whisperLoading
                           : wt.engine.whisperStopped}
                     </div>
-                    <div className="wx-row-desc" style={{ wordBreak: "break-all" }}>
-                      {whisperStatus.model_path}
-                    </div>
                   </div>
                   <div className="wx-row-actions">
                     <button
@@ -462,20 +459,13 @@ export function EngineTab({
                   ? Boolean(asrStatus?.qwen3_17b_present)
                   : Boolean(asrStatus?.qwen3_06b_present);
               const isDownloadingThis = qwen3InstallingVariant !== null;
-              const modelDirDisplay =
-                activeVariant === "1.7b"
-                  ? asrStatus?.qwen3_17b_dir || ""
-                  : asrStatus?.qwen3_06b_dir || "";
+
+              if (isInstalled && !isDownloadingThis) {
+                return null;
+              }
 
               return (
                 <div className="wx-whisper-panel">
-                  {!isInstalled || isDownloadingThis ? (
-                    <>
-                      <div className="wx-row-desc" style={{ marginTop: 0 }}>
-                        {activeVariant === "1.7b"
-                          ? wt.engine.qwen3InstallHint17
-                          : wt.engine.qwen3InstallHint06}
-                      </div>
                       {qwen3Progress &&
                         (isDownloadingThis || qwen3Progress.failed) && (
                           <div className="wx-whisper-progress-box">
@@ -531,37 +521,6 @@ export function EngineTab({
                           </button>
                         )}
                       </div>
-                    </>
-                  ) : (
-                    <div className="wx-whisper-ready-row">
-                      <div className="wx-row-text">
-                        <div className="wx-row-title" style={{ fontSize: 13 }}>
-                          {activeVariant === "1.7b"
-                            ? wt.engine.asrQwen317Title
-                            : wt.engine.asrQwen306Title}
-                        </div>
-                        <div className="wx-row-desc">{wt.engine.qwen3ReadyDesc}</div>
-                        {modelDirDisplay && (
-                          <div className="wx-row-desc" style={{ wordBreak: "break-all" }}>
-                            {modelDirDisplay}
-                          </div>
-                        )}
-                      </div>
-                      <div className="wx-row-actions">
-                        <button
-                          type="button"
-                          className="wx-btn"
-                          onClick={async () => {
-                            await ipc.reloadAsrEngine();
-                            void refreshEngines();
-                            showToast(wt.toasts.asrReloaded);
-                          }}
-                        >
-                          {wt.engine.reloadBtn}
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               );
             })()}
@@ -617,7 +576,6 @@ export function EngineTab({
                 <span className="wx-tier-badge">{wt.engine.activeBadge}</span>
               )}
             </div>
-            <div className="wx-engine-mode-desc">{wt.engine.localCardDesc}</div>
             <div className="wx-engine-mode-meta">
               {cfg.llm_model} · {cfg.llm_backend.toUpperCase()}
             </div>
@@ -658,7 +616,6 @@ export function EngineTab({
                     : wt.engine.recommendedBadge}
               </span>
             </div>
-            <div className="wx-engine-mode-desc">{wt.engine.cloudCardDesc}</div>
             <div className="wx-engine-mode-meta">
               {cloudHasKey
                 ? `${cfg.cloud_api?.provider_name || detectedCloud?.provider_name || "DeepSeek"} · ${cfg.cloud_api?.model || detectedCloud?.model || "deepseek-chat"}`
@@ -666,7 +623,7 @@ export function EngineTab({
             </div>
           </div>
           <img
-            src={SHION_POSES.vibeCode}
+            src={SHION_POSES.cloudThink}
             alt="Shion Cloud"
             className="wx-engine-mode-art"
           />
@@ -682,9 +639,6 @@ export function EngineTab({
               </div>
               <div className="wx-row-text">
                 <div className="wx-row-title">{wt.engine.cloudGuideTitle}</div>
-                {wt.engine.cloudGuideDesc && (
-                  <div className="wx-row-desc">{wt.engine.cloudGuideDesc}</div>
-                )}
               </div>
             </div>
             <button
@@ -941,6 +895,7 @@ export function EngineTab({
                         api_key: effectiveCloudApiKey,
                       });
                       setCloudTestResult(res);
+                      void refreshCloudUsage();
                     } catch (err) {
                       setCloudTestResult({
                         reachable: false,
@@ -1017,7 +972,6 @@ export function EngineTab({
           <div className="wx-row">
             <div className="wx-row-text">
               <div className="wx-row-title">{wt.engine.fallbackLocalTitle}</div>
-              <div className="wx-row-desc">{wt.engine.fallbackLocalDesc}</div>
             </div>
             <Switch
               checked={draftCloudApi.fallback_to_local}
@@ -1041,7 +995,6 @@ export function EngineTab({
           <div className="wx-row">
             <div className="wx-row-text">
               <div className="wx-row-title">{wt.engine.cloudHotwordsTitle}</div>
-              <div className="wx-row-desc">{wt.engine.cloudHotwordsDesc}</div>
             </div>
             <Switch
               checked={Boolean(cfg.cloud_hotwords_authorized)}
@@ -1053,6 +1006,187 @@ export function EngineTab({
               }
             />
           </div>
+
+          <div className="wx-cloud-usage-section" style={{ borderTop: "1px solid var(--border)", padding: "16px 20px", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="wx-cloud-usage-head">
+              <div>
+                <div className="wx-row-title">{wt.engine.cloudUsageTitle}</div>
+                <div className="wx-row-desc">
+                  {wt.engine.cloudUsageRateHint(
+                    cloudUsage?.active_pricing.input_per_m ?? 2.0,
+                    cloudUsage?.active_pricing.output_per_m ?? 8.0,
+                    cloudUsage?.active_pricing.currency ?? "CNY",
+                    Boolean(cloudUsage?.active_pricing.is_custom),
+                  )}
+                </div>
+              </div>
+              <div className="wx-row-actions">
+                <button
+                  type="button"
+                  className="wx-btn"
+                  onClick={() => {
+                    if (!rateEditorOpen) {
+                      setCustomInRate(
+                        cloudUsage?.custom_input_per_m != null
+                          ? String(cloudUsage.custom_input_per_m)
+                          : "",
+                      );
+                      setCustomOutRate(
+                        cloudUsage?.custom_output_per_m != null
+                          ? String(cloudUsage.custom_output_per_m)
+                          : "",
+                      );
+                      setCustomRateCurrency(
+                        cloudUsage?.custom_currency === "USD" ? "USD" : "CNY",
+                      );
+                    }
+                    setRateEditorOpen((v) => !v);
+                  }}
+                >
+                  {wt.engine.cloudUsageRateBtn}
+                </button>
+                <button
+                  type="button"
+                  className="wx-btn"
+                  onClick={async () => {
+                    const next = await ipc.resetCloudUsage().catch(() => null);
+                    if (next) {
+                      setCloudUsage(next);
+                      showToast(wt.engine.cloudUsageResetToast);
+                    }
+                  }}
+                >
+                  {wt.engine.cloudUsageResetBtn}
+                </button>
+              </div>
+            </div>
+
+            <div className="wx-cloud-usage-grid">
+              <div className="wx-cloud-stat-box">
+                <div className="wx-cloud-stat-label">{wt.engine.cloudUsageTodayLabel}</div>
+                <div className="wx-cloud-stat-value">
+                  {(cloudUsage?.today.total_tokens ?? 0).toLocaleString()} Tokens
+                </div>
+                <div className="wx-cloud-stat-cost">
+                  ≈ ¥{(cloudUsage?.today.cost_cny ?? 0).toFixed(4)}
+                </div>
+              </div>
+
+              <div className="wx-cloud-stat-box">
+                <div className="wx-cloud-stat-label">{wt.engine.cloudUsageTotalLabel}</div>
+                <div className="wx-cloud-stat-value">
+                  {(cloudUsage?.total.total_tokens ?? 0).toLocaleString()} Tokens
+                </div>
+                <div className="wx-cloud-stat-cost">
+                  ≈ ¥{(cloudUsage?.total.cost_cny ?? 0).toFixed(4)}
+                </div>
+              </div>
+            </div>
+
+            {cloudUsage && cloudUsage.by_model.length > 0 && (
+              <div className="wx-cloud-model-chips">
+                {cloudUsage.by_model.slice(0, 4).map((m) => (
+                  <span key={`${m.provider}-${m.model}`} className="wx-cloud-model-chip">
+                    {m.model} · {m.total_tokens.toLocaleString()} tok · ¥{m.cost_cny.toFixed(4)}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {rateEditorOpen && (
+              <div className="wx-cloud-rate-editor">
+                <div className="wx-split-grid">
+                  <div>
+                    <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                      {wt.engine.cloudUsageInRateLabel}
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      className="wx-input"
+                      placeholder="如 2.0"
+                      value={customInRate}
+                      onChange={(e) => setCustomInRate(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                      {wt.engine.cloudUsageOutRateLabel}
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      className="wx-input"
+                      placeholder="如 8.0"
+                      value={customOutRate}
+                      onChange={(e) => setCustomOutRate(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div className="wx-select-wrap">
+                    <select
+                      className="wx-select"
+                      value={customRateCurrency}
+                      onChange={(e) =>
+                        setCustomRateCurrency(e.target.value === "USD" ? "USD" : "CNY")
+                      }
+                    >
+                      <option value="CNY">CNY (¥ / 1M Tokens)</option>
+                      <option value="USD">USD ($ / 1M Tokens)</option>
+                    </select>
+                    <SelectChevron />
+                  </div>
+                  <div className="wx-row-actions">
+                    <button
+                      type="button"
+                      className="wx-btn"
+                      onClick={async () => {
+                        const res = await ipc.setCloudUsageRates({
+                          inputPerM: null,
+                          outputPerM: null,
+                          currency: "CNY",
+                        });
+                        setCloudUsage(res);
+                        setCustomInRate("");
+                        setCustomOutRate("");
+                        setRateEditorOpen(false);
+                        showToast(wt.engine.cloudUsageRateSaved);
+                      }}
+                    >
+                      {wt.engine.cloudUsageRateDefaultBtn}
+                    </button>
+                    <button
+                      type="button"
+                      className="wx-btn primary"
+                      onClick={async () => {
+                        const parsedIn = Number(customInRate);
+                        const parsedOut = Number(customOutRate);
+                        const res = await ipc.setCloudUsageRates({
+                          inputPerM:
+                            customInRate.trim() !== "" && Number.isFinite(parsedIn)
+                              ? parsedIn
+                              : null,
+                          outputPerM:
+                            customOutRate.trim() !== "" && Number.isFinite(parsedOut)
+                              ? parsedOut
+                              : null,
+                          currency: customRateCurrency,
+                        });
+                        setCloudUsage(res);
+                        setRateEditorOpen(false);
+                        showToast(wt.engine.cloudUsageRateSaved);
+                      }}
+                    >
+                      {wt.engine.cloudUsageRateSaveBtn}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         <div className="wx-card">
@@ -1062,13 +1196,31 @@ export function EngineTab({
                 <AppIcon name="engine" size={18} />
               </div>
               <div className="wx-row-text">
-                <div className="wx-row-title">{wt.engine.llmTitle(cfg.llm_model)}</div>
-                <div className="wx-row-desc">
-                  {llmOnline
-                    ? wt.engine.llmOnline
-                    : snapshot?.llm_server_running
-                      ? wt.engine.llmLoading
-                      : wt.engine.llmOffline}
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span className="wx-row-title">{wt.engine.llmTitle(cfg.llm_model)}</span>
+                  <span
+                    className={`wx-llm-signal ${
+                      localLlmAction !== null || (!llmOnline && snapshot?.llm_server_running)
+                        ? "yellow"
+                        : llmOnline
+                          ? "green"
+                          : "red"
+                    }`}
+                    title={
+                      localLlmAction !== null || (!llmOnline && snapshot?.llm_server_running)
+                        ? wt.engine.llmSignalStarting
+                        : llmOnline
+                          ? wt.engine.llmSignalOnline
+                          : wt.engine.llmSignalOffline
+                    }
+                    aria-label={
+                      localLlmAction !== null || (!llmOnline && snapshot?.llm_server_running)
+                        ? wt.engine.llmSignalStarting
+                        : llmOnline
+                          ? wt.engine.llmSignalOnline
+                          : wt.engine.llmSignalOffline
+                    }
+                  />
                 </div>
               </div>
             </div>
@@ -1076,25 +1228,25 @@ export function EngineTab({
               <button
                 type="button"
                 className="wx-btn primary"
-                onClick={async () => {
-                  try {
-                    await ipc.startLlmServer();
-                    showToast(wt.toasts.llmStarting);
-                  } catch (err) {
-                    showToast(wt.toasts.llmStartFailed(String(err)));
-                  }
-                }}
+                disabled={localLlmAction === "starting"}
+                onClick={() => void runLocalLlmAction("start")}
               >
                 {wt.engine.startBtn}
               </button>
               <button
                 type="button"
                 className="wx-btn"
-                onClick={() => void ipc.stopLlmServer()}
+                disabled={localLlmAction === "stopping"}
+                onClick={() => void runLocalLlmAction("stop")}
               >
                 {wt.engine.stopBtn}
               </button>
-              <button type="button" className="wx-btn" onClick={refreshEngines}>
+              <button
+                type="button"
+                className="wx-btn"
+                disabled={localLlmAction === "checking"}
+                onClick={() => void runLocalLlmAction("check")}
+              >
                 {wt.engine.checkBtn}
               </button>
             </div>
@@ -1105,7 +1257,6 @@ export function EngineTab({
               <div className="wx-row-title">
                 {wt.engine.wizardRowTitle(cfg.llm_model, cfg.llm_backend.toUpperCase())}
               </div>
-              <div className="wx-row-desc">{wt.engine.wizardRowDesc}</div>
             </div>
             {onOpenSetupWizard && (
               <button
@@ -1121,7 +1272,6 @@ export function EngineTab({
           <div className="wx-row">
             <div className="wx-row-text">
               <div className="wx-row-title">{wt.engine.autoStartTitle}</div>
-              <div className="wx-row-desc">{wt.engine.autoStartDesc}</div>
             </div>
             <Switch
               checked={cfg.auto_start_llm}

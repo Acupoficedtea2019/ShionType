@@ -112,44 +112,30 @@ impl ProtectedFacts {
         if self.is_empty() {
             return String::new();
         }
-        let mut lines = Vec::new();
+        let mut parts = Vec::new();
         if !self.identifiers.is_empty() {
-            lines.push(format!(
-                "- 代码/文件/专有标识符（必须逐字精准保留大小写与符号）：{}",
-                self.identifiers.join(", ")
-            ));
+            parts.push(format!("标识符(原样): {}", self.identifiers.join(", ")));
         }
         if !self.numerics.is_empty() {
             let items: Vec<String> = self.numerics.iter().map(|n| n.raw.clone()).collect();
-            lines.push(format!(
-                "- 关键金额/百分比/小数/数量（严禁篡改数值与单位）：{}",
-                items.join("、")
-            ));
+            parts.push(format!("数值(勿改): {}", items.join("、")));
         }
         if !self.dates_times.is_empty() {
             let items: Vec<String> = self.dates_times.iter().map(|d| d.raw.clone()).collect();
-            lines.push(format!(
-                "- 关键日期/时间（必须忠实保留）：{}",
-                items.join("、")
-            ));
+            parts.push(format!("日期时间(转阿拉伯数字): {}", items.join("、")));
         }
         if !self.polarity_groups.is_empty() {
             let items: Vec<&'static str> =
                 self.polarity_groups.iter().map(|g| g.label()).collect();
-            lines.push(format!(
-                "- 否定与限制条件（严禁反转或丢失否定词与边界条件）：{}",
-                items.join("；")
+            parts.push(format!("否定/限定(保留): {}", items.join("；")));
+        }
+        for sc in &self.self_corrections {
+            parts.push(format!(
+                "纠错替换: 删“{}”保留“{}”",
+                sc.retracted_part, sc.authoritative_part
             ));
         }
-        if !self.self_corrections.is_empty() {
-            for sc in &self.self_corrections {
-                lines.push(format!(
-                    "- 口述纠错指令：说话人用“{}”推翻了前文“{}”，最终采纳内容为“{}”，请删除作废内容，不要同时保留两个冲突值",
-                    sc.marker, sc.retracted_part, sc.authoritative_part
-                ));
-            }
-        }
-        lines.join("\n")
+        parts.join("\n")
     }
 }
 
@@ -163,45 +149,44 @@ const CORRECTION_MARKERS: &[&str] = &[
     "搞错了，",
     "搞错了,",
     "搞错了",
+    "口误，",
+    "口误,",
+    "口误",
     "更正一下，",
     "更正一下,",
     "更正一下",
     "重说一下，",
     "重说一下,",
     "重说一下",
+    "我重新说，",
+    "我重新说,",
+    "前面不算，",
+    "前面不算,",
+    "不对不对，",
+    "不对不对,",
+    "不对不对",
     "不对，应该是",
     "不对,应该是",
+    "不对，改到",
+    "不对,改到",
     "不对，改成",
     "不对,改成",
     "不对，换成",
     "不对,换成",
-    "不对，",
-    "不对,",
-    "不对",
     "算了，还是",
     "算了,还是",
     "算了还是",
     "不是，而是",
     "不是,而是",
-    "不是，是",
-    "不是,是",
     "wait no,",
     "i mean,",
 ];
 
 pub fn has_self_correction_marker(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if CORRECTION_MARKERS
+    CORRECTION_MARKERS
         .iter()
         .any(|m| text.contains(m) || lower.contains(m))
-    {
-        return true;
-    }
-    // Check explicit replacement syntax like "把 A 改成 B" / "把 A 换成 B"
-    if text.contains('把') && (text.contains("改成") || text.contains("换成")) {
-        return true;
-    }
-    false
 }
 
 fn is_ascii_ident_char(ch: char) -> bool {
@@ -293,42 +278,6 @@ fn parse_self_corrections(raw: &str) -> (String, Vec<SelfCorrectionInfo>) {
                     authoritative_tokens: auth_tokens,
                 };
                 return (effective_text, vec![info]);
-            }
-        }
-    }
-
-    // Check "把 <old> 改成/换成 <new>"
-    for verb in ["改成", "换成"] {
-        if let Some(vpos) = raw.find(verb) {
-            if let Some(bpos) = raw[..vpos].rfind('把') {
-                let retracted = raw[bpos + '把'.len_utf8()..vpos].trim().to_string();
-                let after = raw[vpos + verb.len()..].trim();
-                let auth_end = after
-                    .find(['，', ',', '。', '\n', '；'])
-                    .unwrap_or(after.len());
-                let authoritative = after[..auth_end].trim().to_string();
-                if !retracted.is_empty() && !authoritative.is_empty() && retracted != authoritative {
-                    let prefix = raw[..bpos].trim();
-                    let suffix = after[auth_end..].trim();
-                    let effective_text = [prefix, authoritative.as_str(), suffix]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    let retracted_tokens = extract_simple_values_or_terms(&retracted)
-                        .into_iter()
-                        .filter(|t| !authoritative.contains(t))
-                        .collect();
-                    let auth_tokens = extract_simple_values_or_terms(&authoritative);
-                    let info = SelfCorrectionInfo {
-                        marker: verb.to_string(),
-                        retracted_part: retracted,
-                        authoritative_part: authoritative,
-                        retracted_tokens,
-                        authoritative_tokens: auth_tokens,
-                    };
-                    return (effective_text, vec![info]);
-                }
             }
         }
     }
@@ -517,7 +466,7 @@ fn collect_number_spans(text: &str) -> Vec<(usize, usize, String, f64)> {
             // Skip multi-dot versions (0.9.6) or IP-like tokens
             if dot_count <= 1 {
                 let next_ch = chars.get(j).map(|p| p.1).unwrap_or(' ');
-                if !next_ch.is_ascii_alphabetic() || matches!(next_ch, 'k' | 'K' | 'm' | 'M' | 'g' | 'G' | 't' | 'T' | 's' | 'h' | 'x') {
+                if !next_ch.is_ascii_alphabetic() || matches!(next_ch, 'b' | 'B' | 'k' | 'K' | 'm' | 'M' | 'g' | 'G' | 't' | 'T' | 's' | 'h' | 'x') {
                     let raw_num = &text[byte_start..end_byte];
                     if let Some(val) = parse_flexible_number(raw_num) {
                         spans.push((byte_start, end_byte, raw_num.to_string(), val));
@@ -666,8 +615,8 @@ pub fn extract_numerics(text: &str) -> Vec<ProtectedNumericFact> {
 
         // 3. Check quantities with explicit units
         let qty_units = [
-            "毫秒", "分钟", "小时", "个", "台", "件", "份", "次", "天", "周", "岁", "人", "家",
-            "条", "行", "页", "批", "项", "套", "倍", "ms", "KB", "MB", "GB", "TB", "G", "kg",
+            "毫秒", "分钟", "小时", "阶段", "个", "台", "件", "份", "次", "天", "周", "岁", "人", "家",
+            "位", "种", "条", "行", "页", "批", "项", "套", "倍", "ms", "KB", "MB", "GB", "TB", "B", "G", "kg",
         ];
         if let Some(unit) = qty_units.iter().find(|u| after_trim.starts_with(**u)) {
             push_unique_numeric(
@@ -766,8 +715,9 @@ pub fn extract_dates_times(text: &str) -> Vec<NormalizedDateTime> {
             }
         }
 
-        // Check Time: N点 / N点半 / N点M分 / HH:MM
-        if after0.starts_with('点') && !after0.starts_with("百分点") {
+        // Check Time: N点 / N点半 / N点M分 / HH:MM (never treat ordinals like "第1点/第2点" as clock times).
+        let preceded_by_di = text[..*s0].trim_end().ends_with('第');
+        if after0.starts_with('点') && !after0.starts_with("百分点") && !preceded_by_di {
             let hour = *v0 as i64;
             if (0..=24).contains(&hour) {
                 let after_dian = after0['点'.len_utf8()..].trim_start();
@@ -1011,14 +961,11 @@ fn contains_negation_cue(text: &str) -> bool {
     let cleaned = strip_a_not_a_questions(text);
     const ZH_NEG: &[&str] = &[
         "千万别", "不要", "禁止", "严禁", "不得", "不可", "不可以", "不能", "不允许", "切勿",
-        "尚未", "并未", "没有", "不是", "并非", "无需", "不用", "不必", "别", "没", "未",
-        "无法", "无权", "不可用", "别再", "莫要", "非",
+        "尚未", "还未", "从未", "并未", "未曾", "未能", "未完成", "没有", "不是", "并非",
+        "无需", "不用", "不必", "别再", "别忘", "别把", "别乱", "没法", "没能", "无法",
+        "无权", "无效", "不可用", "莫要", "非得", "非要",
     ];
     if ZH_NEG.iter().any(|c| cleaned.contains(c)) {
-        return true;
-    }
-    // Check standalone "无" carefully (not "无论"/"无比"/"无聊" if positive? safer: "无" when not followed by "论"?)
-    if cleaned.contains("无") {
         return true;
     }
     let lower = cleaned.to_ascii_lowercase();
@@ -1036,7 +983,7 @@ fn has_polarity_group(text: &str, group: PolarityGroup) -> bool {
     match group {
         PolarityGroup::Negation => contains_negation_cue(text),
         PolarityGroup::Only => {
-            ["只能", "只有", "仅限", "唯一", "仅", "只"]
+            ["只能", "只需", "只有", "只是", "仅限", "仅支持", "仅在", "仅用于", "唯一", "仅仅"]
                 .iter()
                 .any(|c| cleaned.contains(c))
                 || contains_ascii_word(&lower, "only")
@@ -1403,5 +1350,55 @@ mod tests {
         let facts = extract_protected_facts(raw);
         assert!(!facts.polarity_groups.contains(&PolarityGroup::Negation));
         assert!(verify_output(&facts, "明天一起吃饭吗？").is_ok());
+    }
+
+    #[test]
+    fn ordinals_casual_correction_words_and_common_char_words_do_not_false_trigger() {
+        // 第1点/第2点/第3点 formatted as 1./2./3. must not fail time checks
+        let enum_raw = "第1点先备份数据，第2点重启服务，第3点验证日志";
+        let enum_facts = extract_protected_facts(enum_raw);
+        assert!(enum_facts.dates_times.is_empty());
+        assert!(verify_output(
+            &enum_facts,
+            "1. 先备份数据。\n2. 重启服务。\n3. 验证日志。"
+        )
+        .is_ok());
+
+        // Casual "不对" / "把...改成" in normal sentences must not truncate prefix text
+        let casual_raw = "我觉得这个方案逻辑不对，我们先查一下";
+        let casual_facts = extract_protected_facts(casual_raw);
+        assert!(casual_facts.self_corrections.is_empty());
+        assert_eq!(casual_facts.effective_text, casual_raw);
+
+        let edit_req = "待会儿麻烦把登录按钮改成蓝色并发布";
+        let edit_facts = extract_protected_facts(edit_req);
+        assert!(edit_facts.self_corrections.is_empty());
+        assert_eq!(edit_facts.effective_text, edit_req);
+
+        // "非常"/"未来"/"特别"/"无论"/"一只" must not trigger negation/only polarity flags
+        let benign = "非常感谢，未来可期，这个功能特别好用，无论如何明天买一只笔";
+        let benign_facts = extract_protected_facts(benign);
+        assert!(benign_facts.polarity_groups.is_empty());
+    }
+
+    #[test]
+    fn verifies_arabic_spec_and_counter_normalization_equivalence() {
+        let raw = "可在二B、四 B、九 B之间切换，红黄绿三种指示灯，输入六位密码，二阶段";
+        let facts = extract_protected_facts(raw);
+        assert!(
+            verify_output(
+                &facts,
+                "可在2B、4B、9B之间切换，红黄绿3种指示灯，输入6位密码，2阶段"
+            )
+            .is_ok()
+        );
+        // Changing 4B to 8B must fail fact guard
+        assert!(
+            !verify_output(
+                &facts,
+                "可在2B、8B、9B之间切换，红黄绿3种指示灯，输入6位密码，2阶段"
+            )
+            .is_ok()
+        );
     }
 }

@@ -94,7 +94,7 @@ pub enum OverlayStyle {
     Minimal,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum InputMode {
     Quick,
@@ -104,6 +104,19 @@ pub enum InputMode {
 impl Default for InputMode {
     fn default() -> Self {
         Self::Quick
+    }
+}
+
+impl<'de> Deserialize<'de> for InputMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "review" => Self::Review,
+            _ => Self::Quick,
+        })
     }
 }
 
@@ -122,7 +135,7 @@ impl Default for AppPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PolishTemplate {
     Auto,
@@ -138,7 +151,23 @@ impl Default for PolishTemplate {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+impl<'de> Deserialize<'de> for PolishTemplate {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "quick_clean" => Self::QuickClean,
+            "detailed_proofread" => Self::DetailedProofread,
+            "meeting_minutes" => Self::MeetingMinutes,
+            "formal_report" => Self::FormalReport,
+            _ => Self::Auto,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PunctuationStyle {
     Smart,
@@ -150,6 +179,21 @@ pub enum PunctuationStyle {
 impl Default for PunctuationStyle {
     fn default() -> Self {
         Self::Smart
+    }
+}
+
+impl<'de> Deserialize<'de> for PunctuationStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = Option::<String>::deserialize(deserializer)?.unwrap_or_default();
+        Ok(match raw.trim().to_ascii_lowercase().as_str() {
+            "casual_no_period" => Self::CasualNoPeriod,
+            "clean_only" => Self::CleanOnly,
+            "raw_no_punct" => Self::RawNoPunct,
+            _ => Self::Smart,
+        })
     }
 }
 
@@ -261,6 +305,7 @@ pub struct HotkeyRuntimeConfig {
     pub meeting_enabled: bool,
     pub meeting_offline_binding: Option<HotkeyBinding>,
     pub meeting_online_binding: Option<HotkeyBinding>,
+    pub meeting_pause_binding: Option<HotkeyBinding>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -275,6 +320,7 @@ pub enum MeetingMode {
 pub enum MeetingStatus {
     Idle,
     Recording,
+    Paused,
     DownloadingModels,
     Diarizing,
     Transcribing,
@@ -297,6 +343,15 @@ pub struct MeetingUtterance {
     pub speaker_id: String,
     pub speaker_label: String,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemAudioCaptureStatus {
+    pub ready: bool,
+    pub platform_mode: String,
+    pub device_name: Option<String>,
+    pub can_auto_install: bool,
+    pub guidance: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -360,6 +415,13 @@ fn default_meeting_online_hotkey() -> Option<HotkeyBinding> {
     })
 }
 
+fn default_meeting_pause_hotkey() -> Option<HotkeyBinding> {
+    Some(HotkeyBinding {
+        modifiers: vec!["Alt".to_string()],
+        key: "Digit3".to_string(),
+    })
+}
+
 fn default_use_unicode_typing() -> bool {
     true
 }
@@ -396,7 +458,9 @@ fn default_whisper_server_url() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
     pub mode: InputMode,
     #[serde(default)]
     pub polish_template: PolishTemplate,
@@ -430,6 +494,8 @@ pub struct AppConfig {
     pub meeting_offline_hotkey: Option<HotkeyBinding>,
     #[serde(default = "default_meeting_online_hotkey")]
     pub meeting_online_hotkey: Option<HotkeyBinding>,
+    #[serde(default = "default_meeting_pause_hotkey")]
+    pub meeting_pause_hotkey: Option<HotkeyBinding>,
     #[serde(default)]
     pub punctuation_style: PunctuationStyle,
     #[serde(default = "default_use_unicode_typing")]
@@ -500,6 +566,7 @@ impl AppConfig {
             meeting_enabled: self.meeting_hotkeys_enabled,
             meeting_offline_binding: self.meeting_offline_hotkey.clone(),
             meeting_online_binding: self.meeting_online_hotkey.clone(),
+            meeting_pause_binding: self.meeting_pause_hotkey.clone(),
         }
     }
 }
@@ -526,6 +593,7 @@ impl Default for AppConfig {
             meeting_hotkeys_enabled: true,
             meeting_offline_hotkey: default_meeting_offline_hotkey(),
             meeting_online_hotkey: default_meeting_online_hotkey(),
+            meeting_pause_hotkey: default_meeting_pause_hotkey(),
             punctuation_style: PunctuationStyle::Smart,
             use_unicode_typing: default_use_unicode_typing(),
             inline_override_experimental: true,
@@ -613,6 +681,48 @@ pub struct WorkerFinish {
     pub initial_app_context: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudUsagePricing {
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    pub currency: String,
+    pub is_custom: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudModelUsageStats {
+    pub provider: String,
+    pub model: String,
+    pub requests: u64,
+    pub estimated_requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_cny: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudUsageBucket {
+    pub requests: u64,
+    pub estimated_requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_cny: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CloudUsageSummary {
+    pub today_date: String,
+    pub today: CloudUsageBucket,
+    pub total: CloudUsageBucket,
+    pub by_model: Vec<CloudModelUsageStats>,
+    pub custom_input_per_m: Option<f64>,
+    pub custom_output_per_m: Option<f64>,
+    pub custom_currency: String,
+    pub active_pricing: CloudUsagePricing,
+}
+
 pub fn epoch_ms_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -636,5 +746,14 @@ mod tests {
             "今天完成 3.14%版本 v0.9.6"
         );
         assert!(epoch_ms_now() > 0);
+
+        // Tolerant deserialization ensures legacy or unknown enum values never wipe user config.
+        let legacy_json = r#"{"mode":"future_mode","polish_template":"legacy_proofread","punctuation_style":"unknown_style","llm_base_url":"http://127.0.0.1:18080","llm_model":"Qwen3.5-4B","asr_model_dir":"models/asr","paste_restore_delay_ms":120,"hotwords":[]}"#;
+        let legacy_cfg: AppConfig =
+            serde_json::from_str(legacy_json).expect("legacy AppConfig must deserialize cleanly");
+        assert_eq!(legacy_cfg.mode, InputMode::Quick);
+        assert_eq!(legacy_cfg.polish_template, PolishTemplate::Auto);
+        assert_eq!(legacy_cfg.punctuation_style, PunctuationStyle::Smart);
+        assert_eq!(legacy_cfg.paste_restore_delay_ms, 120);
     }
 }

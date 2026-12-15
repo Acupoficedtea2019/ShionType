@@ -3,7 +3,7 @@ import { ipc, listenEvent } from "../services/ipc";
 import { getMessages, resolveUiLanguage } from "../i18n";
 import { AppIcon, SHION_AVATAR, SHION_POSES } from "../components/AppIcon";
 import { ShionSprite } from "../components/ShionSprite";
-import { MASKED_KEY_SENTINEL } from "../components/WorkbenchControls";
+import { Checkbox, MASKED_KEY_SENTINEL } from "../components/WorkbenchControls";
 import pkg from "../../package.json";
 import type {
   AppConfig,
@@ -130,6 +130,9 @@ export function SetupWizard({
   });
   const [customMirrorBase, setCustomMirrorBase] = useState<string>(config?.custom_mirror_base ?? "");
   const [modelsDir, setModelsDir] = useState<string>(config?.models_root_dir ?? "");
+  const [installVirtualAudio, setInstallVirtualAudio] = useState<boolean>(true);
+  const [installingVirtualAudio, setInstallingVirtualAudio] = useState<boolean>(false);
+  const [virtualAudioNotice, setVirtualAudioNotice] = useState<string>("");
 
   const [installing, setInstalling] = useState<boolean>(false);
   const [progress, setProgress] = useState<SetupProgressEvent | null>(null);
@@ -156,6 +159,9 @@ export function SetupWizard({
     try {
       const info = await ipc.detectSystemHardware();
       setHw(info);
+      if (info.system_audio) {
+        setInstallVirtualAudio(!info.system_audio.ready && info.os === "macos");
+      }
       if (!config?.setup_completed) {
         setTier(info.recommended_tier);
         setBackend(info.recommended_backend);
@@ -293,6 +299,7 @@ export function SetupWizard({
         custom_mirror_base: customMirrorBase.trim(),
         engine_source: activeEngine,
         cloud_api: normalizedCloud,
+        install_virtual_audio: Boolean(isMac && !hw?.system_audio?.ready && installVirtualAudio),
       });
     } catch (err) {
       setInstalling(false);
@@ -522,6 +529,73 @@ export function SetupWizard({
                       </button>
                     )}
                   </div>
+                  {hw.system_audio && (
+                    <div className="wx-row" style={{ borderTop: "1px solid var(--border)" }}>
+                      <div className="wx-row-left">
+                        {isMac && !hw.system_audio.ready && (
+                          <Checkbox
+                            checked={installVirtualAudio}
+                            ariaLabel={t.virtualAudioCheckbox}
+                            onToggle={() => setInstallVirtualAudio((v) => !v)}
+                          />
+                        )}
+                        <div className="wx-row-text">
+                          <div
+                            className="wx-row-title"
+                            style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}
+                          >
+                            <span>{t.virtualAudioTitle}</span>
+                            <span
+                              className="wx-tier-badge"
+                              style={
+                                hw.system_audio.ready
+                                  ? { background: "#dcfce7", color: "#15803d" }
+                                  : { background: "#fef3c7", color: "#b45309" }
+                              }
+                            >
+                              {hw.system_audio.ready ? t.virtualAudioReady : t.virtualAudioPending}
+                            </span>
+                          </div>
+                          <div className="wx-row-desc">
+                            {virtualAudioNotice || hw.system_audio.guidance}
+                          </div>
+                        </div>
+                      </div>
+                      {isMac && (
+                        <div className="wx-row-actions">
+                          {!hw.system_audio.ready && (
+                            <button
+                              type="button"
+                              className="wx-btn"
+                              disabled={installingVirtualAudio}
+                              onClick={async () => {
+                                setInstallingVirtualAudio(true);
+                                setVirtualAudioNotice("");
+                                try {
+                                  const st = await ipc.installVirtualAudioDriver();
+                                  setHw((prev) => (prev ? { ...prev, system_audio: st } : prev));
+                                  setVirtualAudioNotice(st.guidance);
+                                } catch (err) {
+                                  setVirtualAudioNotice(String(err));
+                                } finally {
+                                  setInstallingVirtualAudio(false);
+                                }
+                              }}
+                            >
+                              {installingVirtualAudio ? "..." : t.virtualAudioInstallNow}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="wx-btn"
+                            onClick={() => void probeHardware()}
+                          >
+                            {t.virtualAudioRecheck}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 

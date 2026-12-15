@@ -9,7 +9,7 @@ use crate::domain::{
 use crate::llm::PolishResult;
 use crate::pipeline::{PipelineMode, PipelineOutcome, TextPipeline, UtteranceCtx};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-use crate::domain::MeetingMode;
+use super::meeting_svc::MeetingHotkeyIntent;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::platform::HotkeyAction;
 use crate::{asr, llm, platform, storage, whisper_server};
@@ -22,9 +22,36 @@ const CONTEXT_TTL_SECS: u64 = 45;
 const CONTEXT_MAX_CHARS: usize = 60;
 const CONTEXT_SKIP_RAW_CHARS: usize = 45;
 
+struct PrePolishState {
+    consumed_seg_count: usize,
+    polished_chunks: Vec<String>,
+    total_llm_ms: u64,
+    model_used: String,
+    had_fallback: bool,
+    diag_notes: Vec<String>,
+}
+
+struct HoldWorkerOutcome {
+    worker: WorkerFinish,
+    pass2_segments: Vec<String>,
+    pass2_from_pipelined: bool,
+    pre_polish_handle: Option<tauri::async_runtime::JoinHandle<PrePolishState>>,
+}
+
+impl HoldWorkerOutcome {
+    fn from_worker(worker: WorkerFinish) -> Self {
+        Self {
+            worker,
+            pass2_segments: Vec::new(),
+            pass2_from_pipelined: false,
+            pre_polish_handle: None,
+        }
+    }
+}
+
 pub struct DictationService {
     recorder: Mutex<Option<(u64, AudioRecorder)>>,
-    asr_worker: Mutex<Option<(VoiceOperationToken, std::thread::JoinHandle<WorkerFinish>)>>,
+    asr_worker: Mutex<Option<(VoiceOperationToken, std::thread::JoinHandle<HoldWorkerOutcome>)>>,
     recent_context: Mutex<(String, Option<Instant>, isize)>,
     toggle_session_active: Arc<AtomicBool>,
     operations: VoiceOperations,
@@ -325,12 +352,12 @@ impl DictationService {
                 asr_engine_mode,
                 &hotwords,
             ) else {
-                return WorkerFinish {
+                return HoldWorkerOutcome::from_worker(WorkerFinish {
                     final_raw_text: String::new(),
                     typed_in_dialog: String::new(),
                     initial_hwnd,
                     initial_app_context,
-                };
+                });
             };
 
             if trigger_mode == TriggerMode::Toggle {
@@ -440,24 +467,75 @@ impl DictationService {
                 }
                 drop(seg_tx);
 
-                return WorkerFinish {
+                return HoldWorkerOutcome::from_worker(WorkerFinish {
                     final_raw_text: String::new(),
                     typed_in_dialog: "__TOGGLE_HANDLED__".to_string(),
                     initial_hwnd,
                     initial_app_context,
-                };
+                });
             }
 
             if mode == InputMode::Quick {
                 platform::reset_cursor_disturbed();
                 let can_inline_stream = inline_override && platform::has_editable_focus();
-                let mut session = asr_eng
-                    .create_quick_session_with_options(whisper_pass2.clone(), qwen3_hw_csv.clone());
+                let pre_polish_cfg = st_eng
+                    .bus
+                    .read_runtime(|rt| {
+                        let ep = llm::resolve_active_endpoint(&rt.config);
+                        let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
+                        let log_scope = RecordScope::from_engine_source(if ep.is_cloud {
+                            EngineSource::Cloud
+                        } else {
+                            EngineSource::Local
+                        });
+                        (
+                            ep,
+                            rt.config.system_prompts.clone(),
+                            llm_hw,
+                            rt.config.punctuation_style,
+                            rt.config.polish_template,
+                            st_eng.dictation.read_valid_context(initial_hwnd, 0),
+                            st_eng.repo.snapshot_personal_memory(log_scope),
+                        )
+                    })
+                    .ok();
+                let stop_pre_polish = Arc::new(AtomicBool::new(false));
+                let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none()
+                    && pre_polish_cfg
+                        .as_ref()
+                        .is_some_and(|c| c.3 != PunctuationStyle::RawNoPunct)
+                {
+                    let (ltx, lrx) = tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
+                    let cfg = pre_polish_cfg.expect("checked is_some");
+                    let handle = spawn_hold_pre_polish_task(
+                        token_for_asr.clone(),
+                        Arc::clone(&stop_pre_polish),
+                        lrx,
+                        cfg.0,
+                        cfg.1,
+                        cfg.2,
+                        cfg.3,
+                        cfg.4,
+                        (!cfg.5.is_empty()).then_some(cfg.5),
+                        initial_app_context.clone(),
+                        cfg.6,
+                    );
+                    (Some(ltx), Some(handle))
+                } else {
+                    (None, None)
+                };
+
+                let mut session = asr_eng.create_quick_session_with_live_callback(
+                    whisper_pass2.clone(),
+                    qwen3_hw_csv.clone(),
+                    live_seg_tx,
+                );
                 let mut last_emitted = String::new();
                 let mut typed_in_dialog = String::new();
 
                 while let Ok(chunk) = rx.recv() {
                     if token_for_asr.is_cancelled() {
+                        session.cancel();
                         break;
                     }
                     let draft = session.accept_samples(&chunk);
@@ -492,29 +570,36 @@ impl DictationService {
                     }
                 }
 
+                stop_pre_polish.store(true, Ordering::Release);
                 let cancelled = token_for_asr.is_cancelled();
-                let final_raw_text = if cancelled {
-                    String::new()
+                let pass2 = if cancelled {
+                    session.cancel();
+                    asr::QuickPass2Finish::default()
                 } else {
-                    session.finish_pass2()
+                    session.finish_pass2_with_segments()
                 };
                 if !cancelled && !token_for_asr.is_cancelled() {
                     let st = app_clone.state::<super::AppState>();
                     st.dictation.operations.update_if_active(&token_for_asr, || {
                         let _ = st.bus.write_runtime(|rt| {
-                            if !final_raw_text.is_empty() {
-                                rt.partial_text = final_raw_text.clone();
+                            if !pass2.full_text.is_empty() {
+                                rt.partial_text = pass2.full_text.clone();
                             }
                         });
                         st.bus.emit_snapshot(&app_clone);
                     });
                 }
 
-                return WorkerFinish {
-                    final_raw_text,
-                    typed_in_dialog,
-                    initial_hwnd,
-                    initial_app_context,
+                return HoldWorkerOutcome {
+                    worker: WorkerFinish {
+                        final_raw_text: pass2.full_text,
+                        typed_in_dialog,
+                        initial_hwnd,
+                        initial_app_context,
+                    },
+                    pass2_segments: pass2.segments,
+                    pass2_from_pipelined: pass2.from_pipelined_vad,
+                    pre_polish_handle,
                 };
             }
 
@@ -609,12 +694,12 @@ impl DictationService {
                 st.bus.emit_snapshot(&app_clone);
             });
 
-            WorkerFinish {
+            HoldWorkerOutcome::from_worker(WorkerFinish {
                 final_raw_text: full_text,
                 typed_in_dialog: String::new(),
                 initial_hwnd,
                 initial_app_context,
-            }
+            })
         });
 
         if let Ok(mut worker_guard) = self.asr_worker.lock() {
@@ -673,6 +758,7 @@ impl DictationService {
         };
         let finish = worker
             .and_then(|(_, h)| h.join().ok())
+            .map(|o| o.worker)
             .unwrap_or(WorkerFinish {
                 final_raw_text: String::new(),
                 typed_in_dialog: String::new(),
@@ -886,12 +972,14 @@ impl DictationService {
                     return;
                 }
 
-                let finish = match timed_join {
-                    Ok(joined) => joined.ok().flatten().unwrap_or(WorkerFinish {
-                        final_raw_text: String::new(),
-                        typed_in_dialog: String::new(),
-                        initial_hwnd: 0,
-                        initial_app_context: None,
+                let mut outcome = match timed_join {
+                    Ok(joined) => joined.ok().flatten().unwrap_or_else(|| {
+                        HoldWorkerOutcome::from_worker(WorkerFinish {
+                            final_raw_text: String::new(),
+                            typed_in_dialog: String::new(),
+                            initial_hwnd: 0,
+                            initial_app_context: None,
+                        })
                     }),
                     Err(_) => {
                         let draft_chars = draft_backup.chars().count();
@@ -899,19 +987,24 @@ impl DictationService {
                             "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) fallback_draft_chars={draft_chars}"
                         ));
                         st_inner.engines.invalidate_asr();
-                        WorkerFinish {
+                        HoldWorkerOutcome::from_worker(WorkerFinish {
                             final_raw_text: draft_backup,
                             typed_in_dialog: String::new(),
                             initial_hwnd: 0,
                             initial_app_context: None,
-                        }
+                        })
                     }
                 };
+                let pre_polish_handle = outcome.pre_polish_handle.take();
+                let finish = outcome.worker;
                 let asr_join_ms = join_started.elapsed().as_millis();
 
                 if token_for_async.is_cancelled()
                     || finish.typed_in_dialog == "__TOGGLE_HANDLED__"
                 {
+                    if let Some(h) = pre_polish_handle {
+                        h.abort();
+                    }
                     return;
                 }
 
@@ -928,6 +1021,9 @@ impl DictationService {
                     && result.duration_ms >= 650
                     && (result.sample_count == 0 || result.max_peak <= 0.0001)
                 {
+                    if let Some(h) = pre_polish_handle {
+                        h.abort();
+                    }
                     st_inner.dictation.operations.finish(&token_for_async, || {
                         st_inner.dictation.report_listening_start_error(
                             &app_clone,
@@ -936,6 +1032,38 @@ impl DictationService {
                         );
                     });
                     return;
+                }
+
+                let pre_state = if let Some(h) = pre_polish_handle {
+                    run_cancellable(
+                        token_for_async.cancel_receiver(),
+                        tokio::time::timeout(Duration::from_secs(12), h),
+                    )
+                    .await
+                    .and_then(Result::ok)
+                    .and_then(Result::ok)
+                } else {
+                    None
+                };
+
+                if token_for_async.is_cancelled() {
+                    return;
+                }
+
+                if let Some(pre) = pre_state {
+                    if try_commit_pre_polished_hold(
+                        app_clone.clone(),
+                        &finish,
+                        &outcome.pass2_segments,
+                        outcome.pass2_from_pipelined,
+                        pre,
+                        inline_override,
+                        &token_for_async,
+                    )
+                    .await
+                    {
+                        return;
+                    }
                 }
 
                 commit_quick_segment(
@@ -955,12 +1083,16 @@ impl DictationService {
             return Ok(result);
         }
 
-        let finish = worker_handle.join().ok().unwrap_or(WorkerFinish {
-            final_raw_text: String::new(),
-            typed_in_dialog: String::new(),
-            initial_hwnd: 0,
-            initial_app_context: None,
-        });
+        let finish = worker_handle
+            .join()
+            .ok()
+            .map(|o| o.worker)
+            .unwrap_or(WorkerFinish {
+                final_raw_text: String::new(),
+                typed_in_dialog: String::new(),
+                initial_hwnd: 0,
+                initial_app_context: None,
+            });
 
         if finish.typed_in_dialog != "__TOGGLE_HANDLED__" {
             self.operations.finish(&token, || {
@@ -1137,8 +1269,16 @@ impl DictationService {
                 error,
                 model_attempted,
                 template_label,
-                ..
+                diag_notes,
             } => {
+                state.bus.append_diag(&format!(
+                    "[dictation] polish_raw_text failed: {error}"
+                ));
+                for note in diag_notes {
+                    state.bus.append_diag(&note);
+                }
+                let friendly_err = crate::domain::summarize_user_error(&error);
+                let status_tag = crate::domain::short_history_status_tag(&error);
                 let entry = ConversionLogEntry {
                     mode_label: "诊断工作台".to_string(),
                     template_label,
@@ -1146,10 +1286,10 @@ impl DictationService {
                     duration_ms: None,
                     raw_text: raw_text.clone(),
                     polished_text: String::new(),
-                    delivery_status: format!("整理失败: {error}"),
+                    delivery_status: status_tag,
                     app_context: String::new(),
                 };
-                (Err(error), entry)
+                (Err(friendly_err), entry)
             }
             PipelineOutcome::EmptyOrFiller => {
                 let err = "待整理文本为空".to_string();
@@ -1160,7 +1300,7 @@ impl DictationService {
                     duration_ms: None,
                     raw_text: raw_text.clone(),
                     polished_text: String::new(),
-                    delivery_status: format!("整理失败: {err}"),
+                    delivery_status: "整理失败".to_string(),
                     app_context: String::new(),
                 };
                 (Err(err), entry)
@@ -1266,22 +1406,42 @@ impl DictationService {
     pub fn dispatch_hotkey_action(&self, app: &AppHandle, action: HotkeyAction) -> bool {
         let st = app.state::<super::AppState>();
         let now = Instant::now();
+        let reject_if_meeting_active = || -> bool {
+            if st.meeting.has_active_recorder() {
+                st.bus.schedule_overlay_toast_hide(
+                    app,
+                    serde_json::json!({ "kind": "error", "message": "会议录制中，请先暂停或结束会议" }),
+                    1800,
+                );
+                return true;
+            }
+            false
+        };
         match action {
-            HotkeyAction::HoldDown => self
-                .coordinator()
-                .is_ok_and(|c| c.send_input(CoordinatorInput::HoldDown {
-                    received_at: now,
-                    external: true,
-                })),
+            HotkeyAction::HoldDown => {
+                if reject_if_meeting_active() {
+                    return false;
+                }
+                self.coordinator()
+                    .is_ok_and(|c| c.send_input(CoordinatorInput::HoldDown {
+                        received_at: now,
+                        external: true,
+                    }))
+            }
             HotkeyAction::HoldUp => self
                 .coordinator()
                 .is_ok_and(|c| c.send_input(CoordinatorInput::HoldUp { received_at: now })),
-            HotkeyAction::ToggleTrigger => self.coordinator().is_ok_and(|c| {
-                c.send_input(CoordinatorInput::TogglePress {
-                    received_at: now,
-                    external: true,
+            HotkeyAction::ToggleTrigger => {
+                if !self.toggle_session_active.load(Ordering::Relaxed) && reject_if_meeting_active() {
+                    return false;
+                }
+                self.coordinator().is_ok_and(|c| {
+                    c.send_input(CoordinatorInput::TogglePress {
+                        received_at: now,
+                        external: true,
+                    })
                 })
-            }),
+            }
             HotkeyAction::ToggleConfirmEnd => self
                 .coordinator()
                 .is_ok_and(|c| c.send_input(CoordinatorInput::ToggleConfirmEnd)),
@@ -1291,14 +1451,15 @@ impl DictationService {
             HotkeyAction::ReviewToggle => self
                 .coordinator()
                 .is_ok_and(|c| c.send_input(CoordinatorInput::ReviewToggle)),
-            HotkeyAction::MeetingOfflineToggle => {
-                st.meeting.handle_meeting_hotkey(app, MeetingMode::OfflineMic);
-                true
-            }
-            HotkeyAction::MeetingOnlineToggle => {
-                st.meeting.handle_meeting_hotkey(app, MeetingMode::OnlineDual);
-                true
-            }
+            HotkeyAction::MeetingOfflineToggle => st
+                .meeting
+                .handle_meeting_hotkey(app, MeetingHotkeyIntent::OfflineToggle),
+            HotkeyAction::MeetingOnlineToggle => st
+                .meeting
+                .handle_meeting_hotkey(app, MeetingHotkeyIntent::OnlineToggle),
+            HotkeyAction::MeetingPauseToggle => st
+                .meeting
+                .handle_meeting_hotkey(app, MeetingHotkeyIntent::PauseToggle),
             HotkeyAction::Captured(binding) => app.emit("hotkey-captured", binding).is_ok(),
             HotkeyAction::CapturePreview(mods) => {
                 app.emit("hotkey-capture-preview", mods).is_ok()
@@ -1427,7 +1588,6 @@ async fn commit_quick_segment(
         return;
     };
 
-    let model = endpoint.model.clone();
     let is_cloud_ep = endpoint.is_cloud;
     let log_scope = RecordScope::from_engine_source(if is_cloud_ep {
         EngineSource::Cloud
@@ -1505,65 +1665,19 @@ async fn commit_quick_segment(
                 state.bus.append_diag(&note);
             }
 
-            let mut copied_fallback = false;
-            let mut delivered_into_field = false;
             let cleaned_was_empty = cleaned_text.is_empty();
-            let delivery = if cleaned_was_empty {
-                "整理后为空跳过".to_string()
+            let (delivery, copied_fallback, delivered_into_field) = if cleaned_was_empty {
+                ("整理后为空跳过".to_string(), false, false)
             } else {
-                let text_to_commit = cleaned_text.clone();
-                let typed_draft = typed_in_dialog.clone();
-                let sleep_ms = if finish_session { 35 } else { 15 };
-                let tok_for_inject = token.clone();
-                let Some(inject_res) = run_cancellable(
-                    token.cancel_receiver(),
-                    tokio::time::timeout(
-                        Duration::from_secs(8),
-                        tauri::async_runtime::spawn_blocking(
-                            move || -> Result<(&'static str, bool), String> {
-                                std::thread::sleep(Duration::from_millis(sleep_ms));
-                                if tok_for_inject.is_cancelled() {
-                                    return Err("operation cancelled".to_string());
-                                }
-                                if inline_override && !typed_draft.is_empty() {
-                                    match platform::replace_inline_draft_with_final(
-                                        &typed_draft,
-                                        &text_to_commit,
-                                        initial_hwnd,
-                                        use_unicode,
-                                        delay_ms,
-                                    ) {
-                                        Ok(method) => Ok((method, false)),
-                                        Err(_) => {
-                                            if tok_for_inject.is_cancelled() {
-                                                return Err("operation cancelled".to_string());
-                                            }
-                                            platform::copy_text_to_clipboard(&text_to_commit)?;
-                                            Ok(("光标变动 · 已复制到剪贴板", true))
-                                        }
-                                    }
-                                } else if !platform::has_editable_focus() {
-                                    platform::copy_text_to_clipboard(&text_to_commit)?;
-                                    Ok(("无输入框 · 已复制到剪贴板", true))
-                                } else {
-                                    match platform::inject_text_streaming(
-                                        &text_to_commit,
-                                        use_unicode,
-                                        delay_ms,
-                                    ) {
-                                        Ok(method) => Ok((method, false)),
-                                        Err(_) => {
-                                            if tok_for_inject.is_cancelled() {
-                                                return Err("operation cancelled".to_string());
-                                            }
-                                            platform::copy_text_to_clipboard(&text_to_commit)?;
-                                            Ok(("上屏受阻 · 已复制到剪贴板", true))
-                                        }
-                                    }
-                                }
-                            },
-                        ),
-                    ),
+                let Some(inject_res) = deliver_text_to_target(
+                    token,
+                    cleaned_text.clone(),
+                    typed_in_dialog.clone(),
+                    initial_hwnd,
+                    inline_override,
+                    use_unicode,
+                    delay_ms,
+                    if finish_session { 35 } else { 15 },
                 )
                 .await
                 else {
@@ -1574,18 +1688,19 @@ async fn commit_quick_segment(
                 };
 
                 match inject_res {
-                    Ok(Ok(Ok((method, is_fallback)))) => {
-                        copied_fallback = is_fallback;
-                        delivered_into_field = !is_fallback;
-                        if snippet_used {
+                    Ok(Ok((method, is_fallback))) => {
+                        let d = if snippet_used {
                             format!("口令展开 · {method}")
                         } else {
                             method.to_string()
-                        }
+                        };
+                        (d, is_fallback, !is_fallback)
                     }
-                    Ok(Ok(Err(e))) => format!("上屏失败: {e}"),
-                    Ok(Err(e)) => format!("上屏任务异常: {e}"),
-                    Err(_) => "上屏超时".to_string(),
+                    Ok(Err(e)) => {
+                        state.bus.append_diag(&format!("[dictation] inject failed: {e}"));
+                        (crate::domain::short_history_status_tag("上屏失败"), false, false)
+                    }
+                    Err(msg) => (msg, false, false),
                 }
             };
 
@@ -1684,60 +1799,662 @@ async fn commit_quick_segment(
         }
         PipelineOutcome::Failed {
             error,
-            template_label,
             diag_notes,
             ..
         } => {
             if token.is_cancelled() {
                 return;
             }
+            state.bus.append_diag(&format!(
+                "[dictation] op={op_id} pipeline failed: {error}"
+            ));
             for note in diag_notes {
                 state.bus.append_diag(&note);
             }
-            let err_for_toast = error.clone();
-            let log_entry = ConversionLogEntry {
-                mode_label: mode_label.to_string(),
-                template_label,
-                model,
-                duration_ms: None,
-                raw_text: raw_trimmed,
-                polished_text: String::new(),
-                delivery_status: format!("整理失败: {error}"),
-                app_context: app_context.clone().unwrap_or_default(),
-            };
-            let _ = state
-                .repo
-                .append_conversion_log(&app, log_scope, &log_entry, false);
+            let friendly_err = crate::domain::summarize_user_error(&error);
+            let status_tag = crate::domain::short_history_status_tag(&error);
+            let fallback_cleaned = crate::domain::deterministic_clean_dictation(&raw_trimmed);
 
-            let apply_failed = || {
-                let _ = state.bus.write_runtime(|rt| {
-                    rt.last_error = Some(error);
-                    if finish_session {
-                        rt.phase = AppPhase::Idle;
-                        rt.active_trigger_mode = None;
-                        rt.partial_text.clear();
+            if !fallback_cleaned.is_empty() {
+                let Some(inject_res) = deliver_text_to_target(
+                    token,
+                    fallback_cleaned.clone(),
+                    typed_in_dialog.clone(),
+                    initial_hwnd,
+                    inline_override,
+                    use_unicode,
+                    delay_ms,
+                    if finish_session { 35 } else { 15 },
+                )
+                .await
+                else {
+                    return;
+                };
+                let (delivery, copied_fallback, delivered_into_field) = match inject_res {
+                    Ok(Ok((_, is_fallback))) => (
+                        format!("{status_tag} · 已直出"),
+                        is_fallback,
+                        !is_fallback,
+                    ),
+                    Ok(Err(e)) => {
+                        state
+                            .bus
+                            .append_diag(&format!("[dictation] fallback inject failed: {e}"));
+                        (status_tag.clone(), false, false)
                     }
-                });
-                if finish_session {
-                    state.bus.schedule_overlay_toast_hide_for_op(
-                        &app,
-                        serde_json::json!({ "kind": "error", "message": err_for_toast }),
-                        1600,
-                        op_id,
+                    Err(_) => (status_tag.clone(), false, false),
+                };
+
+                if token.is_cancelled() {
+                    return;
+                }
+
+                let cleaned_for_observe = fallback_cleaned.clone();
+                let log_entry = ConversionLogEntry {
+                    mode_label: mode_label.to_string(),
+                    template_label: "语音整理（直出）".to_string(),
+                    model: "ASR 直出（整理跳过）".to_string(),
+                    duration_ms: None,
+                    raw_text: raw_trimmed,
+                    polished_text: fallback_cleaned.clone(),
+                    delivery_status: delivery,
+                    app_context: app_context.clone().unwrap_or_default(),
+                };
+                let log_path = state
+                    .repo
+                    .append_conversion_log(&app, log_scope, &log_entry, true)
+                    .map(|(p, _)| p);
+
+                let toast_msg = friendly_err.clone();
+                let apply_degraded = || {
+                    let updated_ctx = state
+                        .dictation
+                        .push_valid_context(&fallback_cleaned, initial_hwnd);
+                    let _ = state.bus.write_runtime(|rt| {
+                        rt.polished_text = fallback_cleaned;
+                        rt.last_duration_ms = None;
+                        rt.last_error = Some(friendly_err);
+                        rt.context_preview = updated_ctx;
+                        if finish_session {
+                            rt.phase = AppPhase::Idle;
+                            rt.active_trigger_mode = None;
+                            rt.partial_text.clear();
+                        }
+                        if let Some(p) = log_path {
+                            rt.today_log_path = p;
+                        }
+                    });
+                    if finish_session || copied_fallback {
+                        state.bus.schedule_overlay_toast_hide_for_op(
+                            &app,
+                            serde_json::json!({ "kind": "error", "message": toast_msg }),
+                            1800,
+                            op_id,
+                        );
+                    }
+                    state.bus.emit_snapshot(&app);
+                };
+
+                let committed_active = if finish_session {
+                    state.dictation.operations.finish(token, apply_degraded)
+                } else {
+                    state
+                        .dictation
+                        .operations
+                        .update_if_active(token, apply_degraded)
+                };
+                if committed_active && delivered_into_field && !token.is_aborted() {
+                    state.edit_learning.start_observation(
+                        app.clone(),
+                        log_scope,
+                        cleaned_for_observe,
+                        app_context.clone(),
+                        token.clone(),
                     );
                 }
-                state.bus.emit_snapshot(&app);
-            };
-
-            if finish_session {
-                state.dictation.operations.finish(token, apply_failed);
             } else {
-                state
-                    .dictation
-                    .operations
-                    .update_if_active(token, apply_failed);
+                let err_for_toast = friendly_err.clone();
+                let apply_failed = || {
+                    let _ = state.bus.write_runtime(|rt| {
+                        rt.last_error = Some(friendly_err);
+                        if finish_session {
+                            rt.phase = AppPhase::Idle;
+                            rt.active_trigger_mode = None;
+                            rt.partial_text.clear();
+                        }
+                    });
+                    if finish_session {
+                        state.bus.schedule_overlay_toast_hide_for_op(
+                            &app,
+                            serde_json::json!({ "kind": "error", "message": err_for_toast }),
+                            1600,
+                            op_id,
+                        );
+                    }
+                    state.bus.emit_snapshot(&app);
+                };
+
+                if finish_session {
+                    state.dictation.operations.finish(token, apply_failed);
+                } else {
+                    state
+                        .dictation
+                        .operations
+                        .update_if_active(token, apply_failed);
+                }
             }
         }
+    }
+}
+
+async fn deliver_text_to_target(
+    token: &VoiceOperationToken,
+    text_to_commit: String,
+    typed_draft: String,
+    initial_hwnd: isize,
+    inline_override: bool,
+    use_unicode: bool,
+    delay_ms: u64,
+    sleep_ms: u64,
+) -> Option<Result<Result<(&'static str, bool), String>, String>> {
+    let tok_for_inject = token.clone();
+    let res = run_cancellable(
+        token.cancel_receiver(),
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            tauri::async_runtime::spawn_blocking(move || -> Result<(&'static str, bool), String> {
+                std::thread::sleep(Duration::from_millis(sleep_ms));
+                if tok_for_inject.is_cancelled() {
+                    return Err("operation cancelled".to_string());
+                }
+                if inline_override && !typed_draft.is_empty() {
+                    match platform::replace_inline_draft_with_final(
+                        &typed_draft,
+                        &text_to_commit,
+                        initial_hwnd,
+                        use_unicode,
+                        delay_ms,
+                    ) {
+                        Ok(method) => Ok((method, false)),
+                        Err(_) => {
+                            if tok_for_inject.is_cancelled() {
+                                return Err("operation cancelled".to_string());
+                            }
+                            platform::copy_text_to_clipboard(&text_to_commit)?;
+                            Ok(("光标变动 · 已复制到剪贴板", true))
+                        }
+                    }
+                } else if !platform::has_editable_focus() {
+                    platform::copy_text_to_clipboard(&text_to_commit)?;
+                    Ok(("无输入框 · 已复制到剪贴板", true))
+                } else {
+                    match platform::inject_text_streaming(&text_to_commit, use_unicode, delay_ms) {
+                        Ok(method) => Ok((method, false)),
+                        Err(_) => {
+                            if tok_for_inject.is_cancelled() {
+                                return Err("operation cancelled".to_string());
+                            }
+                            platform::copy_text_to_clipboard(&text_to_commit)?;
+                            Ok(("上屏受阻 · 已复制到剪贴板", true))
+                        }
+                    }
+                }
+            }),
+        ),
+    )
+    .await?;
+
+    match res {
+        Ok(Ok(inner)) => Some(Ok(inner)),
+        Ok(Err(e)) => Some(Err(format!("上屏任务异常: {e}"))),
+        Err(_) => Some(Err("上屏超时".to_string())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_hold_pre_polish_task(
+    token: VoiceOperationToken,
+    stop_flag: Arc<AtomicBool>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<(usize, String)>,
+    endpoint: llm::LlmEndpoint,
+    system_prompts: crate::domain::SystemPromptConfig,
+    hotwords: Vec<String>,
+    punctuation_style: PunctuationStyle,
+    configured_template: PolishTemplate,
+    initial_prev_ctx: Option<String>,
+    app_context: Option<String>,
+    memory_snapshot: crate::personal_memory::PersonalMemoryStore,
+) -> tauri::async_runtime::JoinHandle<PrePolishState> {
+    tauri::async_runtime::spawn(async move {
+        let mut state = PrePolishState {
+            consumed_seg_count: 0,
+            polished_chunks: Vec::new(),
+            total_llm_ms: 0,
+            model_used: String::new(),
+            had_fallback: false,
+            diag_notes: Vec::new(),
+        };
+        let mut pending: Vec<(usize, String)> = Vec::new();
+
+        while !token.is_cancelled() && !stop_flag.load(Ordering::Acquire) {
+            let Some(msg) = run_cancellable(token.cancel_receiver(), rx.recv()).await else {
+                break;
+            };
+            let Some((idx, seg_text)) = msg else {
+                break;
+            };
+            if stop_flag.load(Ordering::Acquire) || token.is_cancelled() {
+                break;
+            }
+            if !seg_text.trim().is_empty() {
+                pending.push((idx, seg_text));
+            }
+            let pending_chars: usize = pending.iter().map(|(_, s)| s.chars().count()).sum();
+            let ready = pending_chars >= 32 || (pending.len() >= 2 && pending_chars >= 24);
+            if !ready || stop_flag.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let last_idx = pending.last().map(|(i, _)| *i).unwrap_or(idx);
+            let batch_raw = pending
+                .iter()
+                .map(|(_, s)| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            pending.clear();
+            if batch_raw.is_empty() {
+                state.consumed_seg_count = last_idx + 1;
+                continue;
+            }
+
+            let chunk_prev_ctx = state
+                .polished_chunks
+                .last()
+                .map(|s| trailing_chars(s, 80))
+                .or_else(|| initial_prev_ctx.clone());
+            let mut ctx = UtteranceCtx::new(
+                PipelineMode::QuickDictation,
+                batch_raw,
+                endpoint.clone(),
+                system_prompts.clone(),
+                hotwords.clone(),
+                Vec::new(),
+                punctuation_style,
+                configured_template,
+                false,
+                false,
+                false,
+                None,
+                chunk_prev_ctx,
+                app_context.clone(),
+                memory_snapshot.clone(),
+            );
+            let Some(outcome) =
+                run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut ctx)).await
+            else {
+                break;
+            };
+            match outcome {
+                PipelineOutcome::EmptyOrFiller => {
+                    state.consumed_seg_count = last_idx + 1;
+                }
+                PipelineOutcome::Completed {
+                    cleaned_text,
+                    duration_ms,
+                    model_used,
+                    local_fallback_notice,
+                    diag_notes,
+                    ..
+                } => {
+                    state.diag_notes.extend(diag_notes);
+                    if local_fallback_notice.is_some() {
+                        state.had_fallback = true;
+                        break;
+                    }
+                    state.consumed_seg_count = last_idx + 1;
+                    if !cleaned_text.trim().is_empty() {
+                        state.polished_chunks.push(cleaned_text);
+                    }
+                    state.total_llm_ms = state.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
+                    if state.model_used.is_empty() {
+                        state.model_used = model_used;
+                    }
+                }
+                PipelineOutcome::Failed { error, diag_notes, .. } => {
+                    state.diag_notes.extend(diag_notes);
+                    state
+                        .diag_notes
+                        .push(format!("[dictation] pre_polish chunk failed: {error}"));
+                    state.had_fallback = true;
+                    break;
+                }
+            }
+        }
+        state
+    })
+}
+
+async fn try_commit_pre_polished_hold(
+    app: AppHandle,
+    finish: &WorkerFinish,
+    pass2_segments: &[String],
+    pass2_from_pipelined: bool,
+    mut pre: PrePolishState,
+    inline_override: bool,
+    token: &VoiceOperationToken,
+) -> bool {
+    if pre.had_fallback
+        || pre.consumed_seg_count == 0
+        || !pass2_from_pipelined
+        || pre.consumed_seg_count > pass2_segments.len()
+        || token.is_cancelled()
+    {
+        return false;
+    }
+
+    let raw_trimmed = finish.final_raw_text.trim().to_string();
+    if raw_trimmed.is_empty()
+        || llm::is_pure_filler(&raw_trimmed)
+        || crate::fact_guard::has_self_correction_marker(&raw_trimmed)
+    {
+        return false;
+    }
+
+    let state = app.state::<super::AppState>();
+    let prep_opt = state
+        .bus
+        .read_runtime(|rt| {
+            let ep = llm::resolve_active_endpoint(&rt.config);
+            let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
+            (
+                ep,
+                rt.config.system_prompts.clone(),
+                llm_hw,
+                rt.config.snippets.clone(),
+                rt.config.punctuation_style,
+                rt.config.polish_template,
+                rt.config.smart_calc_enabled,
+                rt.config.smart_voice_commands_enabled,
+                rt.config.weather_enabled,
+                rt.config.use_unicode_typing,
+                rt.config.paste_restore_delay_ms,
+            )
+        })
+        .ok();
+    let Some((
+        endpoint,
+        system_prompts,
+        hotwords,
+        snippets,
+        punctuation_style,
+        configured_template,
+        smart_calc_enabled,
+        smart_voice_commands_enabled,
+        weather_enabled,
+        use_unicode,
+        delay_ms,
+    )) = prep_opt
+    else {
+        return false;
+    };
+
+    let weather_snap = state.repo.weather_snapshot();
+    if llm::apply_voice_snippets(&raw_trimmed, &snippets).is_some()
+        || (smart_voice_commands_enabled
+            && crate::extensions::try_parse_voice_transform_command(&raw_trimmed).is_some())
+        || (smart_calc_enabled
+            && crate::extensions::try_evaluate_trailing_calc(&raw_trimmed).is_some())
+        || crate::extensions::try_builtin_dynamic_command(
+            &raw_trimmed,
+            weather_enabled,
+            weather_snap.as_ref(),
+        )
+        .is_some()
+    {
+        return false;
+    }
+
+    let is_cloud_ep = endpoint.is_cloud;
+    let log_scope = RecordScope::from_engine_source(if is_cloud_ep {
+        EngineSource::Cloud
+    } else {
+        EngineSource::Local
+    });
+    let mem_store_snap = state.repo.snapshot_personal_memory(log_scope);
+    let op_id = token.id();
+    let commit_started = Instant::now();
+
+    let mut local_fallback_notice: Option<String> = None;
+    if pre.consumed_seg_count < pass2_segments.len() {
+        let tail_raw = pass2_segments[pre.consumed_seg_count..]
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !tail_raw.is_empty() && !llm::is_pure_filler(&tail_raw) {
+            let tail_prev_ctx = pre.polished_chunks.last().map(|s| trailing_chars(s, 80));
+            let mut tail_ctx = UtteranceCtx::new(
+                PipelineMode::QuickDictation,
+                tail_raw.clone(),
+                endpoint,
+                system_prompts,
+                hotwords,
+                Vec::new(),
+                punctuation_style,
+                configured_template,
+                false,
+                false,
+                false,
+                None,
+                tail_prev_ctx,
+                finish.initial_app_context.clone(),
+                mem_store_snap,
+            );
+            let Some(tail_out) =
+                run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut tail_ctx)).await
+            else {
+                return true;
+            };
+            match tail_out {
+                PipelineOutcome::EmptyOrFiller => {}
+                PipelineOutcome::Completed {
+                    cleaned_text,
+                    duration_ms,
+                    model_used,
+                    local_fallback_notice: notice,
+                    diag_notes,
+                    ..
+                } => {
+                    pre.diag_notes.extend(diag_notes);
+                    if !cleaned_text.trim().is_empty() {
+                        pre.polished_chunks.push(cleaned_text);
+                    }
+                    pre.total_llm_ms = pre.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
+                    if pre.model_used.is_empty() {
+                        pre.model_used = model_used;
+                    }
+                    if notice.is_some() {
+                        local_fallback_notice = notice;
+                    }
+                }
+                PipelineOutcome::Failed { error, .. } => {
+                    if is_cloud_ep {
+                        return false;
+                    }
+                    pre.diag_notes
+                        .push(format!("[dictation] pre_polish tail failed: {error}"));
+                    let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
+                    if !tail_det.is_empty() {
+                        pre.polished_chunks.push(tail_det);
+                    }
+                    local_fallback_notice = Some(crate::domain::summarize_user_error(&error));
+                }
+            }
+        }
+    }
+
+    if token.is_cancelled() {
+        return true;
+    }
+
+    let final_text = stitch_polished_chunks(&pre.polished_chunks, punctuation_style);
+    if final_text.is_empty() {
+        return false;
+    }
+
+    for note in pre.diag_notes {
+        state.bus.append_diag(&note);
+    }
+
+    let Some(inject_res) = deliver_text_to_target(
+        token,
+        final_text.clone(),
+        finish.typed_in_dialog.clone(),
+        finish.initial_hwnd,
+        inline_override,
+        use_unicode,
+        delay_ms,
+        35,
+    )
+    .await
+    else {
+        return true;
+    };
+
+    let (delivery, copied_fallback, delivered_into_field) = match inject_res {
+        Ok(Ok((method, is_fallback))) => (method.to_string(), is_fallback, !is_fallback),
+        Ok(Err(e)) => {
+            state.bus.append_diag(&format!("[dictation] pre_polish inject failed: {e}"));
+            (crate::domain::short_history_status_tag("上屏失败"), false, false)
+        }
+        Err(msg) => (msg, false, false),
+    };
+
+    if token.is_cancelled() {
+        return true;
+    }
+
+    state.bus.append_diag(&format!(
+        "[dictation] pre_polish_stitch ok: pre_segs={} total_segs={} total_ms={} llm_ms={}",
+        pre.consumed_seg_count,
+        pass2_segments.len(),
+        commit_started.elapsed().as_millis(),
+        pre.total_llm_ms,
+    ));
+
+    let model_used = if pre.model_used.is_empty() {
+        "语音分段整理".to_string()
+    } else {
+        pre.model_used
+    };
+    let log_entry = ConversionLogEntry {
+        mode_label: "按住说话".to_string(),
+        template_label: llm::punctuation_style_label(punctuation_style).to_string(),
+        model: model_used,
+        duration_ms: Some(pre.total_llm_ms),
+        raw_text: raw_trimmed,
+        polished_text: final_text.clone(),
+        delivery_status: delivery,
+        app_context: finish.initial_app_context.clone().unwrap_or_default(),
+    };
+    let log_path = state
+        .repo
+        .append_conversion_log(&app, log_scope, &log_entry, true)
+        .map(|(p, _)| p);
+
+    let cleaned_for_observe = final_text.clone();
+    let initial_hwnd = finish.initial_hwnd;
+    let total_llm_ms = pre.total_llm_ms;
+    let committed_active = state.dictation.operations.finish(token, || {
+        let updated_ctx = state.dictation.push_valid_context(&final_text, initial_hwnd);
+        let _ = state.bus.write_runtime(|rt| {
+            rt.polished_text = final_text;
+            rt.last_duration_ms = Some(total_llm_ms);
+            rt.last_error = local_fallback_notice;
+            rt.context_preview = updated_ctx;
+            rt.phase = AppPhase::Idle;
+            rt.active_trigger_mode = None;
+            rt.partial_text.clear();
+            if let Some(p) = log_path {
+                rt.today_log_path = p;
+            }
+        });
+        if copied_fallback {
+            state.bus.schedule_overlay_toast_hide_for_op(
+                &app,
+                serde_json::json!({ "kind": "copied_to_clipboard" }),
+                1800,
+                op_id,
+            );
+        } else {
+            state.bus.schedule_overlay_toast_hide_for_op(
+                &app,
+                serde_json::json!({ "kind": "inserted_ok" }),
+                950,
+                op_id,
+            );
+        }
+        state.bus.emit_snapshot(&app);
+    });
+
+    if committed_active && delivered_into_field && !token.is_aborted() {
+        state.edit_learning.start_observation(
+            app.clone(),
+            log_scope,
+            cleaned_for_observe,
+            finish.initial_app_context.clone(),
+            token.clone(),
+        );
+    }
+
+    true
+}
+
+fn starts_with_list_item(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digit_len > 0 {
+        let rest = &trimmed[trimmed
+            .char_indices()
+            .nth(digit_len)
+            .map(|(i, _)| i)
+            .unwrap_or(trimmed.len())..];
+        if rest.starts_with(". ") || rest.starts_with("、") {
+            return true;
+        }
+    }
+    trimmed.starts_with("- ") || trimmed.starts_with("* ")
+}
+
+pub(crate) fn stitch_polished_chunks(chunks: &[String], style: PunctuationStyle) -> String {
+    let mut out = String::new();
+    for raw_chunk in chunks {
+        let seg = raw_chunk.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            out.push_str(seg);
+            continue;
+        }
+        let prev_is_list = out.lines().last().is_some_and(starts_with_list_item);
+        let cur_is_list = starts_with_list_item(seg);
+        if prev_is_list || cur_is_list || seg.contains('\n') {
+            out.push('\n');
+        } else if out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+            && seg.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            out.push(' ');
+        }
+        out.push_str(seg);
+    }
+
+    match style {
+        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&out),
+        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&out),
+        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => out,
     }
 }
 
@@ -1767,4 +2484,48 @@ fn trailing_chars(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     text.chars().skip(count - max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stitch_polished_chunks_handles_cjk_ascii_lists_and_punctuation_styles() {
+        assert_eq!(
+            stitch_polished_chunks(
+                &["  ".to_string(), "今天先看日志，".to_string(), "明天再发布。".to_string()],
+                PunctuationStyle::Smart
+            ),
+            "今天先看日志，明天再发布。"
+        );
+        assert_eq!(
+            stitch_polished_chunks(
+                &["We use Rust".to_string(), "Cargo build.".to_string()],
+                PunctuationStyle::Smart
+            ),
+            "We use Rust Cargo build."
+        );
+        assert_eq!(
+            stitch_polished_chunks(
+                &["1. 先修复热键".to_string(), "2. 再压缩日志".to_string()],
+                PunctuationStyle::Smart
+            ),
+            "1. 先修复热键\n2. 再压缩日志"
+        );
+        assert_eq!(
+            stitch_polished_chunks(
+                &["第一句完成，".to_string(), "第二句也好了。".to_string()],
+                PunctuationStyle::CasualNoPeriod
+            ),
+            "第一句完成，第二句也好了"
+        );
+        assert_eq!(
+            stitch_polished_chunks(
+                &["你好，世界。".to_string(), "测试完成！".to_string()],
+                PunctuationStyle::RawNoPunct
+            ),
+            "你好世界测试完成"
+        );
+    }
 }
