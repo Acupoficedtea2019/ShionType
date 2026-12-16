@@ -301,7 +301,9 @@ pub fn format_window_context_label(exe_name: Option<&str>, window_title: &str) -
         .map(sanitize_window_context_part)
         .map(|s| {
             let trimmed = s.trim();
-            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".exe") {
+            if trimmed.len() >= 4
+                && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".exe")
+            {
                 trimmed[..trimmed.len() - 4].trim().to_string()
             } else {
                 trimmed.to_string()
@@ -309,10 +311,9 @@ pub fn format_window_context_label(exe_name: Option<&str>, window_title: &str) -
         })
         .filter(|s| !s.is_empty());
 
-    if exe_clean
-        .as_deref()
-        .is_some_and(|e| e.eq_ignore_ascii_case("shion-type"))
-    {
+    if exe_clean.as_deref().is_some_and(|e| {
+        e.eq_ignore_ascii_case("shion-type") || e.eq_ignore_ascii_case("shiontype")
+    }) {
         return None;
     }
 
@@ -1648,6 +1649,40 @@ mod tests {
         assert_eq!(
             perm_tracker.on_tick(2_000, true, true, true, true, true, true, 0),
             TapHealthAction::Rebuild("manual_recheck")
+        );
+    }
+
+    #[test]
+    fn format_window_context_handles_multibyte_macos_app_names_without_panic() {
+        assert_eq!(
+            format_window_context_label(Some("访达"), "桌面"),
+            Some("访达 · 桌面".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("微信"), ""),
+            Some("微信".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("备忘录"), "会议纪要"),
+            Some("备忘录 · 会议纪要".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("系统设置"), "隐私与安全性"),
+            Some("系统设置 · 隐私与安全性".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("Safari浏览器"), "GitHub"),
+            Some("Safari浏览器 · GitHub".to_string())
+        );
+        assert_eq!(format_window_context_label(Some("ShionType"), "语音输入"), None);
+        assert_eq!(format_window_context_label(Some("shion-type.exe"), "Voice"), None);
+        assert_eq!(
+            format_window_context_label(Some("Cursor.exe"), "main.rs"),
+            Some("Cursor · main.rs".to_string())
+        );
+        assert_eq!(
+            format_window_context_label(Some("CODE.EXE"), "README.md"),
+            Some("CODE · README.md".to_string())
         );
     }
 }

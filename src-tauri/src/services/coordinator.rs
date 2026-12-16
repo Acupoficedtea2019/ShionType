@@ -104,6 +104,12 @@ impl CoordinatorState {
         self.pending_release.map(|p| p.deadline)
     }
 
+    pub fn reset_to_idle(&mut self) {
+        self.stage = CoordinatorStage::Idle;
+        self.pending_release = None;
+        self.pending_start = None;
+    }
+
     pub fn on_input(&mut self, input: CoordinatorInput) -> Option<CoordinatorEffect> {
         match input {
             CoordinatorInput::HoldDown {
@@ -357,40 +363,68 @@ pub struct TranscriptionCoordinator {
     tx: Sender<CoordinatorCommand>,
 }
 
+fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn record_coordinator_panic(app: &AppHandle, context: &str, payload: &(dyn std::any::Any + Send)) -> String {
+    let msg = panic_payload_to_string(payload);
+    if let Some(st) = app.try_state::<super::AppState>() {
+        st.bus
+            .append_diag(&format!("[coordinator] PANIC in {context}: {msg}"));
+    }
+    msg
+}
+
 impl TranscriptionCoordinator {
     pub fn new(app: AppHandle) -> Self {
         let (tx, rx): (Sender<CoordinatorCommand>, Receiver<CoordinatorCommand>) = mpsc::channel();
         let _ = thread::Builder::new()
             .name("shion-transcription-coordinator".to_string())
             .spawn(move || {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut state = CoordinatorState::new();
-                    loop {
-                        let cmd = if let Some(deadline) = state.grace_deadline() {
-                            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                            {
-                                Ok(c) => c,
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if let Some(effect) = state.on_grace_expired() {
-                                        run_effect(&app, &mut state, effect, None, None);
-                                    }
-                                    continue;
+                let mut state = CoordinatorState::new();
+                loop {
+                    let cmd = if let Some(deadline) = state.grace_deadline() {
+                        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                            Ok(c) => c,
+                            Err(RecvTimeoutError::Timeout) => {
+                                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    || {
+                                        if let Some(effect) = state.on_grace_expired() {
+                                            run_effect(&app, &mut state, effect, None, None);
+                                        }
+                                    },
+                                ));
+                                if let Err(payload) = res {
+                                    record_coordinator_panic(&app, "grace_expired", payload.as_ref());
+                                    state.reset_to_idle();
                                 }
-                                Err(RecvTimeoutError::Disconnected) => break,
+                                continue;
                             }
-                        } else {
-                            match rx.recv() {
-                                Ok(c) => c,
-                                Err(_) => break,
-                            }
-                        };
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(c) => c,
+                            Err(_) => break,
+                        }
+                    };
 
-                        match cmd {
-                            CoordinatorCommand::Input {
-                                input,
-                                snapshot_reply,
-                                stop_reply,
-                            } => {
+                    match cmd {
+                        CoordinatorCommand::Input {
+                            input,
+                            snapshot_reply,
+                            stop_reply,
+                        } => {
+                            let err_snapshot_reply = snapshot_reply.clone();
+                            let err_stop_reply = stop_reply.clone();
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 if let Some(effect) = state.on_input(input) {
                                     run_effect(
                                         &app,
@@ -411,15 +445,39 @@ impl TranscriptionCoordinator {
                                         }));
                                     }
                                 }
-                            }
-                            CoordinatorCommand::ProcessingFinished { op_id } => {
-                                if let Some(effect) = state.on_processing_finished(op_id) {
-                                    run_effect(&app, &mut state, effect, None, None);
+                            }));
+                            if let Err(payload) = res {
+                                let msg = record_coordinator_panic(&app, "input", payload.as_ref());
+                                state.reset_to_idle();
+                                if let Some(reply) = err_snapshot_reply {
+                                    let _ = reply.try_send(Err(format!(
+                                        "语音调度内部异常（已自动恢复）: {msg}"
+                                    )));
+                                }
+                                if let Some(reply) = err_stop_reply {
+                                    let _ = reply.try_send(Err(format!(
+                                        "语音调度内部异常（已自动恢复）: {msg}"
+                                    )));
                                 }
                             }
                         }
+                        CoordinatorCommand::ProcessingFinished { op_id } => {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                if let Some(effect) = state.on_processing_finished(op_id) {
+                                    run_effect(&app, &mut state, effect, None, None);
+                                }
+                            }));
+                            if let Err(payload) = res {
+                                record_coordinator_panic(
+                                    &app,
+                                    "processing_finished",
+                                    payload.as_ref(),
+                                );
+                                state.reset_to_idle();
+                            }
+                        }
                     }
-                }));
+                }
             });
 
         Self { tx }
@@ -847,6 +905,35 @@ mod tests {
             Some(CoordinatorEffect::Stop {
                 op_id: 1,
                 auto_polish: true
+            })
+        );
+    }
+
+    #[test]
+    fn reset_to_idle_clears_stage_grace_and_pending_start() {
+        let mut s = CoordinatorState::new();
+        let t0 = Instant::now();
+        s.on_input(CoordinatorInput::HoldDown {
+            received_at: t0,
+            external: true,
+        });
+        s.on_start_outcome(Some(42), TriggerMode::Hold);
+        s.on_input(CoordinatorInput::HoldUp {
+            received_at: t0 + ms(200),
+        });
+        assert!(s.grace_deadline().is_some());
+
+        s.reset_to_idle();
+        assert_eq!(s.stage, CoordinatorStage::Idle);
+        assert!(s.grace_deadline().is_none());
+        assert_eq!(
+            s.on_input(CoordinatorInput::TogglePress {
+                received_at: t0 + ms(300),
+                external: true
+            }),
+            Some(CoordinatorEffect::Start {
+                trigger: TriggerMode::Toggle,
+                report_error_toast: true
             })
         );
     }
