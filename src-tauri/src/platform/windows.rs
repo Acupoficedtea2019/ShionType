@@ -3,7 +3,7 @@ use crate::platform::{
     HotkeyCaptureState, LogicalRect,
 };
 use crate::domain::{HotkeyBinding, HotkeyRuntimeConfig};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{LogicalPosition, Position};
@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
@@ -45,17 +45,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CallNextHookEx, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, PostThreadMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx,
-    GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
-    SW_SHOW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_BORDER, WS_CAPTION,
-    WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    BringWindowToTop, CallNextHookEx, CallWindowProcW, DefWindowProcW, FindWindowW,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    PostThreadMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, GUITHREADINFO,
+    GWLP_WNDPROC, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, KBDLLHOOKSTRUCT, MSG, SM_CXSCREEN,
+    SM_CYSCREEN, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCPAINT, WM_QUIT, WM_RBUTTONDOWN, WM_SETTEXT, WM_STYLECHANGING, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_TIMER, WNDPROC, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
 };
 
 fn detect_win32_caret_anchor_physical() -> Option<LogicalRect> {
@@ -290,17 +292,65 @@ pub fn position_overlay_near_cursor(window: &tauri::WebviewWindow) {
     }
 }
 
+const OVERLAY_STRIP_STYLE: isize = (WS_CAPTION.0
+    | WS_THICKFRAME.0
+    | WS_SYSMENU.0
+    | WS_MINIMIZEBOX.0
+    | WS_MAXIMIZEBOX.0
+    | WS_BORDER.0
+    | WS_DLGFRAME.0) as isize;
+
+static OVERLAY_SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
+static OVERLAY_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn overlay_wndproc_shield(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => return LRESULT(0),
+        WM_NCPAINT => return LRESULT(0),
+        WM_NCACTIVATE => return LRESULT(1),
+        WM_SETTEXT => return LRESULT(1),
+        WM_STYLECHANGING => {
+            if wparam.0 == GWL_STYLE.0 as usize && lparam.0 != 0 {
+                let ss = &mut *(lparam.0 as *mut STYLESTRUCT);
+                ss.styleNew = ((ss.styleNew as isize & !OVERLAY_STRIP_STYLE)
+                    | (WS_POPUP.0 as isize)) as u32;
+            }
+        }
+        _ => {}
+    }
+    let orig_raw = OVERLAY_ORIG_WNDPROC.load(Ordering::Acquire);
+    if orig_raw != 0 {
+        let orig: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig_raw);
+        CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn install_overlay_wndproc_shield(hwnd: HWND) {
+    let raw_hwnd = hwnd.0 as isize;
+    if raw_hwnd == 0 || OVERLAY_SUBCLASSED_HWND.load(Ordering::Acquire) == raw_hwnd {
+        return;
+    }
+    unsafe {
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, overlay_wndproc_shield as *const () as isize);
+        if prev != 0 {
+            OVERLAY_ORIG_WNDPROC.store(prev, Ordering::Release);
+            OVERLAY_SUBCLASSED_HWND.store(raw_hwnd, Ordering::Release);
+        }
+    }
+}
+
 fn ensure_overlay_win32_styles(hwnd: HWND, force_frame_changed: bool) {
     unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR([0u16].as_ptr()));
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let strip_style = (WS_CAPTION.0
-            | WS_THICKFRAME.0
-            | WS_SYSMENU.0
-            | WS_MINIMIZEBOX.0
-            | WS_MAXIMIZEBOX.0
-            | WS_BORDER.0
-            | WS_DLGFRAME.0) as isize;
-        let desired_style = (style & !strip_style) | (WS_POPUP.0 as isize);
+        let desired_style = (style & !OVERLAY_STRIP_STYLE) | (WS_POPUP.0 as isize);
         let mut style_changed = false;
         if desired_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, desired_style);
@@ -326,13 +376,6 @@ fn ensure_overlay_win32_styles(hwnd: HWND, force_frame_changed: bool) {
                 0,
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let ncrp = DWMNCRP_DISABLED;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_NCRENDERING_POLICY,
-                &ncrp as *const _ as *const _,
-                std::mem::size_of_val(&ncrp) as u32,
             );
             let corner = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(
@@ -363,33 +406,40 @@ pub fn configure_overlay_window(window: &tauri::WebviewWindow) -> Result<(), Str
     let raw_hwnd = window
         .hwnd()
         .map_err(|e| format!("failed to read overlay HWND: {e}"))?;
-    ensure_overlay_win32_styles(HWND(raw_hwnd.0 as _), true);
+    let hwnd = HWND(raw_hwnd.0 as _);
+    install_overlay_wndproc_shield(hwnd);
+    ensure_overlay_win32_styles(hwnd, true);
     Ok(())
 }
 
 pub fn show_overlay_window(window: &tauri::WebviewWindow, reposition: bool) {
     let already_visible = window.is_visible().unwrap_or(false);
     if let Ok(raw_hwnd) = window.hwnd() {
-        ensure_overlay_win32_styles(HWND(raw_hwnd.0 as _), false);
+        let hwnd = HWND(raw_hwnd.0 as _);
+        install_overlay_wndproc_shield(hwnd);
+        ensure_overlay_win32_styles(hwnd, false);
     }
     if reposition || !already_visible {
         position_overlay_near_cursor(window);
     }
-    if !already_visible {
-        let _ = window.show();
-    }
     if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = HWND(raw_hwnd.0 as _);
         unsafe {
+            if !already_visible {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             let _ = SetWindowPos(
-                HWND(raw_hwnd.0 as _),
+                hwnd,
                 HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
+    } else if !already_visible {
+        let _ = window.show();
     }
 }
 

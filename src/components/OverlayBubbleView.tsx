@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import type { OverlayStyle } from "../types";
 import {
   AppIcon,
-  TRAY_MARK_SVG,
   type ShionPoseKey,
 } from "./AppIcon";
 import { BlueRibbonWave, type WaveVisualMode } from "./BlueRibbonWave";
@@ -176,9 +175,6 @@ export function OverlayBubbleView({
   const bubbleContent = (
     <>
       {kind === "meeting_rec" && <span className="meeting-rec-dot" aria-hidden="true" />}
-      {overlayStyle === "minimal" && (kind === "listening" || kind === "recording") && (
-        <img src={TRAY_MARK_SVG} alt="" className="minimal-emblem" />
-      )}
       {isSuccess && (
         <span className="bubble-status-badge ok" aria-hidden="true">
           <AppIcon name="check" size={13} />

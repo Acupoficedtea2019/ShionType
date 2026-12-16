@@ -2,10 +2,9 @@ import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useS
 import { ipc, listenEvent } from "./services/ipc";
 import { detectBrowserLanguage, resolveUiLanguage } from "./i18n";
 import { AppIcon, SHION_AVATAR } from "./components/AppIcon";
-import type { AppSnapshot, EngineSource, ResolvedLanguage } from "./types";
+import type { AppSnapshot, ResolvedLanguage } from "./types";
 import { MainWorkbench } from "./windows/MainWorkbench";
 import { OverlayBar } from "./windows/OverlayBar";
-import { SetupWizard } from "./windows/SetupWizard";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -160,8 +159,6 @@ export function App() {
   const isOverlay = window.location.hash === "#overlay";
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
-  const [manualWizardOpen, setManualWizardOpen] = useState<boolean>(false);
-  const [wizardInitialMode, setWizardInitialMode] = useState<EngineSource | undefined>(undefined);
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
 
   useEffect(() => {
@@ -270,33 +267,10 @@ export function App() {
 
   return (
     <AppErrorBoundary systemLang={systemLang}>
-      {snapshot.setup_required || manualWizardOpen ? (
-        <SetupWizard
-          config={snapshot.config}
-          systemLang={systemLang}
-          initialMode={wizardInitialMode}
-          canReturnToMain={!snapshot.setup_required}
-          cloudKeyEncrypted={snapshot.cloud_api_key_encrypted}
-          cloudKeyMasked={snapshot.cloud_api_key_masked}
-          onCompleted={() => {
-            setManualWizardOpen(false);
-            setWizardInitialMode(undefined);
-            void ipc.getSnapshot().then((s) => setSnapshot(s));
-          }}
-          onCancelReturn={() => {
-            setManualWizardOpen(false);
-            setWizardInitialMode(undefined);
-          }}
-        />
-      ) : (
-        <MainWorkbench
-          systemLang={systemLang}
-          onOpenSetupWizard={(mode) => {
-            setWizardInitialMode(mode);
-            setManualWizardOpen(true);
-          }}
-        />
-      )}
+      <MainWorkbench
+        systemLang={systemLang}
+        initialTab={snapshot.setup_required ? "engine" : undefined}
+      />
     </AppErrorBoundary>
   );
 }

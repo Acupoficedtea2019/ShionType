@@ -484,21 +484,12 @@ impl AppEventBus {
 
     pub fn show_overlay(&self, app: &AppHandle, reposition: bool) -> u64 {
         let seq = self.overlay_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        #[cfg(target_os = "macos")]
-        {
-            let app_main = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                if let Some(win) = app_main.get_webview_window("overlay") {
-                    platform::show_overlay_window(&win, reposition);
-                }
-            });
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if let Some(win) = app.get_webview_window("overlay") {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window("overlay") {
                 platform::show_overlay_window(&win, reposition);
             }
-        }
+        });
         seq
     }
 
@@ -521,21 +512,12 @@ impl AppEventBus {
         if keep_for_meeting {
             return;
         }
-        #[cfg(target_os = "macos")]
-        {
-            let app_main = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                if let Some(win) = app_main.get_webview_window("overlay") {
-                    platform::hide_overlay_window(&win);
-                }
-            });
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if let Some(win) = app.get_webview_window("overlay") {
+        let app_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(win) = app_main.get_webview_window("overlay") {
                 platform::hide_overlay_window(&win);
             }
-        }
+        });
     }
 
     pub fn schedule_overlay_toast_hide(

@@ -7,21 +7,17 @@ import {
   SelectChevron,
   Switch,
 } from "../../components/WorkbenchControls";
+import { EngineDeployCard } from "./EngineDeployCard";
 import { ipc } from "../../services/ipc";
 import { useAppStore } from "../../stores/appStore";
 import type {
   CloudApiConfig,
   CloudApiFormat,
   DownloadMirror,
-  EngineSource,
   LlmHealthStatus,
 } from "../../types";
 
-export function EngineTab({
-  onOpenSetupWizard,
-}: {
-  onOpenSetupWizard?: (initialMode?: EngineSource) => void;
-}) {
+export function EngineTab() {
   const {
     cfg,
     snapshot,
@@ -79,6 +75,7 @@ export function EngineTab({
   const [cloudTesting, setCloudTesting] = useState<boolean>(false);
   const [cloudTestResult, setCloudTestResult] = useState<LlmHealthStatus | null>(null);
   const [cloudEditorOpen, setCloudEditorOpen] = useState<boolean>(false);
+  const [deployPanelOpen, setDeployPanelOpen] = useState<boolean>(false);
   const [inlineCloudRiskAck, setInlineCloudRiskAck] = useState<boolean>(false);
   const [rateEditorOpen, setRateEditorOpen] = useState<boolean>(false);
   const [customInRate, setCustomInRate] = useState<string>("");
@@ -145,6 +142,25 @@ export function EngineTab({
         <AppIcon name="spark" size={18} className="shion-hero-spark" />
         <ShionAnimatedHero scenario="engine" size={136} />
       </div>
+
+      {Boolean(snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
+        <div
+          className="wx-card-pad"
+          style={{
+            marginBottom: 14,
+            background: "#fffbeb",
+            borderColor: "#fcd34d",
+            color: "#78350f",
+            gap: 4,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+            <AppIcon name="alert" size={16} />
+            <span>{wt.engine.setupInitBannerTitle}</span>
+          </div>
+          <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{wt.engine.setupInitBannerDesc}</div>
+        </div>
+      )}
 
       {/* Step 1: Local Prerequisite ASR Engine */}
       <div className="engine-step-header">
@@ -632,27 +648,7 @@ export function EngineTab({
 
       {showCloudPanel ? (
         <div className="wx-card">
-          <div className="wx-row">
-            <div className="wx-row-left">
-              <div className="wx-iconbox">
-                <AppIcon name="help" size={18} />
-              </div>
-              <div className="wx-row-text">
-                <div className="wx-row-title">{wt.engine.cloudGuideTitle}</div>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="wx-btn"
-              onClick={() =>
-                void ipc.openExternalUrl("https://platform.deepseek.com/api_keys")
-              }
-            >
-              {wt.engine.openDeepSeekBtn}
-            </button>
-          </div>
-
-          <div className="wx-card-pad" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="wx-card-pad">
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div>
                 <div className="wx-row-desc" style={{ marginBottom: 6 }}>
@@ -966,6 +962,11 @@ export function EngineTab({
                   {wt.engine.saveCloudBtn}
                 </button>
               </div>
+              {(snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
+                <div style={{ marginTop: 10, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+                  <EngineDeployCard mode="cloud" />
+                </div>
+              )}
             </div>
           </div>
 
@@ -1257,17 +1258,27 @@ export function EngineTab({
               <div className="wx-row-title">
                 {wt.engine.wizardRowTitle(cfg.llm_model, cfg.llm_backend.toUpperCase())}
               </div>
+              <div className="wx-row-desc">{wt.engine.wizardRowDesc}</div>
             </div>
-            {onOpenSetupWizard && (
-              <button
-                type="button"
-                className="wx-btn"
-                onClick={() => onOpenSetupWizard("local")}
-              >
-                {wt.engine.wizardBtn}
-              </button>
-            )}
+            <button
+              type="button"
+              className="wx-btn"
+              onClick={() => setDeployPanelOpen((v) => !v)}
+            >
+              {deployPanelOpen || snapshot?.setup_required || (asrStatus && !asrStatus.ready)
+                ? wt.engine.wizardCollapseBtn
+                : wt.engine.wizardBtn}
+            </button>
           </div>
+
+          {(deployPanelOpen || snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
+            <div style={{ padding: "0 20px 18px" }}>
+              <EngineDeployCard
+                mode="local"
+                onDone={() => setDeployPanelOpen(false)}
+              />
+            </div>
+          )}
 
           <div className="wx-row">
             <div className="wx-row-text">

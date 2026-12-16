@@ -17,7 +17,7 @@ export type NavTab =
   | "logs"
   | "snippets"
   | "prompts"
-  | "appearance";
+  | "settings";
 export type PromptScenarioKey = keyof SystemPromptConfig;
 export type RecordTarget =
   | "toggle"
@@ -183,7 +183,7 @@ export function NavIcon({ tab }: { tab: NavTab }) {
     voice: "voice",
     meeting: "wave",
     snippets: "snippets",
-    appearance: "appearance",
+    settings: "settings",
     logs: "logs",
     engine: "engine",
     prompts: "edit",

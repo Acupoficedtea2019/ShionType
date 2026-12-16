@@ -11,13 +11,9 @@ import { VoiceTab } from "../features/voice/VoiceTab";
 import { ipc } from "../services/ipc";
 import { AppStoreProvider, useAppStore } from "../stores/appStore";
 import pkg from "../../package.json";
-import type { EngineSource, ResolvedLanguage } from "../types";
+import type { ResolvedLanguage } from "../types";
 
-function WorkbenchShell({
-  onOpenSetupWizard,
-}: {
-  onOpenSetupWizard?: (initialMode?: EngineSource) => void;
-}) {
+function WorkbenchShell() {
   const {
     tab,
     navigateToTab,
@@ -69,7 +65,6 @@ function WorkbenchShell({
     { id: "logs", label: wt.nav.logs },
     { id: "snippets", label: wt.nav.snippets },
     { id: "prompts", label: wt.nav.prompts },
-    { id: "appearance", label: wt.nav.appearance },
   ];
 
   return (
@@ -108,16 +103,14 @@ function WorkbenchShell({
         </nav>
 
         <div className="wx-sidefoot">
-          {onOpenSetupWizard && (
-            <button
-              type="button"
-              className="wx-nav-item"
-              onClick={() => onOpenSetupWizard()}
-            >
-              <AppIcon name="settings" size={17} />
-              <span className="wx-nav-label">{wt.nav.wizardShortcut}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className={`wx-nav-item ${tab === "settings" ? "active" : ""}`}
+            onClick={() => navigateToTab("settings")}
+          >
+            <NavIcon tab="settings" />
+            <span className="wx-nav-label">{wt.nav.settings}</span>
+          </button>
           <div className="wx-sidefoot-divider" />
           <div className={`wx-sidefoot-status ${localLlmBanner ? `tone-${localLlmBanner.tone}` : ""}`}>
             <span
@@ -303,9 +296,9 @@ function WorkbenchShell({
           <div className="wx-container">
             {tab === "voice" && <VoiceTab />}
             {tab === "snippets" && <GlossaryTab />}
-            {tab === "appearance" && <AppearanceTab />}
+            {tab === "settings" && <AppearanceTab />}
             {tab === "logs" && <HistoryTab shellEl={shellRef.current} />}
-            {tab === "engine" && <EngineTab onOpenSetupWizard={onOpenSetupWizard} />}
+            {tab === "engine" && <EngineTab />}
             {tab === "prompts" && <PromptsTab />}
           </div>
         </div>
@@ -338,14 +331,14 @@ function WorkbenchShell({
 
 export function MainWorkbench({
   systemLang,
-  onOpenSetupWizard,
+  initialTab,
 }: {
   systemLang: ResolvedLanguage;
-  onOpenSetupWizard?: (initialMode?: EngineSource) => void;
+  initialTab?: NavTab;
 }) {
   return (
-    <AppStoreProvider systemLang={systemLang}>
-      <WorkbenchShell onOpenSetupWizard={onOpenSetupWizard} />
+    <AppStoreProvider systemLang={systemLang} initialTab={initialTab}>
+      <WorkbenchShell />
     </AppStoreProvider>
   );
 }

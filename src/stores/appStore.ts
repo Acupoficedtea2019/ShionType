@@ -52,8 +52,8 @@ import type {
   WhisperStatus,
 } from "../types";
 
-function useCreateAppStore(systemLang: ResolvedLanguage) {
-  const [tab, setTab] = useState<NavTab>("voice");
+function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
+  const [tab, setTab] = useState<NavTab>(initialTab ?? "voice");
   const [voiceSubTab, setVoiceSubTab] = useState<"dictation" | "meeting">("dictation");
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const resolvedLang = resolveUiLanguage(snapshot?.config.ui_language, systemLang);
@@ -1184,12 +1184,14 @@ const AppStoreContext = createContext<AppStoreValue | null>(null);
 
 export function AppStoreProvider({
   systemLang,
+  initialTab,
   children,
 }: {
   systemLang: ResolvedLanguage;
+  initialTab?: NavTab;
   children: ReactNode;
 }) {
-  const value = useCreateAppStore(systemLang);
+  const value = useCreateAppStore(systemLang, initialTab);
   return createElement(AppStoreContext.Provider, { value }, children);
 }
 
