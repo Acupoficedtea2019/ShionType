@@ -25,7 +25,7 @@
   <a href="#使用方法与快速上手">使用方法</a> ·
   <a href="#系统架构与核心流程">架构与流程</a> ·
   <a href="#跨平台支持与下载">跨平台与下载</a> ·
-  <a href="#特别鸣谢与开源致谢">特别鸣谢</a>
+  <a href="#特别鸣谢">特别鸣谢</a>
 </p>
 
 ---
@@ -34,7 +34,7 @@
 
 ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输入法，也是面向日常效率与沉淀的**个人工作复盘工具**。
 
-日常编程口述需求、团队同步、灵感记录乃至长会议讨论，过去常常说完即散。ShionType 让你在任意输入框自然开口表达的同时，将每一句话留存在**隐私隔离的历史库**中——**无论是纯离线本地大模型，还是云端大模型**，都能把碎片化口述整理为准确上屏的文字，并在电脑空闲时**沿日期时间轴按项目自动梳理当天推进的工作事项**，从你的每一次手动改字与外部编辑中持续学习，沉淀成懂你的专属输入法。
+日常编程口述需求、团队同步、灵感记录乃至长会议讨论，过去常常说完即散。ShionType 让你在任意输入框自然开口表达的同时，将每一句话留存在**隐私隔离的历史库**中——**无论是纯离线本地大模型，还是云端大模型**，都能把碎片化口述整理为准确上屏的文字，并在电脑空闲时**沿日期时间轴按项目自动梳理当天推进的工作事项**，从你的每一次手动校对中持续学习，沉淀成懂你的专属输入法。
 
 ---
 
@@ -44,7 +44,7 @@ ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输�
 | :--- | :--- |
 | **高准度语音听写** | 2-Pass 双引擎语音识别（Streaming Paraformer 实时草稿 + `Qwen3-ASR` / `SenseVoice` / `Whisper-Large-v3-Turbo` 精转），流式分片极速整理，统一口语顺句、清除“啊/呃/那个”口水词并规范阿拉伯数字 |
 | **Fact Guard 事实防改错** | 独立锁定并校验**金额、百分比、小数、日期时间、数量、否定词与限制条件（如“不要删除”）、文件名与代码标识符**，准确识别“周三……不对，改下周五”这类口述自纠，避免 ASR 听对却被大模型改错 |
-| **时间轴复盘与个人记忆** | 本地与云端历史物理隔离；空闲自动提炼带 `[HH:MM:SS]` 锚点的项目日报；支持历史界面编辑与外部输入框改字静默学习，跨日高频专词零手动入库，分应用与分项目自动切换语气排版 |
+| **时间轴复盘与个人记忆** | 本地与云端历史物理隔离；空闲自动提炼带 `[HH:MM:SS]` 锚点的项目日报；支持在历史界面直接改字学习纠错规则，跨日高频专词零手动入库，分应用与分项目自动切换语气排版 |
 | **本地 / 云端双引擎一体化** | 硬件自动检测与模型一键部署；本地支持 `Qwen3-1.7B-Dictation-Polish` / `Qwen3.5-4B` / `9B`（CUDA / Metal / Vulkan / CPU）及骁龙 X `GenieX NPU`；云端支持 DeepSeek / OpenAI / Anthropic，内置 Token 消耗与费用估算 |
 | **会议纪要与隐私保险库** | 支持线下单麦（`Alt+1`）与线上双轨系统内录（`Alt+2`）、暂停/恢复（`Alt+3`），`pyannote + 3D-Speaker` 自动分发言人并支持一键批量改名；6 位密码锁对文本（`.shionlog`）和会议录音（`.shionwav`）全量加密，API Key 存入系统凭据库 |
 | **时音桌面陪伴 & 简单音律** | 内置 13 层 60–240Hz 骨骼动画「时音（Shion）」与极简白底「简单音律」双外观悬浮条，优先锚定输入光标位置，无焦点逐字直打 + 剪贴板保护粘贴 |
@@ -86,19 +86,18 @@ ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输�
 
 ---
 
-### 3. 时间轴工作复盘与外部改字自动学习
+### 3. 时间轴工作复盘与历史沉淀
 
 每天的碎片口述不只是“打完字就消失”，而是沿时间轴沉淀为清晰可追溯的项目档案。
 
 <p align="center">
-  <img src="./docs/screenshots/zh/timeline-review.png" width="840" alt="ShionType 历史项目时间轴与外部纠错捕获界面">
+  <img src="./docs/screenshots/zh/timeline-review.png" width="840" alt="ShionType 历史项目时间轴与每日复盘界面">
   <br>
-  <sub>历史总结 · 每日时间轴复盘与外部输入框改字捕获提示条</sub>
+  <sub>历史总结 · 每日时间轴复盘与项目进度梳理</sub>
 </p>
 
 - **本地 / 云端双域物理隔离**：左侧自由切换「本地记录 / 云端记录」，本地作用域严格离线，绝对禁止向云端发送任何本地记录或私有热词。
 - **强绑定时间戳的项目日报**：空闲时段由后台协程自动将全天输入按项目归类总结；每条动作均强制锚定原始口述时间 `[HH:MM:SS]`，杜绝模型幻觉，并支持一键导出当日 Markdown。
-- **外部改字静默学习（Edit Learning）**：语音上屏后在 `Cursor`、`微信` 等任意外部输入框对识别文字做了微调修改，系统会在 40 秒内静默观测（连续 12 秒无改动或切走焦点即自动提取）并在当天日志上方以轻量黄条展示，当天未手动确认也会在次日自动转正吸收。
 
 ---
 
@@ -112,7 +111,7 @@ ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输�
   <sub>个人记忆 · 纠错规则、折叠收纳的高频专词与分应用表达习惯</sub>
 </p>
 
-- **改一次即记住的纠错规则**：无论是在历史列表里手改，还是外部输入框自动捕获（如 `石音输入法 → ShionType`），都会生成带应用上下文与命中计数的纠错规则。
+- **改一次即记住的纠错规则**：在历史记录里修正一次识别结果（如 `石音输入法 → ShionType`），即会自动生成带应用上下文与命中计数的纠错规则，后续说话自动替换。
 - **高频专有名词零手动沉淀**：后台持续统计跨天反复出现的技术术语与项目名，默认折叠收纳为精简词数胶囊并自动同步至 ASR 热词偏置与大模型提示词。
 - **分应用 & 分项目上下文记忆**：自动识别前台焦点应用——在 `Cursor` 等编码工具里保留文件名、变量反引号与中英留白；在 `WeChat` / `Slack` 等聊天场景则自动省略句末句号、保持轻快口语。
 
@@ -194,7 +193,7 @@ ShionType 是一款基于 ASR 模型结合本地与云端大模型的语音输�
 
 ### 第四步：进阶效率小技巧
 
-- **让软件越用越顺手**：在外部输入框直接修改刚上屏的错词（40 秒内系统会自动捕获学习），或直接在「历史总结 → 个人记忆与学习」微调对应软件的风格偏好。
+- **让软件越用越顺手**：在「历史总结」中直接编辑修正识别结果，或进入「个人记忆与学习」微调不同软件的风格偏好。
 - **词库与常用语口令**：在「词库与常用语」添加公司/项目专有名词或高频回复模板（支持标准 Markdown 词库一键导入导出，格式见 [glossary-template.md](./docs/glossary-template.md)）。
 - **自定义提示词 & 隐私锁**：在「系统提示词管理」调整不同场景风格，并在右上角启用 **6 位字母数字混合隐私锁**，彻底加密历史日志与会议录音文件。
 
@@ -234,34 +233,16 @@ ShionType 基于 **Tauri v2（Rust 后端 + React 19 / TypeScript 前端）** �
 
 | 平台 | 硬件加速与系统特性 | 构建说明 |
 | :--- | :--- | :--- |
-| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA 12.4、Vulkan、CPU 推理；Win32 底层钩子、UI Automation 改字观察与无焦点悬浮盾 | `.exe` 安装包（NSIS） |
+| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA 12.4、Vulkan、CPU 推理；Win32 底层钩子与无焦点悬浮盾 | `.exe` 安装包（NSIS） |
 | [macOS 12+ · Apple Silicon](./scripts/build-macos-dmg.sh) | 原生 Apple Silicon Metal 加速；`CGEventTap` 热键生命周期守护、Accessibility 锚点与 BlackHole 安装 | `.dmg`（双轨/严格重签） |
 | [Windows 11 ARM64](./scripts/build-windows-arm64.ps1) | 高通骁龙 X 系列 GenieX NPU（QNN W4A16）、Oryon ARM64 CPU、Adreno OpenCL 与 Vulkan | ARM64 `.exe` 安装包 |
 
 ---
 
-## 特别鸣谢与开源致谢
+## 特别鸣谢
 
-ShionType 的设计与实现离不开以下优秀开源项目、开源模型与社区贡献者的启发与支持，在此致以最诚挚的感谢：
-
-### 1. 架构与核心机制参考项目
-- **[OpenTypeless](https://github.com/tover0314-w/opentypeless)**（即核心思路参考）：深入借鉴了其 `VoiceOperationToken` 异步语音任务生命周期令牌机制，以及跨应用外部输入框静默改字观察与学习（`edit_learning`）的安全边界设计。
-- **[Handy](https://github.com/cjpais/Handy)**：深入借鉴了其 `TranscriptionCoordinator` 独立协调线程与消息通道状态机架构，使热键、悬浮窗、托盘等多入口并发听写与取消保持高度稳定一致。
-
-### 2. 开源语音与大语言模型
-- **通义千问 Qwen3 / Qwen3.5 / Qwen3-ASR 系列**（[QwenLM/Qwen3](https://github.com/QwenLM/Qwen3) · [QwenLM/Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)）：
-  - **ASR 语音识别**：`Qwen3-ASR 0.6B / 1.7B (INT8)` 高精度多语种转写模型（同时感谢 [csukuangfj2](https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25)、[thieunv-asilla](https://huggingface.co/thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8) 与 [zengshuishui/Qwen3-ASR-onnx](https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx) 提供的 ONNX 量化导出）。
-  - **专精听写润色小模型**：`Qwen3-1.7B-Dictation-Polish`（感谢 [liangyue36/qwen3-1.7b-dictation-polish-GGUF](https://huggingface.co/liangyue36/qwen3-1.7b-dictation-polish-GGUF) 提供的 DPO 语音整理专精微调与 GGUF 权重）。
-  - **通用与端侧模型**：`Qwen3.5-4B` / `Qwen3.5-9B`（感谢 [Unsloth](https://huggingface.co/unsloth) 提供高质量 GGUF 量化）以及面向骁龙 NPU 的 `Qwen3-4B-Instruct-2507 (QNN W4A16)`。
-- **FunASR（Paraformer / SenseVoice-Small）**（[modelscope/FunASR](https://github.com/modelscope/FunASR) · [FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)）：驱动超低延迟流式草稿输出与轻量化默认离线语音识别。
-- **OpenAI Whisper（Whisper-Large-v3-Turbo）**（[openai/whisper](https://github.com/openai/whisper)）：提供高精度多语言离线语音识别备选引擎。
-- **Silero VAD**（[snakers4/silero-vad](https://github.com/snakers4/silero-vad)）：高精度低开销语音活动与端点检测。
-- **pyannote-segmentation-3.0 & 3D-Speaker (CAM++)**（[pyannote/pyannote-audio](https://github.com/pyannote/pyannote-audio) · [modelscope/3D-Speaker](https://github.com/modelscope/3D-Speaker)）：支撑本地离线的多说话人声纹提取与会议分段分离。
-
-### 3. 开源引擎、框架与字体资源
-- **语音与模型运行时**：[k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)、[ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp)、[Qualcomm GenieX](https://github.com/qualcomm/GenieX)、[BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)
-- **桌面应用框架与核心依赖**：[Tauri v2](https://github.com/tauri-apps/tauri)、[React 19](https://github.com/facebook/react)、[Vite](https://github.com/vitejs/vite)、`cpal`、`arboard`、`tokio`、`reqwest`、`RustCrypto`（`aes-gcm` / `x25519-dalek` / `pbkdf2` / `zeroize`）、`pinyin`、`windows-rs`
-- **内置开源圆体字体（SIL OFL 1.1）**：[Nunito](https://github.com/googlefonts/nunito) 与 [Resource Han Rounded CN（思源圆体）](https://github.com/CyanoHao/Resource-Han-Rounded)（许可声明见 [OFL-LICENSE.txt](./src/assets/fonts/OFL-LICENSE.txt)）
+- **开源项目**：[OpenTypeless](https://github.com/tover0314-w/opentypeless)、[Handy](https://github.com/cjpais/Handy)、[Tauri](https://github.com/tauri-apps/tauri)、[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[llama.cpp](https://github.com/ggml-org/llama.cpp)、[whisper.cpp](https://github.com/ggml-org/whisper.cpp)、[GenieX](https://github.com/qualcomm/GenieX)、[BlackHole](https://github.com/ExistentialAudio/BlackHole)、[Nunito](https://github.com/googlefonts/nunito)、[Resource Han Rounded CN](https://github.com/CyanoHao/Resource-Han-Rounded)
+- **开源模型**：[Qwen3](https://github.com/QwenLM/Qwen3)、[Qwen3.5](https://huggingface.co/unsloth)、[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[Qwen3-1.7B-Dictation-Polish](https://huggingface.co/liangyue36/qwen3-1.7b-dictation-polish-GGUF)、[Paraformer](https://github.com/modelscope/FunASR)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice)、[Whisper-Large-v3-Turbo](https://github.com/openai/whisper)、[Silero VAD](https://github.com/snakers4/silero-vad)、[pyannote](https://github.com/pyannote/pyannote-audio)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)
 
 ---
 
@@ -283,7 +264,7 @@ ShionType 的设计与实现离不开以下优秀开源项目、开源模型与�
   <a href="#quick-start--usage-guide">Usage Guide</a> ·
   <a href="#architecture--end-to-end-workflow">Architecture &amp; Workflow</a> ·
   <a href="#cross-platform-support--downloads">Downloads</a> ·
-  <a href="#special-thanks--open-source-acknowledgements">Acknowledgements</a>
+  <a href="#special-thanks">Acknowledgements</a>
 </p>
 
 ---
@@ -292,7 +273,7 @@ ShionType 的设计与实现离不开以下优秀开源项目、开源模型与�
 
 ShionType is a voice input method powered by ASR models combined with local and cloud LLMs, and also a **personal work review tool** built for daily productivity and reflection.
 
-Dictated engineering tasks, quick team updates, fleeting thoughts, and long meetings usually vanish once spoken. ShionType inserts polished text cleanly into any active input box while preserving every entry in a **scope-isolated personal vault**—whether running **100% offline with local models** or connected to **cloud LLMs**, it distills your daily speech along an interactive **project timeline**, learns continuously from both in-app edits and external input corrections, and adapts naturally to your writing style.
+Dictated engineering tasks, quick team updates, fleeting thoughts, and long meetings usually vanish once spoken. ShionType inserts polished text cleanly into any active input box while preserving every entry in a **scope-isolated personal vault**—whether running **100% offline with local models** or connected to **cloud LLMs**, it distills your daily speech along an interactive **project timeline**, learns continuously from your manual corrections in History, and adapts naturally to your writing style.
 
 ---
 
@@ -302,7 +283,7 @@ Dictated engineering tasks, quick team updates, fleeting thoughts, and long meet
 | :--- | :--- |
 | **2-Pass Streaming Dictation** | Real-time Paraformer drafts + Pass-2 accuracy with `Qwen3-ASR 0.6B/1.7B`, `SenseVoice-Small`, or `Whisper-Large-v3-Turbo`; streaming chunk polishing removes fillers, enforces Arabic numerals, and preserves conversational intent |
 | **Fact Guard Verification** | Deterministically protects **monetary amounts, percentages, decimals, dates, times, quantities, negations/constraints, filenames, and code identifiers**—including spoken self-corrections—preventing LLM rewrites from corrupting accurate ASR output |
-| **Timeline Review & Auto-Learning** | Physically separated Local & Cloud scopes; idle background summarization with `[HH:MM:SS]`-anchored project cards; silent external edit observation (Windows UIA / macOS Accessibility), auto-discovered hotwords, and per-app / per-project style profiles |
+| **Timeline Review & Auto-Learning** | Physically separated Local & Cloud scopes; idle background summarization with `[HH:MM:SS]`-anchored project cards; learns correction rules from in-app History edits, auto-discovered hotwords, and per-app / per-project style profiles |
 | **Unified Local & Cloud Engines** | Integrated hardware probe and one-click model deployment inside Model Engine; local support for `Qwen3-1.7B-Dictation-Polish` / `Qwen3.5-4B/9B` (CUDA / Metal / Vulkan / CPU) & Snapdragon GenieX NPU; cloud support for DeepSeek / OpenAI / Anthropic with live token & cost tracking |
 | **Multi-Speaker Meetings & Vault** | In-person mic (`Alt+1`), dual-track online loopback (`Alt+2`, WASAPI / BlackHole 2ch), and pause/resume (`Alt+3`); `pyannote + 3D-Speaker` diarization with batch speaker renaming; optional 6-char PIN encrypting both `.shionlog` transcripts and `.shionwav` audio |
 | **Live2D Shion & Simple Rhythm Overlay** | Choice of a 13-layer 60–240Hz animated **Shion** companion or minimal ice-blue **Simple Rhythm** pill, caret-anchored (or screen-bottom centered) without stealing focus, plus clipboard-preserving insertion |
@@ -343,19 +324,18 @@ Hardware probing, prerequisite ASR installation, local sidecar management, and c
 
 ---
 
-### 3. Project Timeline Review & External Edit Learning
+### 3. Project Timeline Review & History Archive
 
 Turn everyday voice inputs into an auditable timeline of completed engineering and communication milestones.
 
 <p align="center">
-  <img src="./docs/screenshots/en/timeline-review.png" width="840" alt="ShionType History Timeline and External Edit Learning UI">
+  <img src="./docs/screenshots/en/timeline-review.png" width="840" alt="ShionType History Timeline and Daily Work Review UI">
   <br>
-  <sub>History Summary · Timestamp-Anchored Timeline &amp; Daily External Edits Strip</sub>
+  <sub>History Summary · Timestamp-Anchored Timeline &amp; Project Breakdown</sub>
 </p>
 
 - **Physical Local / Cloud Isolation**: Toggle between **Local Logs** and **Cloud Logs**; offline records never leave your machine and never share data with cloud APIs.
 - **Anchored `[HH:MM:SS]` Summaries**: Idle background summarization clusters daily entries into project cards pinned to exact spoken timestamps, ready for one-click Markdown export.
-- **Silent External Input Learning**: Fix a misrecognized term inside **Cursor**, **Slack**, or any external editor after insertion—ShionType observes focused edits within a 40s window (finishing cleanly after 12s idle or focus change), surfaces lightweight daily suggestions, and auto-adopts unreviewed corrections the next day.
 
 ---
 
@@ -369,7 +349,7 @@ Every correction teaches ShionType your exact project names, casing conventions,
   <sub>History Summary · Correction Rules, Collapsed High-Frequency Terms &amp; App Profiles</sub>
 </p>
 
-- **One-Edit Correction Rules**: Edits from either History or external apps become scoped auto-replacement rules with hit counters and app context hints.
+- **One-Edit Correction Rules**: Correct an entry once inside History to create scoped auto-replacement rules with hit counters and app context hints.
 - **Zero-Manual Hotword Discovery**: Cross-day recurring domain terms automatically promote into a neatly collapsed pill and feed directly into ASR hotword biasing.
 - **Per-App & Project Formatting**: Keeps filenames, code symbols, and CJK-Latin spacing crisp in **Cursor**, while adopting relaxed punctuation in chat apps like **Slack** or **WeChat**.
 
@@ -481,34 +461,16 @@ Built on **Tauri v2 (Rust backend + React 19 / TypeScript frontend)**, ShionType
 
 | Platform | Acceleration & Runtime Highlights | Packaging |
 | :--- | :--- | :--- |
-| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA 12.4, Vulkan, and CPU inference; Win32 hooks, UIA edit learning & borderless overlay shield | NSIS `.exe` Installer |
+| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA 12.4, Vulkan, and CPU inference; Win32 hooks & borderless overlay shield | NSIS `.exe` Installer |
 | [macOS 12+ · Apple Silicon](./scripts/build-macos-dmg.sh) | Apple Silicon Metal GPU; `CGEventTap` lifecycle recovery, Accessibility caret anchoring & BlackHole installer | `.dmg` (deep-signed) |
 | [Windows 11 ARM64](./scripts/build-windows-arm64.ps1) | Snapdragon X GenieX NPU (QNN W4A16), Oryon ARM64 CPU, Adreno OpenCL, and Vulkan | Native ARM64 `.exe` Installer |
 
 ---
 
-## Special Thanks & Open-Source Acknowledgements
+## Special Thanks
 
-ShionType stands on the shoulders of remarkable open-source projects, foundation models, and contributors. Special thanks to:
-
-### 1. Architecture & Core Design Inspiration
-- **[OpenTypeless](https://github.com/tover0314-w/opentypeless)**: Inspired ShionType's `VoiceOperationToken` async cancellation/ownership fencing and cross-app external input `edit_learning` safety architecture.
-- **[Handy](https://github.com/cjpais/Handy)**: Inspired ShionType's `TranscriptionCoordinator` single-thread channel state machine for reliable multi-trigger dictation scheduling.
-
-### 2. Open-Source Speech & Language Models
-- **Qwen3 / Qwen3.5 / Qwen3-ASR Family** ([QwenLM/Qwen3](https://github.com/QwenLM/Qwen3) · [QwenLM/Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)):
-  - **Speech Recognition**: `Qwen3-ASR 0.6B / 1.7B (INT8)` ONNX models (thanks to [csukuangfj2](https://huggingface.co/csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25), [thieunv-asilla](https://huggingface.co/thieunv-asilla/sherpa-onnx-qwen3-asr-1.7B-int8), and [zengshuishui/Qwen3-ASR-onnx](https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx)).
-  - **Dictation-Specialized Polish Model**: `Qwen3-1.7B-Dictation-Polish` (thanks to [liangyue36/qwen3-1.7b-dictation-polish-GGUF](https://huggingface.co/liangyue36/qwen3-1.7b-dictation-polish-GGUF) for DPO dictation fine-tuning & GGUF quantization).
-  - **Local & NPU LLMs**: `Qwen3.5-4B` / `Qwen3.5-9B` (GGUF by [Unsloth](https://huggingface.co/unsloth)) and `Qwen3-4B-Instruct-2507 (QNN W4A16)` for Snapdragon X NPU.
-- **FunASR (Paraformer & SenseVoice-Small)** ([modelscope/FunASR](https://github.com/modelscope/FunASR) · [FunAudioLLM/SenseVoice](https://github.com/FunAudioLLM/SenseVoice)): Sub-second streaming drafts and lightweight multilingual offline ASR.
-- **OpenAI Whisper (Whisper-Large-v3-Turbo)** ([openai/whisper](https://github.com/openai/whisper)): High-accuracy multilingual offline speech recognition option.
-- **Silero VAD** ([snakers4/silero-vad](https://github.com/snakers4/silero-vad)): Real-time voice activity detection.
-- **pyannote-segmentation-3.0 & 3D-Speaker (CAM++)** ([pyannote/pyannote-audio](https://github.com/pyannote/pyannote-audio) · [modelscope/3D-Speaker](https://github.com/modelscope/3D-Speaker)): Offline multi-speaker diarization and speaker embeddings.
-
-### 3. Open-Source Runtimes, Frameworks & Fonts
-- **Inference & Audio Runtimes**: [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp), [ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp), [Qualcomm GenieX](https://github.com/qualcomm/GenieX), and [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)
-- **App Stack & Rust Crates**: [Tauri v2](https://github.com/tauri-apps/tauri), [React 19](https://github.com/facebook/react), [Vite](https://github.com/vitejs/vite), `cpal`, `arboard`, `tokio`, `reqwest`, `RustCrypto` (`aes-gcm`, `x25519-dalek`, `pbkdf2`, `zeroize`), `pinyin`, and `windows-rs`
-- **Bundled Rounded Fonts (SIL OFL 1.1)**: [Nunito](https://github.com/googlefonts/nunito) and [Resource Han Rounded CN](https://github.com/CyanoHao/Resource-Han-Rounded) ([OFL-LICENSE.txt](./src/assets/fonts/OFL-LICENSE.txt))
+- **Open-Source Projects**: [OpenTypeless](https://github.com/tover0314-w/opentypeless), [Handy](https://github.com/cjpais/Handy), [Tauri](https://github.com/tauri-apps/tauri), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [llama.cpp](https://github.com/ggml-org/llama.cpp), [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [GenieX](https://github.com/qualcomm/GenieX), [BlackHole](https://github.com/ExistentialAudio/BlackHole), [Nunito](https://github.com/googlefonts/nunito), [Resource Han Rounded CN](https://github.com/CyanoHao/Resource-Han-Rounded)
+- **Open-Source Models**: [Qwen3](https://github.com/QwenLM/Qwen3), [Qwen3.5](https://huggingface.co/unsloth), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR), [Qwen3-1.7B-Dictation-Polish](https://huggingface.co/liangyue36/qwen3-1.7b-dictation-polish-GGUF), [Paraformer](https://github.com/modelscope/FunASR), [SenseVoice](https://github.com/FunAudioLLM/SenseVoice), [Whisper-Large-v3-Turbo](https://github.com/openai/whisper), [Silero VAD](https://github.com/snakers4/silero-vad), [pyannote](https://github.com/pyannote/pyannote-audio), [3D-Speaker](https://github.com/modelscope/3D-Speaker)
 
 ---
 
