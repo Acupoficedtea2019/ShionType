@@ -154,8 +154,6 @@ export const ShionSprite = memo(function ShionSprite({
 }: ShionSpriteProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const poseRef = useRef<ShionPoseKey>(pose);
-  const prevPoseRef = useRef<ShionPoseKey | null>(null);
-  const blendStartRef = useRef<number>(0);
   const mirrorRef = useRef<boolean>(mirror);
   const steadyRef = useRef<boolean>(steady);
   const sizeRef = useRef<number>(size);
@@ -173,11 +171,9 @@ export const ShionSprite = memo(function ShionSprite({
     if (poseRef.current !== pose) {
       const prevWasBlink = BLINK_POSES.has(poseRef.current);
       const nextIsBlink = BLINK_POSES.has(pose);
-      prevPoseRef.current = poseRef.current;
-      blendStartRef.current = typeof performance !== "undefined" ? performance.now() : 0;
       poseRef.current = pose;
       if (!prevWasBlink && !nextIsBlink) {
-        enterTsRef.current = blendStartRef.current;
+        enterTsRef.current = typeof performance !== "undefined" ? performance.now() : 0;
       }
       wasBlinkRef.current = nextIsBlink;
       restartLoopRef.current?.();
@@ -225,29 +221,6 @@ export const ShionSprite = memo(function ShionSprite({
       if (steadyRef.current) {
         const pivotX = s * 0.5;
         const pivotY = s * 0.925;
-        const prevPose = prevPoseRef.current;
-        const prevTex = prevPose ? textureCache.get(prevPose) : undefined;
-        const isBlinkBlend =
-          BLINK_POSES.has(activePose) || (prevPose !== null && BLINK_POSES.has(prevPose));
-        const blendMs = isBlinkBlend ? 55 : 140;
-
-        if (!reducedMotion && prevPose && prevPose !== activePose && prevTex) {
-          const rawT = Math.min(1, Math.max(0, (now - blendStartRef.current) / blendMs));
-          if (rawT < 1) {
-            const eased = 1 - Math.pow(1 - rawT, 3);
-            ctx.save();
-            ctx.translate(pivotX, pivotY);
-            ctx.scale(flip, 1);
-            ctx.globalAlpha = 1 - eased;
-            ctx.drawImage(prevTex, -pivotX, -pivotY, s, s);
-            ctx.globalAlpha = eased;
-            ctx.drawImage(tex, -pivotX, -pivotY, s, s);
-            ctx.restore();
-            return true;
-          }
-        }
-
-        prevPoseRef.current = null;
         ctx.save();
         ctx.translate(pivotX, pivotY);
         ctx.scale(flip, 1);

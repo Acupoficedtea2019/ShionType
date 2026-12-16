@@ -6,7 +6,16 @@ import {
   type ShionPoseKey,
 } from "./AppIcon";
 import { BlueRibbonWave, type WaveVisualMode } from "./BlueRibbonWave";
+import { ShionOverlayAvatar } from "./ShionOverlayAvatar";
+import type { ShionRigState } from "./ShionRigCanvas";
 import { ShionSprite } from "./ShionSprite";
+
+const PRIVACY_PEEK_POSES: ReadonlySet<ShionPoseKey> = new Set([
+  "peekCover",
+  "peekGap",
+  "peekCoverClean",
+  "peekGapClean",
+]);
 
 export type OverlayVisualKind =
   | "listening"
@@ -204,9 +213,32 @@ export function OverlayBubbleView({
     );
   }
 
+  const rigState: ShionRigState = isError
+    ? "error"
+    : isSuccess
+      ? "done"
+      : kind === "polishing" || kind === "meeting_proc"
+        ? "polishing"
+        : kind === "meeting_rec"
+          ? "meeting"
+          : speakingActive
+            ? "speaking"
+            : "listening";
+
   return (
     <div className={`shion-stage kind-${kind}`}>
-      <ShionSprite pose={pose} size={84} mirror={false} steady className="shion-sprite" />
+      {PRIVACY_PEEK_POSES.has(pose) ? (
+        <ShionSprite pose={pose} size={84} mirror={false} steady className="shion-sprite" />
+      ) : (
+        <ShionOverlayAvatar
+          state={rigState}
+          speakingActive={speakingActive}
+          audioLevel={audioLevel}
+          audioLevelRef={audioLevelRef}
+          size={84}
+          className="shion-sprite"
+        />
+      )}
       <div className={`shion-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`}>
         {bubbleContent}
       </div>

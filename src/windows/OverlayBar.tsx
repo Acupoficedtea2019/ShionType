@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { ipc, listenEvent } from "../services/ipc";
-import type { ShionPoseKey } from "../components/AppIcon";
 import {
   OverlayBubbleView,
   type OverlayVisualKind,
@@ -35,7 +34,6 @@ export function OverlayBar() {
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [meeting, setMeeting] = useState<MeetingLiveState | null>(null);
   const [toast, setToast] = useState<OverlayTransientToast | null>(null);
-  const [pose, setPose] = useState<ShionPoseKey>("listen");
 
   const audioLevelRef = useRef<number>(0);
   const isSpeakingRef = useRef<boolean>(false);
@@ -43,11 +41,9 @@ export function OverlayBar() {
   const toastTimerRef = useRef<number | null>(null);
   const phaseRef = useRef<AppPhase>("idle");
   const meetingActiveRef = useRef<boolean>(false);
-  const hadSpeechRef = useRef<boolean>(false);
   const lastPartialLenRef = useRef<number>(0);
 
   const markSpeechActive = () => {
-    hadSpeechRef.current = true;
     if (!isSpeakingRef.current) {
       isSpeakingRef.current = true;
       setIsSpeaking(true);
@@ -82,7 +78,6 @@ export function OverlayBar() {
     const unlistenSnap = listenEvent("state-changed", (snap) => {
       setPhase((prevPhase) => {
         if (prevPhase !== "listening" && snap.phase === "listening") {
-          hadSpeechRef.current = false;
           lastPartialLenRef.current = 0;
         }
         return snap.phase;
@@ -208,53 +203,6 @@ export function OverlayBar() {
     }
   }, [phase, toast, isMeetingRecording, isMeetingProcessing]);
 
-  const hasDraftText = partialText.trim().length > 0;
-
-  // Calm stage-driven Shion pose choreography (cross-faded at native refresh rate, zero PPT flickbook).
-  useEffect(() => {
-    if (toast?.kind === "inserted_ok" || toast?.kind === "copied_to_clipboard") {
-      setPose("success");
-      return;
-    }
-    if (toast?.kind === "error") {
-      setPose("confused");
-      return;
-    }
-    if (toast?.kind === "preview") {
-      setPose("listen");
-      return;
-    }
-    if (phase === "polishing" || isMeetingProcessing) {
-      setPose("think");
-      const vibeTimer = window.setTimeout(() => setPose("vibeCode"), 2400);
-      return () => window.clearTimeout(vibeTimer);
-    }
-    if (phase === "listening" || (isMeetingRecording && !isMeetingPaused)) {
-      if (isSpeaking) {
-        const seq: ShionPoseKey[] = ["writeA", "writeB", "writeC"];
-        let tick = 0;
-        setPose(seq[0]);
-        const writeInterval = window.setInterval(() => {
-          tick = (tick + 1) % seq.length;
-          setPose(seq[tick]);
-        }, 1800);
-        return () => window.clearInterval(writeInterval);
-      }
-      const restPose: ShionPoseKey =
-        hadSpeechRef.current || hasDraftText ? "pause" : "listen";
-      setPose(restPose);
-      let blinkTimeout: number | null = null;
-      const blinkInterval = window.setInterval(() => {
-        setPose("blink");
-        blinkTimeout = window.setTimeout(() => setPose(restPose), 140);
-      }, 4500);
-      return () => {
-        if (blinkTimeout !== null) window.clearTimeout(blinkTimeout);
-        window.clearInterval(blinkInterval);
-      };
-    }
-  }, [phase, isMeetingRecording, isMeetingPaused, isMeetingProcessing, isSpeaking, hasDraftText, toast]);
-
   const activeLang = resolveUiLanguage(uiLangPref, systemLang);
   const ot = getMessages(activeLang).overlay;
   const isIdleHidden = phase === "idle" && !toast && !isMeetingRecording && !isMeetingProcessing;
@@ -328,7 +276,7 @@ export function OverlayBar() {
     <div className="orb-stage">
       <OverlayBubbleView
         overlayStyle={overlayStyle}
-        pose={pose}
+        pose="writeA"
         kind={kind}
         text={displayText}
         badgeText={badgeText}
