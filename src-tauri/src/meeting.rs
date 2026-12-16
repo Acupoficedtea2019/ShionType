@@ -21,7 +21,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const VAD_WINDOW_SAMPLES: usize = 512;
 
@@ -74,10 +74,16 @@ fn spawn_wav_capture(
         Arc::new(Mutex::new((None, false)));
     let poll_state: Arc<Mutex<(Instant, u64)>> =
         Arc::new(Mutex::new((Instant::now(), u64::MAX)));
+    let poll_interval = if app.is_some() {
+        Duration::from_millis(20)
+    } else {
+        Duration::from_millis(120)
+    };
+    let mut main_tick: u32 = 0;
 
     let capture = AudioCapture::spawn(
         source,
-        Duration::from_millis(120),
+        poll_interval,
         Duration::from_secs(4),
         move |mono_16k| {
             let is_paused = paused_for_samples.load(Ordering::Relaxed);
@@ -147,7 +153,16 @@ fn spawn_wav_capture(
                 } else {
                     active_elapsed_ms.load(Ordering::Relaxed)
                 };
-                let _ = app_handle.emit("audio-level", if is_paused { 0.0_f32 } else { level });
+                let out_level = if is_paused { 0.0_f32 } else { level };
+                let _ = app_handle.emit_to("overlay", "audio-level", out_level);
+                main_tick = main_tick.wrapping_add(1);
+                if main_tick % 4 == 0
+                    && app_handle
+                        .get_webview_window("main")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
+                {
+                    let _ = app_handle.emit_to("main", "audio-level", out_level);
+                }
                 let elapsed = total_ms / 1000;
                 if elapsed != st.1 {
                     st.1 = elapsed;

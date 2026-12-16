@@ -1,179 +1,325 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type MutableRefObject } from "react";
+
+export type WaveVisualMode = "listening" | "speaking" | "polishing" | "meeting";
 
 interface BlueRibbonWaveProps {
   speakingActive: boolean;
-  audioLevel: number;
+  audioLevel?: number;
+  audioLevelRef?: MutableRefObject<number>;
   variant?: "blue" | "meeting";
+  mode?: WaveVisualMode;
   width?: number;
   height?: number;
 }
 
 const TAU = Math.PI * 2;
+const N_STRANDS = 12;
+const STEPS = 48;
+
 const clamp = (v: number, lo = 0, hi = 1) => (v < lo ? lo : v > hi ? hi : v);
-const smooth = (a: number, b: number, t: number) => {
-  const u = clamp((t - a) / (b - a));
-  return u * u * (3 - 2 * u);
-};
+const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+const expLerp = (cur: number, dst: number, speed: number, dtSec: number) =>
+  cur + (dst - cur) * (1 - Math.exp(-speed * dtSec));
 
 /**
- * High-FPS 2D canvas multi-strand twisted silk wave inspired by «诗音 · 浅蓝弦波 · V2».
- * Increases displacement amplitude and frequency modulation for crisp live speech feedback.
+ * Native-refresh-rate 2D canvas multi-strand twisted silk wave (60-240Hz VSync).
+ * Uses second-order spring physics, zero-allocation typed geometry tables,
+ * zero shadowBlur compositing, and smooth continuous cross-state morphing.
  */
 export function BlueRibbonWave({
   speakingActive,
-  audioLevel,
+  audioLevel = 0,
+  audioLevelRef,
   variant = "blue",
-  width = 96,
-  height = 30,
+  mode,
+  width = 94,
+  height = 34,
 }: BlueRibbonWaveProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const levelRef = useRef<number>(audioLevel);
+  const externalLevelRef = useRef<MutableRefObject<number> | undefined>(audioLevelRef);
   const speakingRef = useRef<boolean>(speakingActive);
   const variantRef = useRef<"blue" | "meeting">(variant);
+  const modeRef = useRef<WaveVisualMode | undefined>(mode);
 
   levelRef.current = audioLevel;
+  externalLevelRef.current = audioLevelRef;
   speakingRef.current = speakingActive;
   variantRef.current = variant;
+  modeRef.current = mode;
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || typeof window === "undefined") return;
-    const ctx = canvas.getContext("2d");
+    const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return;
 
     const dpr = Math.min(2.5, Math.max(1, window.devicePixelRatio || 1));
     canvas.width = Math.round(width * dpr);
     canvas.height = Math.round(height * dpr);
 
-    const drawFrame = (clockSec: number, smoothedLvl: number) => {
-      const w = canvas.width;
-      const h = canvas.height;
-      const isMeeting = variantRef.current === "meeting";
-      const speaking = speakingRef.current;
+    // Precompute geometry lookup tables once to eliminate hot-loop allocations.
+    const count = STEPS + 1;
+    const xNormTbl = new Float32Array(count);
+    const pxTbl = new Float32Array(count);
+    const zTbl = new Float32Array(count);
+    const envTbl = new Float32Array(count);
+    const centerTbl = new Float32Array(count);
+    const edgeTbl = new Float32Array(count);
+    const reachTbl = new Float32Array(count);
+    const s1Tbl = new Float32Array(count);
+    const c1Tbl = new Float32Array(count);
+    const coreYs = new Float32Array(count);
 
+    const w = canvas.width;
+    const h = canvas.height;
+    for (let i = 0; i <= STEPS; i += 1) {
+      const xNorm = i / STEPS;
+      const z = Math.sin(Math.PI * xNorm);
+      xNormTbl[i] = xNorm;
+      pxTbl[i] = xNorm * w;
+      zTbl[i] = z;
+      envTbl[i] = Math.pow(z, 1.35);
+      centerTbl[i] = Math.pow(z, 2.2);
+      edgeTbl[i] = Math.pow(z, 1.15);
+      reachTbl[i] = Math.sqrt(Math.pow(2 * xNorm - 1, 2) + 0.012) - 0.10954;
+      s1Tbl[i] = Math.sin(TAU * 2.25 * (xNorm - 0.21));
+      c1Tbl[i] = Math.cos(TAU * 2.25 * (xNorm - 0.21));
+    }
+
+    // Per-strand constants.
+    const qTbl = new Float32Array(N_STRANDS);
+    const pTbl = new Float32Array(N_STRANDS);
+    const nearTbl = new Float32Array(N_STRANDS);
+    for (let k = 0; k < N_STRANDS; k += 1) {
+      const q = k / (N_STRANDS - 1);
+      qTbl[k] = q;
+      pTbl[k] = -Math.cos(Math.PI * q) * 0.36 + (q * 2 - 1) * 0.64;
+      nearTbl[k] = q * q * q;
+    }
+
+    const minY = 2 * dpr;
+    const maxY = h - 2 * dpr;
+    const cy = h * 0.5;
+    const coreLw = 2.8 * dpr;
+    const haloLw = 4.2 * dpr;
+    const mainLw = 1.65 * dpr;
+    const hemLw = 1.08 * dpr;
+    const midLw = 0.84 * dpr;
+
+    ctx.shadowBlur = 0;
+
+    const drawFrame = (
+      clockSec: number,
+      springLvl: number,
+      speakMix: number,
+      polishMix: number,
+      meetingMix: number,
+    ) => {
       ctx.clearRect(0, 0, w, h);
-      ctx.save();
-      ctx.globalCompositeOperation = "lighter";
+      ctx.globalCompositeOperation = "source-over";
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.shadowBlur = 0;
 
-      const nStrands = 11;
-      const steps = 42;
-      const cy = h * 0.5;
-      // Generous open & vigorous displacement amplitude, amplified when speaking.
-      const open = speaking ? 0.36 + 0.64 * smoothedLvl : 0.16 + 0.42 * smoothedLvl;
-      const spread = h * 0.44 * open;
+      const polishPulse = 0.34 + 0.09 * Math.sin(clockSec * 2.6);
+      const voiceOpen = lerp(0.18 + 0.44 * springLvl, 0.38 + 0.62 * springLvl, speakMix);
+      const open = clamp(lerp(voiceOpen, polishPulse, polishMix), 0.14, 1.0);
+      const spread = h * 0.32 * open;
 
-      // Higher frequency phase drive than static V2 demo for vivid voice agility.
-      const rate = speaking ? 1.0 : 0.45;
-      const th = clockSec * 1.48 * rate;
+      // Smoothly modulate travel speed across calm standby, energetic voice, and flowing polish.
+      const voiceSpeed = lerp(0.48, 1.04, speakMix);
+      const phaseRate = lerp(voiceSpeed, 0.72, polishMix);
+      const th = clockSec * 1.48 * phaseRate;
       const t2 = 2.0 * th;
       const cp = Math.cos(t2);
       const sp = Math.sin(t2);
-      const yaw = 0.32 * Math.sin(th) + 0.38 * Math.sin(2.0 * th) + 0.11 * Math.sin(3.0 * th);
+      const yaw =
+        0.32 * Math.sin(th) +
+        0.38 * Math.sin(2.0 * th) +
+        0.11 * Math.sin(3.0 * th) +
+        polishMix * 0.14 * Math.sin(clockSec * 1.9);
 
-      for (let k = 0; k < nStrands; k += 1) {
-        const q = k / (nStrands - 1);
-        const p = -Math.cos(Math.PI * q) * 0.36 + (q * 2 - 1) * 0.64;
-        const near = q * q * q;
-        const main = k === nStrands - 1;
-        const hem = k === 0 || k === nStrands - 1;
+      // Compute & draw continuous soft ribbon spine core.
+      ctx.beginPath();
+      for (let i = 0; i <= STEPS; i += 1) {
+        const xNorm = xNormTbl[i];
+        const env = envTbl[i];
+        const travel = s1Tbl[i] * cp - c1Tbl[i] * sp;
+        const current = Math.sin(TAU * (xNorm * 3.1 - 0.72) - 3.6 * th);
+        const pos =
+          centerTbl[i] * (0.58 * travel + 0.045 * current + 0.03 * Math.cos(th)) +
+          0.075 * edgeTbl[i] * Math.sin(TAU * 2.6 * xNorm - t2);
+        const py = Math.max(minY, Math.min(maxY, cy - spread * pos * env));
+        coreYs[i] = pos;
+        if (i === 0) ctx.moveTo(pxTbl[i], py);
+        else ctx.lineTo(pxTbl[i], py);
+      }
+      const coreR = Math.round(lerp(37, 235, meetingMix));
+      const coreG = Math.round(lerp(132, 68, meetingMix));
+      const coreB = Math.round(lerp(238, 98, meetingMix));
+      ctx.strokeStyle = `rgba(${coreR}, ${coreG}, ${coreB}, ${(0.18 + 0.05 * polishMix).toFixed(3)})`;
+      ctx.lineWidth = coreLw;
+      ctx.stroke();
+
+      for (let k = 0; k < N_STRANDS; k += 1) {
+        const q = qTbl[k];
+        const p = pTbl[k];
+        const near = nearTbl[k];
+        const oneMinusP2 = 1 - p * p;
+        const main = k === N_STRANDS - 1;
+        const hem = k === 0 || k === N_STRANDS - 1;
 
         ctx.beginPath();
-        for (let i = 0; i <= steps; i += 1) {
-          const xNorm = i / steps;
-          const z = Math.sin(Math.PI * xNorm);
-          const center = Math.pow(z, 2.2);
-          const edge = Math.pow(z, 1.15);
-          const fade = Math.pow(smooth(0, 0.04, Math.min(xNorm, 1 - xNorm)), 0.7);
-          const reach = Math.sqrt(Math.pow(2 * xNorm - 1, 2) + 0.012) - 0.10954;
-
-          const s1 = Math.sin(TAU * 2.25 * (xNorm - 0.21));
-          const c1 = Math.cos(TAU * 2.25 * (xNorm - 0.21));
-          const travel = s1 * cp - c1 * sp;
-          const current = Math.sin(TAU * (xNorm * 3.1 - 0.72) - 3.6 * th);
-          const pos =
-            center * (0.58 * travel + 0.045 * current + 0.03 * Math.cos(th)) +
-            0.075 * edge * Math.sin(TAU * 2.6 * xNorm - t2);
-          const twist = TAU * 0.92 * (xNorm - 0.5) - yaw + 0.085 * Math.sin(TAU * xNorm * 2.1 - t2);
+        for (let i = 0; i <= STEPS; i += 1) {
+          const xNorm = xNormTbl[i];
+          const z = zTbl[i];
+          const env = envTbl[i];
+          const reach = reachTbl[i];
+          const twist =
+            TAU * 0.92 * (xNorm - 0.5) - yaw + 0.085 * Math.sin(TAU * xNorm * 2.1 - t2);
           const breadth =
-            edge *
+            edgeTbl[i] *
             (0.52 * Math.cos(twist) + 0.055 * Math.sin(3.2 * TAU * xNorm - 3.4 * th + 0.9)) *
             (1 + 0.72 * reach * reach);
-          const curve = 0.08 * z * Math.sin(twist + 0.24) * (0.75 + 0.25 * Math.cos(t2 + TAU * xNorm));
+          const curve =
+            0.08 * z * Math.sin(twist + 0.24) * (0.75 + 0.25 * Math.cos(t2 + TAU * xNorm));
           const wave =
             p * breadth +
-            (1 - p * p) * curve +
-            0.068 * z * (1 - p * p) * Math.sin(2.5 * TAU * xNorm + 2.4 * p - 3.2 * th);
+            oneMinusP2 * curve +
+            0.068 * z * oneMinusP2 * Math.sin(2.5 * TAU * xNorm + 2.4 * p - 3.2 * th);
 
-          const px = xNorm * w;
-          const py = cy - spread * (pos + wave) * (0.35 + 0.65 * fade);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+          const py = Math.max(minY, Math.min(maxY, cy - spread * (coreYs[i] + wave) * env));
+          if (i === 0) ctx.moveTo(pxTbl[i], py);
+          else ctx.lineTo(pxTbl[i], py);
         }
 
-        const shimmer = 0.5 + 0.5 * Math.cos(t2 * 1.4 - q * 2.1);
-        const alpha = (main ? 0.78 + 0.2 * shimmer : hem ? 0.42 : 0.18 + 0.22 * q) * (0.62 + 0.38 * open);
+        const shimmer = 0.5 + 0.5 * Math.cos(t2 * 1.4 - q * 2.1 + polishMix * clockSec * 1.2);
+        const alpha =
+          (main ? 0.88 + 0.1 * shimmer : hem ? 0.46 : 0.19 + 0.25 * q) * (0.68 + 0.32 * open);
 
-        let r: number;
-        let g: number;
-        let b: number;
-        if (isMeeting) {
-          r = Math.round(Math.min(255, 225 + 30 * q + (main ? 25 : 0)));
-          g = Math.round(Math.min(255, 72 + 78 * q + 35 * near + (main ? 45 * shimmer : 0)));
-          b = Math.round(Math.min(255, 110 + 70 * q + 40 * near + (main ? 40 : 0)));
-        } else {
-          r = Math.round(Math.min(255, 62 + 52 * q + 48 * near + (main ? 52 * shimmer * shimmer : 0)));
-          g = Math.round(Math.min(255, 158 + 56 * q + 26 * near + (main ? 36 : 0)));
-          b = Math.round(Math.min(255, 240 + 15 * q + (main ? 15 : 0)));
-        }
+        const blueR = Math.min(255, 24 + 54 * (1 - q) + (main ? 12 * shimmer : 0));
+        const blueG = Math.min(255, 112 + 72 * (1 - q) + 18 * near);
+        const blueB = Math.min(255, 232 + 23 * q);
 
-        ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
-        ctx.lineWidth = (main ? 1.55 : hem ? 1.05 : 0.78) * dpr;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
+        const meetR = Math.min(255, 218 + 30 * q);
+        const meetG = Math.min(255, 48 + 64 * (1 - q) + 18 * near);
+        const meetB = Math.min(255, 82 + 52 * (1 - q));
+
+        const r = Math.round(lerp(blueR, meetR, meetingMix));
+        const g = Math.round(lerp(blueG, meetG, meetingMix));
+        const b = Math.round(lerp(blueB, meetB, meetingMix));
+
         if (main) {
-          ctx.shadowColor = isMeeting
-            ? "rgba(251, 113, 133, 0.72)"
-            : "rgba(96, 198, 255, 0.85)";
-          ctx.shadowBlur = 5.5 * dpr;
+          // Pure-GPU soft glow halo stroke instead of expensive 2D shadowBlur.
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, 0.16)`;
+          ctx.lineWidth = haloLw;
+          ctx.stroke();
+
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${Math.min(0.96, alpha).toFixed(3)})`;
+          ctx.lineWidth = mainLw;
+          ctx.stroke();
         } else {
-          ctx.shadowBlur = 0;
+          ctx.strokeStyle = `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+          ctx.lineWidth = hem ? hemLw : midLw;
+          ctx.stroke();
         }
-        ctx.stroke();
       }
-      ctx.restore();
     };
 
     const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     if (reduced) {
-      drawFrame(0.4, speakingRef.current ? 0.65 : 0.22);
+      drawFrame(
+        0.4,
+        speakingRef.current ? 0.65 : 0.22,
+        speakingRef.current ? 1 : 0,
+        modeRef.current === "polishing" ? 1 : 0,
+        variantRef.current === "meeting" ? 1 : 0,
+      );
       return;
     }
 
     let rafId: number | null = null;
-    let smoothed = 0;
+    let levelPos = 0;
+    let levelVel = 0;
+    let speakMix = speakingRef.current ? 1 : 0;
+    let polishMix = modeRef.current === "polishing" ? 1 : 0;
+    let meetingMix = variantRef.current === "meeting" ? 1 : 0;
     let clockSec = 0;
     let lastTs = performance.now();
 
     const tick = (now: number) => {
-      const dt = clamp((now - lastTs) * 0.001, 0.001, 0.05);
+      if (document.hidden) {
+        rafId = null;
+        return;
+      }
+
+      const dt = clamp((now - lastTs) * 0.001, 0.0005, 0.05);
       lastTs = now;
       clockSec += dt;
 
-      const raw = Math.max(0, levelRef.current);
-      const perceptual = Math.min(1, Math.log1p(raw * 42) / Math.log1p(4.6));
-      const target = speakingRef.current
-        ? Math.max(0.45, Math.min(1, 0.34 + perceptual * 0.86))
-        : Math.max(0.12, perceptual * 0.68);
-      const rate = target > smoothed ? 0.44 : 0.16;
-      smoothed += (target - smoothed) * Math.min(1, rate * (dt * 60));
+      const activeMode: WaveVisualMode =
+        modeRef.current ??
+        (variantRef.current === "meeting"
+          ? "meeting"
+          : speakingRef.current
+            ? "speaking"
+            : "listening");
 
-      drawFrame(clockSec, smoothed);
+      const dstPolish = activeMode === "polishing" ? 1 : 0;
+      const dstMeeting = activeMode === "meeting" || variantRef.current === "meeting" ? 1 : 0;
+      const dstSpeak = activeMode === "speaking" || speakingRef.current ? 1 : 0;
+
+      polishMix = expLerp(polishMix, dstPolish, 6.5, dt);
+      meetingMix = expLerp(meetingMix, dstMeeting, 7.5, dt);
+      speakMix = expLerp(speakMix, dstSpeak, 9.5, dt);
+
+      const raw = Math.max(0, externalLevelRef.current ? externalLevelRef.current.current : levelRef.current);
+      const perceptual = Math.min(1, Math.log1p(raw * 46) / Math.log1p(4.8));
+      const target =
+        dstSpeak > 0.5
+          ? Math.max(0.42, Math.min(1, 0.32 + perceptual * 0.88))
+          : Math.max(0.12, perceptual * 0.72);
+
+      // Critically-damped second-order spring integrated in <=8ms substeps (60Hz-240Hz invariant).
+      const stiffness = target > levelPos ? 260 : 120;
+      const damping = target > levelPos ? 25 : 18;
+      let rem = dt;
+      while (rem > 0) {
+        const sub = rem > 0.008 ? 0.008 : rem;
+        const accel = stiffness * (target - levelPos) - damping * levelVel;
+        levelVel += accel * sub;
+        levelPos = clamp(levelPos + levelVel * sub, 0, 1.15);
+        rem -= sub;
+      }
+
+      drawFrame(clockSec, levelPos, speakMix, polishMix, meetingMix);
       rafId = window.requestAnimationFrame(tick);
     };
 
-    rafId = window.requestAnimationFrame(tick);
+    const start = () => {
+      if (rafId !== null || document.hidden) return;
+      lastTs = performance.now();
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+      } else {
+        start();
+      }
+    };
+
+    start();
+    document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [width, height]);
 

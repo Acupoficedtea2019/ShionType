@@ -44,6 +44,9 @@ body.overlay-mode #root {
   color-scheme: normal;
   background: transparent !important;
   background-color: transparent !important;
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
   overflow: hidden;
   user-select: none;
 }
@@ -2856,7 +2859,7 @@ body.overlay-mode #root {
     #f6faff;
 }
 
-/* ===== Overlay Window: Shion & Midnight Sapphire Ribbon Wave Capsule ===== */
+/* ===== Overlay Window: Shion & Translucent White Ribbon Wave Capsule ===== */
 .orb-stage {
   width: 100%;
   height: 100%;
@@ -2878,7 +2881,7 @@ body.overlay-mode #root {
   width: 84px;
   height: 84px;
   flex-shrink: 0;
-  filter: drop-shadow(0 5px 12px rgba(5, 10, 22, 0.34));
+  filter: drop-shadow(0 2px 5px rgba(15, 23, 42, 0.12));
   user-select: none;
 }
 
@@ -2889,11 +2892,11 @@ body.overlay-mode #root {
   max-width: 326px;
   padding: 0 13px 0 10px;
   border-radius: 16px;
-  background: linear-gradient(180deg, rgba(10, 18, 32, 0.94), rgba(6, 11, 20, 0.97));
-  border: 1.25px solid rgba(116, 187, 239, 0.34);
+  background: rgba(255, 255, 255, 0.93);
+  border: 1px solid rgba(15, 23, 42, 0.08);
   box-shadow:
-    0 10px 28px rgba(4, 9, 18, 0.45),
-    inset 0 1px 0 rgba(190, 228, 255, 0.14);
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.04);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -2901,47 +2904,60 @@ body.overlay-mode #root {
 }
 
 .shion-bubble.speaking {
-  border-color: rgba(87, 183, 254, 0.65);
+  border-color: rgba(15, 23, 42, 0.11);
   box-shadow:
-    0 10px 30px rgba(15, 76, 148, 0.42),
-    0 0 0 2.5px rgba(82, 189, 255, 0.16),
-    inset 0 1px 0 rgba(210, 236, 255, 0.22);
+    0 5px 16px rgba(15, 23, 42, 0.10),
+    0 1px 3px rgba(15, 23, 42, 0.05);
 }
 
 .shion-bubble.kind-meeting_rec.speaking {
-  border-color: rgba(251, 113, 133, 0.68);
+  border-color: rgba(239, 68, 68, 0.28);
   box-shadow:
-    0 10px 28px rgba(185, 28, 28, 0.38),
-    0 0 0 2.5px rgba(244, 63, 94, 0.18);
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .shion-bubble::before {
   content: "";
   position: absolute;
-  left: -6px;
+  left: -5px;
   top: 50%;
   width: 10px;
   height: 10px;
-  background: #08101c;
-  border-left: 1.25px solid rgba(116, 187, 239, 0.34);
-  border-bottom: 1.25px solid rgba(116, 187, 239, 0.34);
+  background: rgba(255, 255, 255, 0.93);
+  border-left: 1px solid rgba(15, 23, 42, 0.08);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.08);
   transform: translateY(-50%) rotate(45deg);
   border-bottom-left-radius: 2px;
+  clip-path: polygon(0 0, 0 100%, 100% 100%);
+}
+
+.shion-bubble.speaking::before {
+  border-left-color: rgba(15, 23, 42, 0.11);
+  border-bottom-color: rgba(15, 23, 42, 0.11);
 }
 
 .shion-bubble.kind-meeting_rec {
-  border-color: rgba(248, 113, 113, 0.56);
-  box-shadow: 0 10px 24px rgba(153, 27, 27, 0.32);
+  border-color: rgba(239, 68, 68, 0.28);
+  box-shadow:
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .shion-bubble.kind-meeting_rec::before {
-  border-left-color: rgba(248, 113, 113, 0.56);
-  border-bottom-color: rgba(248, 113, 113, 0.56);
+  border-left-color: rgba(239, 68, 68, 0.28);
+  border-bottom-color: rgba(239, 68, 68, 0.28);
 }
 
 .shion-bubble.kind-error {
-  border-color: rgba(248, 113, 113, 0.55);
-  background: linear-gradient(180deg, rgba(36, 13, 20, 0.95), rgba(22, 8, 13, 0.97));
+  border-color: rgba(229, 72, 77, 0.28);
+  background: rgba(255, 248, 248, 0.95);
+}
+
+.shion-bubble.kind-error::before {
+  background: rgba(255, 248, 248, 0.95);
+  border-left-color: rgba(229, 72, 77, 0.28);
+  border-bottom-color: rgba(229, 72, 77, 0.28);
 }
 
 .minimal-bubble {
@@ -2950,11 +2966,11 @@ body.overlay-mode #root {
   max-width: 396px;
   padding: 0 14px 0 11px;
   border-radius: 999px;
-  background: linear-gradient(180deg, rgba(10, 18, 32, 0.94), rgba(6, 11, 20, 0.97));
-  border: 1.25px solid rgba(116, 187, 239, 0.36);
+  background: rgba(255, 255, 255, 0.93);
+  border: 1px solid rgba(15, 23, 42, 0.08);
   box-shadow:
-    0 10px 28px rgba(4, 9, 18, 0.45),
-    inset 0 1px 0 rgba(190, 228, 255, 0.14);
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.04);
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -2963,41 +2979,41 @@ body.overlay-mode #root {
 }
 
 .minimal-bubble.speaking {
-  border-color: rgba(87, 183, 254, 0.65);
+  border-color: rgba(15, 23, 42, 0.11);
   box-shadow:
-    0 10px 30px rgba(15, 76, 148, 0.42),
-    0 0 0 2.5px rgba(82, 189, 255, 0.16),
-    inset 0 1px 0 rgba(210, 236, 255, 0.22);
+    0 5px 16px rgba(15, 23, 42, 0.10),
+    0 1px 3px rgba(15, 23, 42, 0.05);
 }
 
 .minimal-bubble.kind-meeting_rec.speaking {
-  border-color: rgba(251, 113, 133, 0.68);
+  border-color: rgba(239, 68, 68, 0.28);
   box-shadow:
-    0 10px 28px rgba(185, 28, 28, 0.38),
-    0 0 0 2.5px rgba(244, 63, 94, 0.18);
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
 .minimal-bubble.kind-meeting_rec {
-  border-color: rgba(248, 113, 113, 0.56);
+  border-color: rgba(239, 68, 68, 0.28);
 }
 
 .minimal-bubble.kind-error {
-  border-color: rgba(248, 113, 113, 0.55);
-  background: linear-gradient(180deg, rgba(36, 13, 20, 0.95), rgba(22, 8, 13, 0.97));
+  border-color: rgba(229, 72, 77, 0.28);
+  background: rgba(255, 248, 248, 0.95);
 }
 
 .minimal-emblem {
   width: 20px;
   height: 20px;
   flex-shrink: 0;
-  filter: drop-shadow(0 0 6px rgba(116, 187, 239, 0.42));
+  filter: drop-shadow(0 1px 2px rgba(37, 99, 235, 0.16));
 }
 
 .shion-ribbon-canvas {
   display: block;
   flex-shrink: 0;
-  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
-  mask-image: linear-gradient(90deg, transparent 0%, #000 10%, #000 90%, transparent 100%);
+  transform: translateZ(0);
+  -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 7%, #000 93%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0%, #000 7%, #000 93%, transparent 100%);
 }
 
 .shion-dots {
@@ -3012,8 +3028,8 @@ body.overlay-mode #root {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #74bbef;
-  box-shadow: 0 0 6px rgba(116, 187, 239, 0.55);
+  background: #2563eb;
+  box-shadow: 0 0 4px rgba(37, 99, 235, 0.22);
   animation: shion-dot-bounce 0.95s ease-in-out infinite;
 }
 
@@ -3054,11 +3070,17 @@ body.overlay-mode #root {
   font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
-  background: rgba(82, 189, 255, 0.16);
-  border: 1px solid rgba(116, 187, 239, 0.25);
-  color: #9bd7ff;
+  background: rgba(37, 99, 235, 0.08);
+  border: 1px solid rgba(37, 99, 235, 0.16);
+  color: #1d4ed8;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.kind-meeting_rec .bubble-meta-pill {
+  background: rgba(239, 68, 68, 0.09);
+  border-color: rgba(239, 68, 68, 0.2);
+  color: #dc2626;
 }
 
 .shion-stream-viewport {
@@ -3071,7 +3093,7 @@ body.overlay-mode #root {
   font-size: 13px;
   font-weight: 500;
   letter-spacing: 0.01em;
-  color: #edf5ff;
+  color: #1e293b;
   white-space: nowrap;
 }
 
@@ -3091,37 +3113,36 @@ body.overlay-mode #root {
 }
 
 .shion-stream-stable {
-  color: rgba(237, 245, 255, 0.94);
+  color: #1e293b;
 }
 
 .shion-stream-fresh {
-  display: inline;
-  color: #ffffff;
-  text-shadow: 0 0 8px rgba(130, 206, 255, 0.35);
-  animation: shion-token-fade 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  display: inline-block;
+  color: #0f172a;
+  text-shadow: none;
+  will-change: opacity, transform;
+  animation: shion-token-fade 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 @keyframes shion-token-fade {
   0% {
     opacity: 0.14;
-    filter: blur(1.4px);
-    transform: translateY(2px);
+    transform: translate3d(0, 2px, 0);
   }
   100% {
     opacity: 1;
-    filter: blur(0);
-    transform: translateY(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 .shion-stream-viewport.strong .shion-stream-stable,
 .shion-stream-viewport.strong .shion-stream-fresh {
-  color: #9ddaff;
+  color: #1d4ed8;
 }
 
 .shion-stream-viewport.err .shion-stream-stable,
 .shion-stream-viewport.err .shion-stream-fresh {
-  color: #fca5a5;
+  color: #dc2626;
 }
 
 .wx-logs-search-row {

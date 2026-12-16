@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import type { OverlayStyle } from "../types";
 import {
   AppIcon,
   TRAY_MARK_SVG,
   type ShionPoseKey,
 } from "./AppIcon";
-import { BlueRibbonWave } from "./BlueRibbonWave";
+import { BlueRibbonWave, type WaveVisualMode } from "./BlueRibbonWave";
 import { ShionSprite } from "./ShionSprite";
 
 export type OverlayVisualKind =
@@ -25,7 +25,8 @@ interface OverlayBubbleViewProps {
   text: string;
   badgeText?: string;
   speakingActive: boolean;
-  audioLevel: number;
+  audioLevel?: number;
+  audioLevelRef?: MutableRefObject<number>;
 }
 
 interface TextChunk {
@@ -142,10 +143,23 @@ export function OverlayBubbleView({
   text,
   badgeText,
   speakingActive,
-  audioLevel,
+  audioLevel = 0,
+  audioLevelRef,
 }: OverlayBubbleViewProps) {
-  const showWave = kind === "listening" || kind === "recording" || kind === "meeting_rec";
-  const showSpinner = kind === "polishing" || kind === "meeting_proc";
+  const showWave =
+    kind === "listening" ||
+    kind === "recording" ||
+    kind === "polishing" ||
+    kind === "meeting_rec" ||
+    kind === "meeting_proc";
+  const waveMode: WaveVisualMode =
+    kind === "polishing" || kind === "meeting_proc"
+      ? "polishing"
+      : kind === "meeting_rec"
+        ? "meeting"
+        : speakingActive
+          ? "speaking"
+          : "listening";
   const isSuccess = kind === "done" || kind === "copied";
   const isError = kind === "error";
   const toneClass = isError ? "err" : isSuccess ? "strong" : "";
@@ -166,20 +180,15 @@ export function OverlayBubbleView({
           <AppIcon name="alert" size={13} />
         </span>
       )}
-      {showSpinner && (
-        <span className="shion-dots" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-      )}
       {showWave && (
         <BlueRibbonWave
           speakingActive={speakingActive}
           audioLevel={audioLevel}
+          audioLevelRef={audioLevelRef}
           variant={kind === "meeting_rec" ? "meeting" : "blue"}
-          width={86}
-          height={28}
+          mode={waveMode}
+          width={94}
+          height={34}
         />
       )}
       {badgeText && <span className="bubble-meta-pill">{badgeText}</span>}
@@ -197,7 +206,7 @@ export function OverlayBubbleView({
 
   return (
     <div className={`shion-stage kind-${kind}`}>
-      <ShionSprite pose={pose} size={84} mirror={false} className="shion-sprite" />
+      <ShionSprite pose={pose} size={84} mirror={false} steady className="shion-sprite" />
       <div className={`shion-bubble kind-${kind} ${speakingActive ? "speaking" : ""}`}>
         {bubbleContent}
       </div>

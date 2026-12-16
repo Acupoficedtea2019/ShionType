@@ -18,8 +18,6 @@ import type {
 
 const SPEECH_RMS_THRESHOLD = 0.008;
 const SILENCE_HANGOVER_MS = 650;
-const LONG_SPEECH_MS = 2500;
-const LONG_SPEECH_CHARS = 18;
 
 function formatMeetingClock(totalSec: number): string {
   const m = String(Math.floor(totalSec / 60)).padStart(2, "0");
@@ -35,34 +33,30 @@ export function OverlayBar() {
   const [uiLangPref, setUiLangPref] = useState<UiLanguage>("auto");
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
-  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [meeting, setMeeting] = useState<MeetingLiveState | null>(null);
   const [toast, setToast] = useState<OverlayTransientToast | null>(null);
   const [pose, setPose] = useState<ShionPoseKey>("listen");
 
+  const audioLevelRef = useRef<number>(0);
+  const isSpeakingRef = useRef<boolean>(false);
   const silenceTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const phaseRef = useRef<AppPhase>("idle");
   const meetingActiveRef = useRef<boolean>(false);
   const hadSpeechRef = useRef<boolean>(false);
-  const speechStartMsRef = useRef<number>(0);
-  const wasLongRef = useRef<boolean>(false);
   const lastPartialLenRef = useRef<number>(0);
 
   const markSpeechActive = () => {
-    const now = Date.now();
-    if (speechStartMsRef.current === 0) {
-      speechStartMsRef.current = now;
-    }
-    if (now - speechStartMsRef.current >= LONG_SPEECH_MS) {
-      wasLongRef.current = true;
-    }
     hadSpeechRef.current = true;
-    setIsSpeaking(true);
+    if (!isSpeakingRef.current) {
+      isSpeakingRef.current = true;
+      setIsSpeaking(true);
+    }
     if (silenceTimerRef.current !== null) {
       window.clearTimeout(silenceTimerRef.current);
     }
     silenceTimerRef.current = window.setTimeout(() => {
+      isSpeakingRef.current = false;
       setIsSpeaking(false);
       silenceTimerRef.current = null;
     }, SILENCE_HANGOVER_MS);
@@ -89,8 +83,6 @@ export function OverlayBar() {
       setPhase((prevPhase) => {
         if (prevPhase !== "listening" && snap.phase === "listening") {
           hadSpeechRef.current = false;
-          speechStartMsRef.current = 0;
-          wasLongRef.current = false;
           lastPartialLenRef.current = 0;
         }
         return snap.phase;
@@ -100,9 +92,6 @@ export function OverlayBar() {
       const trimmedLen = snap.partial_text.trim().length;
       if (snap.phase === "listening" && trimmedLen > lastPartialLenRef.current) {
         lastPartialLenRef.current = trimmedLen;
-        if (trimmedLen >= LONG_SPEECH_CHARS) {
-          wasLongRef.current = true;
-        }
         markSpeechActive();
       } else {
         lastPartialLenRef.current = trimmedLen;
@@ -121,9 +110,13 @@ export function OverlayBar() {
           return snap.meeting;
         });
       }
-      if (snap.phase !== "listening") {
-        setIsSpeaking(false);
-        setAudioLevel(0);
+      const meetingRec = snap.meeting?.status === "recording";
+      if (snap.phase !== "listening" && !meetingRec) {
+        audioLevelRef.current = 0;
+        if (isSpeakingRef.current) {
+          isSpeakingRef.current = false;
+          setIsSpeaking(false);
+        }
       }
       if (snap.phase === "listening" || snap.phase === "polishing") {
         setToast(null);
@@ -174,7 +167,7 @@ export function OverlayBar() {
     });
 
     const unlistenLevel = listenEvent("audio-level", (level) => {
-      setAudioLevel(level);
+      audioLevelRef.current = level;
       if (level > SPEECH_RMS_THRESHOLD) {
         markSpeechActive();
       }
@@ -215,24 +208,11 @@ export function OverlayBar() {
     }
   }, [phase, toast, isMeetingRecording, isMeetingProcessing]);
 
-  const isLongSession =
-    isMeetingRecording ||
-    wasLongRef.current ||
-    partialText.trim().length >= LONG_SPEECH_CHARS ||
-    (speechStartMsRef.current > 0 && Date.now() - speechStartMsRef.current >= LONG_SPEECH_MS);
-
   const hasDraftText = partialText.trim().length > 0;
-  const isLongRef = useRef<boolean>(false);
-  isLongRef.current = isLongSession;
 
-  // Calm adaptive Shion pose choreography (runs zero timers when idle).
+  // Calm stage-driven Shion pose choreography (cross-faded at native refresh rate, zero PPT flickbook).
   useEffect(() => {
     if (toast?.kind === "inserted_ok" || toast?.kind === "copied_to_clipboard") {
-      if (isLongRef.current) {
-        setPose("catch");
-        const tId = window.setTimeout(() => setPose("success"), 260);
-        return () => window.clearTimeout(tId);
-      }
       setPose("success");
       return;
     }
@@ -245,83 +225,35 @@ export function OverlayBar() {
       return;
     }
     if (phase === "polishing" || isMeetingProcessing) {
-      let stepTimer: number | null = null;
-      let cycleTimer: number | null = null;
-      if (isLongRef.current) {
-        setPose("pickUp");
-        stepTimer = window.setTimeout(() => {
-          setPose("toss");
-          stepTimer = window.setTimeout(() => {
-            let toggle = false;
-            setPose("vibeCode");
-            cycleTimer = window.setInterval(() => {
-              toggle = !toggle;
-              setPose(toggle ? "think" : "vibeCode");
-            }, 1800);
-          }, 480);
-        }, 480);
-      } else {
-        setPose("vibeCode");
-        stepTimer = window.setTimeout(() => {
-          let toggle = true;
-          setPose("think");
-          cycleTimer = window.setInterval(() => {
-            toggle = !toggle;
-            setPose(toggle ? "think" : "vibeCode");
-          }, 1800);
-        }, 1400);
-      }
-      return () => {
-        if (stepTimer !== null) window.clearTimeout(stepTimer);
-        if (cycleTimer !== null) window.clearInterval(cycleTimer);
-      };
+      setPose("think");
+      const vibeTimer = window.setTimeout(() => setPose("vibeCode"), 2400);
+      return () => window.clearTimeout(vibeTimer);
     }
     if (phase === "listening" || (isMeetingRecording && !isMeetingPaused)) {
       if (isSpeaking) {
+        const seq: ShionPoseKey[] = ["writeA", "writeB", "writeC"];
         let tick = 0;
-        let writeInterval: number | null = null;
-        setPose("listenNod");
-        const leadTimer = window.setTimeout(() => {
-          const seq: ShionPoseKey[] = isLongRef.current
-            ? ["writeA", "writeMid", "writeB", "writeMid", "writeC", "writeFlip"]
-            : ["writeA", "writeMid", "writeB", "writeMid", "writeC"];
-          setPose(seq[0]);
-          writeInterval = window.setInterval(() => {
-            tick = (tick + 1) % seq.length;
-            setPose(seq[tick]);
-          }, 260);
-        }, 260);
-        return () => {
-          window.clearTimeout(leadTimer);
-          if (writeInterval !== null) window.clearInterval(writeInterval);
-        };
+        setPose(seq[0]);
+        const writeInterval = window.setInterval(() => {
+          tick = (tick + 1) % seq.length;
+          setPose(seq[tick]);
+        }, 1800);
+        return () => window.clearInterval(writeInterval);
       }
-      if (hadSpeechRef.current || hasDraftText) {
-        setPose("pause");
-        let blinkTimeout: number | null = null;
-        const blinkInterval = window.setInterval(() => {
-          setPose("blink");
-          blinkTimeout = window.setTimeout(() => setPose("pause"), 140);
-        }, 4500);
-        return () => {
-          if (blinkTimeout !== null) window.clearTimeout(blinkTimeout);
-          window.clearInterval(blinkInterval);
-        };
-      }
-      setPose("wake");
+      const restPose: ShionPoseKey =
+        hadSpeechRef.current || hasDraftText ? "pause" : "listen";
+      setPose(restPose);
       let blinkTimeout: number | null = null;
-      const wakeTimer = window.setTimeout(() => setPose("listen"), 260);
       const blinkInterval = window.setInterval(() => {
         setPose("blink");
-        blinkTimeout = window.setTimeout(() => setPose("listen"), 140);
+        blinkTimeout = window.setTimeout(() => setPose(restPose), 140);
       }, 4500);
       return () => {
-        window.clearTimeout(wakeTimer);
         if (blinkTimeout !== null) window.clearTimeout(blinkTimeout);
         window.clearInterval(blinkInterval);
       };
     }
-  }, [phase, isMeetingRecording, isMeetingProcessing, isSpeaking, hasDraftText, toast]);
+  }, [phase, isMeetingRecording, isMeetingPaused, isMeetingProcessing, isSpeaking, hasDraftText, toast]);
 
   const activeLang = resolveUiLanguage(uiLangPref, systemLang);
   const ot = getMessages(activeLang).overlay;
@@ -401,7 +333,7 @@ export function OverlayBar() {
         text={displayText}
         badgeText={badgeText}
         speakingActive={isSpeaking && (phase === "listening" || isMeetingRecording)}
-        audioLevel={audioLevel}
+        audioLevelRef={audioLevelRef}
       />
     </div>
   );

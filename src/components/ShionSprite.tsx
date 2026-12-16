@@ -5,6 +5,7 @@ export interface ShionSpriteProps {
   pose: ShionPoseKey;
   size?: number;
   mirror?: boolean;
+  steady?: boolean;
   className?: string;
   alt?: string;
 }
@@ -147,18 +148,23 @@ export const ShionSprite = memo(function ShionSprite({
   pose,
   size = 152,
   mirror = false,
+  steady = false,
   className = "",
   alt = "Shion",
 }: ShionSpriteProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const poseRef = useRef<ShionPoseKey>(pose);
+  const prevPoseRef = useRef<ShionPoseKey | null>(null);
+  const blendStartRef = useRef<number>(0);
   const mirrorRef = useRef<boolean>(mirror);
+  const steadyRef = useRef<boolean>(steady);
   const sizeRef = useRef<number>(size);
   const enterTsRef = useRef<number>(typeof performance !== "undefined" ? performance.now() : 0);
   const wasBlinkRef = useRef<boolean>(false);
   const restartLoopRef = useRef<(() => void) | null>(null);
 
   mirrorRef.current = mirror;
+  steadyRef.current = steady;
   sizeRef.current = size;
 
   useEffect(() => {
@@ -167,9 +173,11 @@ export const ShionSprite = memo(function ShionSprite({
     if (poseRef.current !== pose) {
       const prevWasBlink = BLINK_POSES.has(poseRef.current);
       const nextIsBlink = BLINK_POSES.has(pose);
+      prevPoseRef.current = poseRef.current;
+      blendStartRef.current = typeof performance !== "undefined" ? performance.now() : 0;
       poseRef.current = pose;
       if (!prevWasBlink && !nextIsBlink) {
-        enterTsRef.current = typeof performance !== "undefined" ? performance.now() : 0;
+        enterTsRef.current = blendStartRef.current;
       }
       wasBlinkRef.current = nextIsBlink;
       restartLoopRef.current?.();
@@ -202,25 +210,60 @@ export const ShionSprite = memo(function ShionSprite({
       return s;
     };
 
-    const drawFrame = (now: number, reducedMotion: boolean) => {
+    const drawFrame = (now: number, reducedMotion: boolean): boolean => {
       const s = syncCanvasResolution();
       ctx.clearRect(0, 0, s, s);
 
       const activePose = poseRef.current;
       const tex = textureCache.get(activePose);
-      if (!tex) return;
+      if (!tex) return true;
 
       const flip = mirrorRef.current && !SHION_POSE_NO_FLIP.has(activePose) ? -1 : 1;
       const sec = timeAccum * 0.001;
       const sinceEnter = Math.max(0, now - enterTsRef.current);
 
+      if (steadyRef.current) {
+        const pivotX = s * 0.5;
+        const pivotY = s * 0.925;
+        const prevPose = prevPoseRef.current;
+        const prevTex = prevPose ? textureCache.get(prevPose) : undefined;
+        const isBlinkBlend =
+          BLINK_POSES.has(activePose) || (prevPose !== null && BLINK_POSES.has(prevPose));
+        const blendMs = isBlinkBlend ? 55 : 140;
+
+        if (!reducedMotion && prevPose && prevPose !== activePose && prevTex) {
+          const rawT = Math.min(1, Math.max(0, (now - blendStartRef.current) / blendMs));
+          if (rawT < 1) {
+            const eased = 1 - Math.pow(1 - rawT, 3);
+            ctx.save();
+            ctx.translate(pivotX, pivotY);
+            ctx.scale(flip, 1);
+            ctx.globalAlpha = 1 - eased;
+            ctx.drawImage(prevTex, -pivotX, -pivotY, s, s);
+            ctx.globalAlpha = eased;
+            ctx.drawImage(tex, -pivotX, -pivotY, s, s);
+            ctx.restore();
+            return true;
+          }
+        }
+
+        prevPoseRef.current = null;
+        ctx.save();
+        ctx.translate(pivotX, pivotY);
+        ctx.scale(flip, 1);
+        ctx.globalAlpha = 1;
+        ctx.drawImage(tex, -pivotX, -pivotY, s, s);
+        ctx.restore();
+        return false;
+      }
+
       let sx = 1;
       let sy = 1;
       let rotRad = 0;
-      let shiftX = 0;
+      const shiftX = 0;
 
       if (!reducedMotion) {
-        // Gentle grounded breathing around shared bottom anchor (no vertical drift).
+        // Gentle grounded breathing around shared bottom anchor (no vertical/horizontal drift).
         const breath = Math.sin(sec * ((2 * Math.PI) / 4.8));
         sx = 1 - 0.0022 * breath;
         sy = 1 + 0.0052 * breath;
@@ -236,7 +279,6 @@ export const ShionSprite = memo(function ShionSprite({
         if (WRITE_POSES.has(activePose)) {
           const wave = Math.sin(sec * ((2 * Math.PI) / 1.1));
           rotRad += 0.015 * wave; // ~0.86 deg smooth pen cadence
-          shiftX += 0.85 * Math.cos(sec * ((2 * Math.PI) / 1.1));
         }
 
         if (activePose === "confused" && sinceEnter < 460) {
@@ -255,7 +297,7 @@ export const ShionSprite = memo(function ShionSprite({
       ctx.drawImage(tex, -pivotX, -pivotY, s, s);
       ctx.restore();
 
-      if (reducedMotion) return;
+      if (reducedMotion) return false;
 
       // Subtle 60fps Canvas VFX layers (calibrated to sprite scale `s`)
       if (WRITE_POSES.has(activePose)) {
@@ -322,6 +364,7 @@ export const ShionSprite = memo(function ShionSprite({
           );
         });
       }
+      return true;
     };
 
     const tick = (now: number) => {
@@ -336,9 +379,9 @@ export const ShionSprite = memo(function ShionSprite({
         timeAccum += dt;
       }
       const texReady = textureCache.has(poseRef.current);
-      drawFrame(now, reduced);
+      const needsMore = drawFrame(now, reduced);
 
-      if (reduced && texReady) {
+      if ((reduced && texReady) || (!needsMore && texReady)) {
         rafId = null;
         return;
       }
