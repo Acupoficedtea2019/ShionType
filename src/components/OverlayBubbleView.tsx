@@ -220,7 +220,9 @@ export function OverlayBubbleView({
       : kind === "polishing" || kind === "meeting_proc"
         ? "polishing"
         : kind === "meeting_rec"
-          ? "meeting"
+          ? speakingActive
+            ? "meeting"
+            : "listening"
           : speakingActive
             ? "speaking"
             : "listening";

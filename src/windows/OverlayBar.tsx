@@ -135,7 +135,7 @@ export function OverlayBar() {
             ? 1850
             : payload.kind === "error"
               ? 1650
-              : 1000;
+              : 1300;
       toastTimerRef.current = window.setTimeout(() => {
         setToast(null);
         toastTimerRef.current = null;
@@ -280,7 +280,7 @@ export function OverlayBar() {
         kind={kind}
         text={displayText}
         badgeText={badgeText}
-        speakingActive={isSpeaking && (phase === "listening" || isMeetingRecording)}
+        speakingActive={isSpeaking && (phase === "listening" || (isMeetingRecording && !isMeetingPaused))}
         audioLevelRef={audioLevelRef}
       />
     </div>
