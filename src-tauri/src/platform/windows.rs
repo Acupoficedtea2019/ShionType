@@ -26,8 +26,9 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenMutexW, OpenProcess,
-    QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_ACCESS_RIGHTS,
+    QueryFullProcessImageNameW, ResetEvent, SetEvent, TerminateProcess, WaitForSingleObject,
+    EVENT_MODIFY_STATE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    SYNCHRONIZATION_ACCESS_RIGHTS,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
@@ -1634,6 +1635,79 @@ pub fn start_hotkey_hook(
 
 static SINGLE_INSTANCE_MUTEX: OnceLock<isize> = OnceLock::new();
 
+fn normalize_win_exe_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_verbatim = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    without_verbatim.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn is_different_shion_install_path(existing: &str, current: &str) -> bool {
+    let a = normalize_win_exe_path(existing);
+    let b = normalize_win_exe_path(current);
+    let ends_exe = |p: &str| p == "shion-type.exe" || p.ends_with("\\shion-type.exe");
+    ends_exe(&a) && ends_exe(&b) && a != b
+}
+
+fn build_exe_stamp(exe: &std::path::Path) -> String {
+    let norm = normalize_win_exe_path(&exe.to_string_lossy());
+    let (size, mtime_secs) = std::fs::metadata(exe)
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), secs)
+        })
+        .unwrap_or((0, 0));
+    format!("{norm}|{size}|{mtime_secs}")
+}
+
+fn daemon_stamp_path() -> std::path::PathBuf {
+    resolve_desktop_config_dir().join("hotkey_daemon.stamp")
+}
+
+unsafe fn query_hwnd_pid_and_exe(hwnd: HWND) -> (u32, Option<String>) {
+    let mut pid: u32 = 0;
+    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return (0, None);
+    }
+    let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return (pid, None);
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(proc_h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        .is_ok();
+    let _ = CloseHandle(proc_h);
+    let exe = (ok && len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]));
+    (pid, exe)
+}
+
+unsafe fn terminate_stale_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+        return false;
+    };
+    let ok = TerminateProcess(proc_h, 0).is_ok();
+    let _ = CloseHandle(proc_h);
+    ok
+}
+
+fn signal_wake_daemon_quit() {
+    let quit_event_name = to_wide_z("Local\\ShionType_HotkeyDaemonQuit_v1");
+    unsafe {
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(quit_event_name.as_ptr())) {
+            let _ = SetEvent(ev);
+            let _ = CloseHandle(ev);
+        }
+    }
+}
+
 pub fn acquire_single_instance_or_focus_existing(focus_existing: bool) -> bool {
     let mutex_name: Vec<u16> = "Local\\ShionType_SingleInstance_v1\0"
         .encode_utf16()
@@ -1643,18 +1717,45 @@ pub fn acquire_single_instance_or_focus_existing(focus_existing: bool) -> bool {
             return true;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            let mut handed_off = false;
             if focus_existing {
                 let title: Vec<u16> = "ShionType\0".encode_utf16().collect();
                 if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
                     if !hwnd.0.is_null() {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                        let _ = BringWindowToTop(hwnd);
-                        let _ = SetForegroundWindow(hwnd);
+                        let (pid, existing_exe_opt) = query_hwnd_pid_and_exe(hwnd);
+                        let should_replace = existing_exe_opt
+                            .zip(std::env::current_exe().ok())
+                            .is_some_and(|(existing_exe, cur_exe)| {
+                                is_different_shion_install_path(
+                                    &existing_exe,
+                                    &cur_exe.to_string_lossy(),
+                                )
+                            });
+                        if should_replace && terminate_stale_pid(pid) {
+                            signal_wake_daemon_quit();
+                            handed_off = true;
+                        } else {
+                            let _ = ShowWindow(hwnd, SW_SHOW);
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                            let _ = BringWindowToTop(hwnd);
+                            let _ = SetForegroundWindow(hwnd);
+                        }
                     }
                 }
             }
             let _ = CloseHandle(handle);
+            if handed_off {
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if let Ok(retry_h) = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) {
+                        if GetLastError() != ERROR_ALREADY_EXISTS {
+                            let _ = SINGLE_INSTANCE_MUTEX.set(retry_h.0 as isize);
+                            return true;
+                        }
+                        let _ = CloseHandle(retry_h);
+                    }
+                }
+            }
             return false;
         }
         let _ = SINGLE_INSTANCE_MUTEX.set(handle.0 as isize);
@@ -1683,16 +1784,13 @@ pub fn arm_hold_hotkey_latched() {
     }
 }
 
-fn is_main_instance_running() -> bool {
-    let mutex_name: Vec<u16> = "Local\\ShionType_SingleInstance_v1\0"
-        .encode_utf16()
-        .collect();
+fn is_named_mutex_running(wide_z_name: &[u16]) -> bool {
     unsafe {
         // SYNCHRONIZE = 0x0010_0000
         if let Ok(h) = OpenMutexW(
             SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
             false,
-            PCWSTR(mutex_name.as_ptr()),
+            PCWSTR(wide_z_name.as_ptr()),
         ) {
             let _ = CloseHandle(h);
             true
@@ -1700,6 +1798,16 @@ fn is_main_instance_running() -> bool {
             false
         }
     }
+}
+
+fn is_main_instance_running() -> bool {
+    let mutex_name = to_wide_z("Local\\ShionType_SingleInstance_v1");
+    is_named_mutex_running(&mutex_name)
+}
+
+fn is_wake_daemon_running() -> bool {
+    let mutex_name = to_wide_z("Local\\ShionType_HotkeyDaemon_v1");
+    is_named_mutex_running(&mutex_name)
 }
 
 fn to_wide_z(s: &str) -> Vec<u16> {
@@ -1763,6 +1871,31 @@ pub fn sync_startup_and_wake_daemon(auto_start_on_login: bool, wake_daemon_enabl
         }
 
         if wake_daemon_enabled {
+            let my_stamp = build_exe_stamp(&exe);
+            let stamp_path = daemon_stamp_path();
+            if is_wake_daemon_running() {
+                let active_stamp = std::fs::read_to_string(&stamp_path)
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+                if active_stamp == my_stamp {
+                    if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(quit_event_name.as_ptr())) {
+                        let _ = ResetEvent(ev);
+                        let _ = CloseHandle(ev);
+                    }
+                    return;
+                }
+                // An older build or another install directory owns the wake daemon; replace it cleanly.
+                if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(quit_event_name.as_ptr())) {
+                    let _ = SetEvent(ev);
+                    let _ = CloseHandle(ev);
+                }
+                for _ in 0..22 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if !is_wake_daemon_running() {
+                        break;
+                    }
+                }
+            }
             if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(quit_event_name.as_ptr())) {
                 let _ = ResetEvent(ev);
                 let _ = CloseHandle(ev);
@@ -1955,11 +2088,18 @@ pub fn run_hotkey_wake_daemon() {
         return;
     };
 
+    let my_stamp = build_exe_stamp(&exe_path);
+    let stamp_path = daemon_stamp_path();
+    if let Some(parent) = stamp_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&stamp_path, &my_stamp);
+
     let cfg_arc = Arc::new(RwLock::new(initial_cfg.to_hotkey_runtime_config()));
     let _ = DAEMON_STATE.set(DaemonHookState {
         config: Arc::clone(&cfg_arc),
         last_spawn_epoch_ms: std::sync::atomic::AtomicU64::new(0),
-        exe_path,
+        exe_path: exe_path.clone(),
     });
 
     let hook_tid = unsafe { GetCurrentThreadId() };
@@ -1980,6 +2120,17 @@ pub fn run_hotkey_wake_daemon() {
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(1500));
+            }
+
+            let superseded = !exe_path.is_file()
+                || std::fs::read_to_string(&stamp_path)
+                    .map(|s| s.trim() != my_stamp)
+                    .unwrap_or(false);
+            if superseded {
+                unsafe {
+                    let _ = PostThreadMessageW(hook_tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                break;
             }
 
             let cur_mtime = std::fs::metadata(&cfg_path)
@@ -2150,5 +2301,25 @@ mod tests {
         assert!(try_latch_meeting_press(&slot, 1000));
         assert!(!try_latch_meeting_press(&slot, 1120));
         assert!(try_latch_meeting_press(&slot, 1650));
+    }
+
+    #[test]
+    fn install_path_comparison_and_exe_stamp_work() {
+        assert!(!is_different_shion_install_path(
+            r#"\\?\D:\ShionType\shion-type.exe"#,
+            r#"d:\ShionType\shion-type.exe"#,
+        ));
+        assert!(is_different_shion_install_path(
+            r#"F:\ShionType\shion-type.exe"#,
+            r#"D:\ShionType\shion-type.exe"#,
+        ));
+        assert!(!is_different_shion_install_path(
+            r#"F:\OtherApp\other.exe"#,
+            r#"D:\ShionType\shion-type.exe"#,
+        ));
+
+        let cur = std::env::current_exe().unwrap();
+        let stamp = build_exe_stamp(&cur);
+        assert!(stamp.contains('|'));
     }
 }

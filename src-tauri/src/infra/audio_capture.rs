@@ -66,7 +66,7 @@ pub fn probe_system_audio_capture() -> SystemAudioCaptureStatus {
         let virtual_dev = host
             .input_devices()
             .ok()
-            .and_then(|mut list| {
+            .and_then(|list| {
                 list.filter_map(|d| d.name().ok())
                     .find(|n| is_virtual_loopback_device_name(n))
             });

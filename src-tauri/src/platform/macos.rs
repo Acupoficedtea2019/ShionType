@@ -4,7 +4,7 @@ use crate::platform::{
     macos_key_name_to_keycode, macos_matches_binding, macos_modifier_flag_mask,
     macos_modifier_keycode_is_down, CaptureOutcome, HotkeyAction, HotkeyCaptureState,
     HotkeyDiagnosticsSnapshot, LogicalRect, TapHealthAction, TapHealthTracker,
-    K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_SHIFT,
+    K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_SHIFT,
 };
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_ulong};
@@ -1306,7 +1306,7 @@ impl HookSharedState {
         self.meeting_pause_held_ms.store(0, Ordering::SeqCst);
     }
 
-    fn clear_key_up_latches(&self, cfg: &HotkeyRuntimeConfig, keycode: i64, flags: u64) {
+    fn clear_key_up_latches(&self, cfg: &HotkeyRuntimeConfig, keycode: u16, flags: u64) {
         if let Some(ref tb) = cfg.toggle_binding {
             if macos_key_name_to_keycode(&tb.key) == Some(keycode) {
                 self.toggle_key_held.store(false, Ordering::SeqCst);
