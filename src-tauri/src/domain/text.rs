@@ -249,8 +249,160 @@ fn next_char_after(s: &str, byte_idx: usize) -> Option<char> {
     s.get(byte_idx..).and_then(|tail| tail.chars().next())
 }
 
+#[derive(Clone, Copy)]
+struct LoopCoreChar {
+    norm: char,
+    byte_end: usize,
+}
+
+fn is_loop_separator(
+    chars: &[(usize, char)],
+    idx: usize,
+) -> bool {
+    let ch = chars[idx].1;
+    if ch.is_whitespace()
+        || matches!(
+            ch,
+            '，' | ',' | '、' | '。' | '；' | ';' | '！' | '!' | '？' | '?'
+        )
+    {
+        return true;
+    }
+    if ch == '.' {
+        let prev_alnum = idx > 0 && chars[idx - 1].1.is_ascii_alphanumeric();
+        let next_alnum = idx + 1 < chars.len() && chars[idx + 1].1.is_ascii_alphanumeric();
+        return !(prev_alnum && next_alnum);
+    }
+    false
+}
+
+/// Collapses consecutive autoregressive ASR/LLM phrase repetition loops while preserving
+/// numbers, decimal specs, filenames, laughter, natural 2x emphasis, and non-adjacent repeats.
+pub fn collapse_repetition_loops(text: &str) -> String {
+    let mut current = text.to_string();
+    for _pass in 0..4 {
+        let next = collapse_repetition_loops_pass(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn collapse_repetition_loops_pass(s: &str) -> String {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    if chars.len() < 4 {
+        return s.to_string();
+    }
+
+    let mut core = Vec::with_capacity(chars.len());
+    for (idx, &(b_start, ch)) in chars.iter().enumerate() {
+        if !is_loop_separator(&chars, idx) {
+            core.push(LoopCoreChar {
+                norm: ch.to_ascii_lowercase(),
+                byte_end: b_start + ch.len_utf8(),
+            });
+        }
+    }
+
+    if core.len() < 4 {
+        return s.to_string();
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0_usize;
+    let mut i = 0_usize;
+    let mut changed = false;
+
+    while i < core.len() {
+        let max_p = ((core.len() - i) / 2).min(64);
+        let mut matched: Option<(usize, usize)> = None;
+
+        for p in 1..=max_p {
+            let unit = &core[i..i + p];
+            let has_letter = unit.iter().any(|c| c.norm.is_alphabetic());
+            if !has_letter {
+                continue;
+            }
+            if unit
+                .iter()
+                .all(|c| matches!(c.norm, '哈' | '呵' | '嘿' | '嘻'))
+            {
+                continue;
+            }
+
+            let mut repeats = 1_usize;
+            while i + (repeats + 1) * p <= core.len() {
+                let next_slice = &core[i + repeats * p..i + (repeats + 1) * p];
+                if unit
+                    .iter()
+                    .zip(next_slice.iter())
+                    .all(|(a, b)| a.norm == b.norm)
+                {
+                    repeats += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let has_cjk = unit
+                .iter()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c.norm));
+            let min_repeats = if p == 1 {
+                4
+            } else if (p >= 5 && has_cjk) || p >= 8 {
+                2
+            } else {
+                3
+            };
+
+            if repeats >= min_repeats {
+                matched = Some((p, repeats));
+                break;
+            }
+        }
+
+        if let Some((p, repeats)) = matched {
+            changed = true;
+            let keep_end = core[i + p - 1].byte_end;
+            out.push_str(&s[cursor..keep_end]);
+
+            let mut end_core_idx = i + repeats * p;
+            let mut skip_to_byte = core[end_core_idx - 1].byte_end;
+
+            if repeats >= 3 && p >= 4 && end_core_idx < core.len() {
+                let rem = core.len() - end_core_idx;
+                if rem >= 2
+                    && rem < p
+                    && core[i..i + rem]
+                        .iter()
+                        .zip(core[end_core_idx..core.len()].iter())
+                        .all(|(a, b)| a.norm == b.norm)
+                {
+                    end_core_idx = core.len();
+                    skip_to_byte = core[core.len() - 1].byte_end;
+                }
+            }
+
+            cursor = skip_to_byte;
+            i = end_core_idx;
+        } else {
+            i += 1;
+        }
+    }
+
+    if !changed {
+        return s.to_string();
+    }
+    if cursor < s.len() {
+        out.push_str(&s[cursor..]);
+    }
+    out
+}
+
 fn strip_redundant_clause_fillers(text: &str) -> String {
-    let mut s = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut s = collapse_repetition_loops(&text.replace("\r\n", "\n").replace('\r', "\n"));
 
     // 1. Collapse immediate spoken stutters.
     for (bad, good) in [
@@ -847,5 +999,37 @@ mod tests {
             "先帝创业未半而中道崩殂，今天下三分，益州疲弊。"
         );
         assert_eq!(post_clean_dictation_output("我想想..."), "我想想...");
+    }
+
+    #[test]
+    fn collapse_repetition_loops_fixes_asr_loops_while_preserving_valid_repeats() {
+        let user_bug = format!(
+            "{}如果在他那个下载界面，始终都写的是“千问3.5大模型”，不论你选哪个模型。它都是写的是千问3.5大模型，所以说这里需要修改。",
+            "如果在第一次使用的时候，".repeat(14)
+        );
+        assert_eq!(
+            collapse_repetition_loops(&user_bug),
+            "如果在第一次使用的时候，如果在他那个下载界面，始终都写的是“千问3.5大模型”，不论你选哪个模型。它都是写的是千问3.5大模型，所以说这里需要修改。"
+        );
+
+        let eof_truncated = format!(
+            "{}如果在第一",
+            "如果在第一次使用的时候，".repeat(4)
+        );
+        assert_eq!(
+            collapse_repetition_loops(&eof_truncated),
+            "如果在第一次使用的时候"
+        );
+
+        assert_eq!(
+            collapse_repetition_loops("in the first place, in the first place, in the first place, we fix it."),
+            "in the first place, we fix it."
+        );
+
+        // Protect digits, specs, filenames, laughter, and natural 2-char / 2x emphasis.
+        assert_eq!(collapse_repetition_loops("1000000 2026 2026 v0.9.6 3.5"), "1000000 2026 2026 v0.9.6 3.5");
+        assert_eq!(collapse_repetition_loops("哈哈哈哈哈太好笑了"), "哈哈哈哈哈太好笑了");
+        assert_eq!(collapse_repetition_loops("这个界面非常非常好看"), "这个界面非常非常好看");
+        assert_eq!(collapse_repetition_loops("请打开 main.rs 检查 test test"), "请打开 main.rs 检查 test test");
     }
 }

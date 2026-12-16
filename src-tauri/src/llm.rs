@@ -154,6 +154,8 @@ struct ChatCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    repeat_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cache_prompt: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat_template_kwargs: Option<ChatTemplateKwargs>,
@@ -1545,6 +1547,7 @@ async fn send_single_endpoint_completion(
                     ],
                     temperature,
                     max_tokens,
+                    repeat_penalty: (!standard_openai).then_some(1.12),
                     cache_prompt: (!standard_openai).then_some(true),
                     chat_template_kwargs: (!standard_openai)
                         .then_some(ChatTemplateKwargs { enable_thinking: false }),
@@ -2663,6 +2666,7 @@ mod tests {
             }],
             temperature: 0.15,
             max_tokens: None,
+            repeat_penalty: None,
             cache_prompt: None,
             chat_template_kwargs: None,
             response_format: None,
@@ -2682,6 +2686,7 @@ mod tests {
             }],
             temperature: 0.1,
             max_tokens: Some(2048),
+            repeat_penalty: None,
             cache_prompt: Some(true),
             chat_template_kwargs: Some(ChatTemplateKwargs {
                 enable_thinking: false,

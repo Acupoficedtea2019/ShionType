@@ -2451,10 +2451,11 @@ pub(crate) fn stitch_polished_chunks(chunks: &[String], style: PunctuationStyle)
         out.push_str(seg);
     }
 
+    let deduped = crate::domain::collapse_repetition_loops(&out);
     match style {
-        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&out),
-        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&out),
-        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => out,
+        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&deduped),
+        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&deduped),
+        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => deduped,
     }
 }
 

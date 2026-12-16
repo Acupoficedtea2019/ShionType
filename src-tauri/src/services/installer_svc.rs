@@ -1,6 +1,6 @@
 use super::bus::AppEventBus;
 use crate::domain::{
-    AsrEngineMode, DownloadMirror, EngineSource, LlmBackend, SystemAudioCaptureStatus,
+    AsrEngineMode, DownloadMirror, EngineSource, LlmBackend, LlmTier, SystemAudioCaptureStatus,
 };
 use crate::whisper_server::WhisperDownloadProgress;
 use crate::{asr, infra, installer, llm, secrets, storage, whisper_server};
@@ -126,7 +126,12 @@ impl AssetInstallerService {
         let include_virtual_audio = cfg!(target_os = "macos") && request.install_virtual_audio;
 
         tauri::async_runtime::spawn(async move {
-            let mut steps = initial_setup_steps(is_cloud_setup, include_virtual_audio);
+            let mut steps = initial_setup_steps(
+                is_cloud_setup,
+                include_virtual_audio,
+                request.tier,
+                request.backend,
+            );
             if let Err((idx, msg)) =
                 run_setup_pipeline(&app_clone, &request, &cancel_flag, &mut steps).await
             {
@@ -537,9 +542,24 @@ fn emit_qwen3_download_progress(
     );
 }
 
+fn format_llm_step_title(tier: LlmTier, backend: LlmBackend) -> String {
+    if backend == LlmBackend::QnnNpu {
+        return "骁龙 NPU 模型 (Qwen3-4B-Instruct-2507 · QNN W4A16)".to_string();
+    }
+    let spec = installer::tier_spec(tier);
+    match tier {
+        LlmTier::Low2B => format!("大语言模型 ({} · Q6_K)", spec.model_label),
+        LlmTier::Standard4B | LlmTier::High9B => {
+            format!("大语言模型 ({} · Q4_K_M)", spec.model_label)
+        }
+    }
+}
+
 fn initial_setup_steps(
     is_cloud_setup: bool,
     include_virtual_audio: bool,
+    tier: LlmTier,
+    backend: LlmBackend,
 ) -> Vec<installer::SetupStepProgress> {
     let mut steps = vec![
         installer::SetupStepProgress {
@@ -556,6 +576,8 @@ fn initial_setup_steps(
             id: "llama".to_string(),
             title: if is_cloud_setup {
                 "本地推理引擎 (按需免下载)".to_string()
+            } else if backend == LlmBackend::QnnNpu {
+                "高通 GenieX NPU 推理运行时".to_string()
             } else {
                 "llama.cpp 推理引擎".to_string()
             },
@@ -586,7 +608,7 @@ fn initial_setup_steps(
             title: if is_cloud_setup {
                 "云端大模型 API 配置".to_string()
             } else {
-                "Qwen3.5 大语言模型".to_string()
+                format_llm_step_title(tier, backend)
             },
             status: "pending".to_string(),
             detail: "等待开始".to_string(),
@@ -1469,7 +1491,7 @@ async fn install_setup_llm_model(
             steps[3].detail = format!("{} QNN 模型导入完成", qnn_spec.model_label);
         }
     } else {
-        steps[3].title = format!("大语言模型 ({} Q4_K_M)", spec.model_label);
+        steps[3].title = format_llm_step_title(request.tier, request.backend);
         if gguf_dest.is_file()
             && std::fs::metadata(&gguf_dest)
                 .map(|m| m.len() > 1_000_000)
@@ -1726,5 +1748,27 @@ mod tests {
         assert!(!is_valid_xar_pkg_header(b"<!DOCTYPE html>"));
         let urls = blackhole_fallback_urls(DownloadMirror::CnMirror);
         assert!(urls.iter().any(|u| u.contains("BlackHole2ch") && u.ends_with(".pkg")));
+    }
+
+    #[test]
+    fn initial_setup_steps_reflects_selected_tier_backend_and_cloud() {
+        let s_2b = initial_setup_steps(false, false, LlmTier::Low2B, LlmBackend::Cuda);
+        assert!(s_2b[3].title.contains("Qwen3-1.7B-Dictation-Polish"));
+        assert!(s_2b[3].title.contains("Q6_K"));
+
+        let s_4b = initial_setup_steps(false, false, LlmTier::Standard4B, LlmBackend::Metal);
+        assert!(s_4b[3].title.contains("Qwen3.5-4B"));
+        assert!(s_4b[3].title.contains("Q4_K_M"));
+
+        let s_9b = initial_setup_steps(false, false, LlmTier::High9B, LlmBackend::Vulkan);
+        assert!(s_9b[3].title.contains("Qwen3.5-9B"));
+        assert!(s_9b[3].title.contains("Q4_K_M"));
+
+        let s_npu = initial_setup_steps(false, false, LlmTier::Standard4B, LlmBackend::QnnNpu);
+        assert!(s_npu[1].title.contains("GenieX"));
+        assert!(s_npu[3].title.contains("Qwen3-4B-Instruct-2507"));
+
+        let s_cloud = initial_setup_steps(true, false, LlmTier::Low2B, LlmBackend::Cuda);
+        assert!(s_cloud[3].title.contains("云端大模型"));
     }
 }

@@ -372,7 +372,7 @@ pub fn clean_whisper_transcript(raw: &str) -> String {
         return String::new();
     }
 
-    trimmed.to_string()
+    crate::domain::collapse_repetition_loops(trimmed)
 }
 
 #[derive(Deserialize)]

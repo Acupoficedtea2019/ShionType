@@ -1467,11 +1467,12 @@ fn decode_offline_precise(
     }
     stream.accept_waveform(SAMPLE_RATE_HZ, samples);
     recognizer.decode(&stream);
-    let text = stream
+    let raw = stream
         .get_result()
         .map(|r| r.text.trim().to_string())
         .unwrap_or_default();
-    if text.is_empty() {
+    let text = crate::domain::collapse_repetition_loops(&raw);
+    if text.trim().is_empty() {
         None
     } else {
         Some(text)
@@ -1535,7 +1536,7 @@ fn decode_long_via_vad(
 }
 
 fn join_sentences(parts: &[String]) -> Option<String> {
-    let joined = parts.join("");
+    let joined = crate::domain::collapse_repetition_loops(&parts.join(""));
     let trimmed = joined.trim();
     if trimmed.is_empty() {
         None

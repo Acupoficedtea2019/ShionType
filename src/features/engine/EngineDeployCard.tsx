@@ -170,11 +170,39 @@ export function EngineDeployCard({
         : { ...draftCloudApi, api_key: effectiveCloudApiKey };
     }
 
+    const llmStepTitle =
+      activeEngine === "cloud"
+        ? resolvedLang === "en"
+          ? "Cloud LLM API Configuration"
+          : "云端大模型 API 配置"
+        : backend === "qnn_npu"
+          ? `${t.qnnModelCard.modelName} (${t.qnnModelCard.quant})`
+          : `${selectedTierOpt.modelName} (${selectedTierOpt.quant})`;
+
+    const runtimeStepTitle =
+      activeEngine === "cloud"
+        ? resolvedLang === "en"
+          ? "Local Runtime (Skipped in Cloud Mode)"
+          : "本地推理引擎 (按需免下载)"
+        : backend === "qnn_npu"
+          ? resolvedLang === "en"
+            ? "Qualcomm GenieX NPU Runtime"
+            : "高通 GenieX NPU 推理运行时"
+          : undefined;
+
+    const initialSteps = t.initialSteps.map((step) => {
+      if (step.id === "llm") return { ...step, title: llmStepTitle };
+      if (step.id === "llama" && runtimeStepTitle) {
+        return { ...step, title: runtimeStepTitle };
+      }
+      return step;
+    });
+
     setInstalling(true);
     setProgress({
       overall_percent: 2,
       current_step_id: "env",
-      steps: t.initialSteps,
+      steps: initialSteps,
       finished: false,
       failed: false,
       error_message: null,
