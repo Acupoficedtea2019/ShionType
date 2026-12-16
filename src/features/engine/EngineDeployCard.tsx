@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getMessages } from "../../i18n";
 import { AppIcon } from "../../components/AppIcon";
+import { MacPermissionCard } from "../../components/MacPermissionCard";
 import { Checkbox, SelectChevron } from "../../components/WorkbenchControls";
 import { ipc, listenEvent } from "../../services/ipc";
 import { useAppStore } from "../../stores/appStore";
@@ -345,39 +346,7 @@ export function EngineDeployCard({
         </div>
       )}
 
-      {isMac && (
-        <div className="wx-card">
-          <div className="wx-row">
-            <div className="wx-row-text">
-              <div className="wx-row-title">{t.macPermTitle}</div>
-              <div className="wx-row-desc">{t.macPermDesc}</div>
-            </div>
-            <div className="wx-row-actions">
-              <button
-                type="button"
-                className="wx-btn"
-                onClick={() => void ipc.openMacosPrivacySettings("accessibility")}
-              >
-                {t.macAccessibility}
-              </button>
-              <button
-                type="button"
-                className="wx-btn"
-                onClick={() => void ipc.openMacosPrivacySettings("input")}
-              >
-                {t.macInputMonitoring}
-              </button>
-              <button
-                type="button"
-                className="wx-btn"
-                onClick={() => void ipc.openMacosPrivacySettings("mic")}
-              >
-                {t.macMic}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {isMac && <MacPermissionCard forceVisible />}
 
       {hw && (
         <div className="wx-card">
@@ -403,7 +372,7 @@ export function EngineDeployCard({
                         : t.hwDescFallback}
               </div>
             </div>
-            <div className="wx-row-actions">
+            <div className="wx-row-actions" style={{ flexShrink: 0 }}>
               <button
                 type="button"
                 className="wx-btn"
@@ -461,7 +430,7 @@ export function EngineDeployCard({
                 </div>
               </div>
               {isMac && (
-                <div className="wx-row-actions">
+                <div className="wx-row-actions" style={{ flexShrink: 0 }}>
                   {!hw.system_audio.ready && (
                     <button
                       type="button"

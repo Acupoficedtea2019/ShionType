@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { formatHotkeyLocalized } from "../../i18n";
 import { AppIcon } from "../../components/AppIcon";
+import { MacPermissionCard } from "../../components/MacPermissionCard";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
   Checkbox,
@@ -18,7 +19,6 @@ export function VoiceTab() {
   const {
     cfg,
     snapshot,
-    msg,
     wt,
     resolvedLang,
     audioLevel,
@@ -139,92 +139,7 @@ export function VoiceTab() {
       ) : (
         <>
 
-      {macPerm?.is_macos &&
-        (!macPerm.accessibility_trusted ||
-          !macPerm.input_monitoring_granted ||
-          !macPerm.hotkey_hook_active ||
-          !macPerm.event_tap_enabled ||
-          !macPerm.mach_port_valid ||
-          macPerm.microphone_status !== "authorized") && (
-          <div className="wx-card">
-            <div className="wx-row">
-              <div className="wx-row-text">
-                <div className="wx-row-title">{wt.voice.macPermTitle}</div>
-                <div className="wx-row-desc">{wt.voice.macPermDesc}</div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-                  <span
-                    className={`wx-badge ${macPerm.microphone_status === "authorized" ? "ok" : ""}`}
-                  >
-                    {wt.voice.macMicLabel}:{" "}
-                    {macPerm.microphone_status === "authorized"
-                      ? `✓ ${wt.voice.macMicAuthorized}`
-                      : macPerm.microphone_status === "not_determined"
-                        ? `✕ ${wt.voice.macMicNotDetermined}`
-                        : `✕ ${wt.voice.macMicDenied}`}
-                  </span>
-                  <span className={`wx-badge ${macPerm.accessibility_trusted ? "ok" : ""}`}>
-                    {msg.setup.macAccessibility}: {macPerm.accessibility_trusted ? "✓" : "✕"}
-                  </span>
-                  <span className={`wx-badge ${macPerm.input_monitoring_granted ? "ok" : ""}`}>
-                    {msg.setup.macInputMonitoring}: {macPerm.input_monitoring_granted ? "✓" : "✕"}
-                  </span>
-                  <span className={`wx-badge ${macPerm.hotkey_hook_active ? "ok" : ""}`}>
-                    {!macPerm.hotkey_hook_active
-                      ? wt.voice.macPermHookPending
-                      : macPerm.hotkey_hook_mode.startsWith("listen_only")
-                        ? wt.voice.macPermHookListenOnly
-                        : wt.voice.macPermHookActive}
-                  </span>
-                </div>
-              </div>
-              <div className="wx-row-actions">
-                {macPerm.microphone_status !== "authorized" && (
-                  <button
-                    type="button"
-                    className="wx-btn primary"
-                    onClick={() => {
-                      void ipc.openMacosPrivacySettings("mic");
-                      window.setTimeout(() => void refreshMacPerm(), 600);
-                    }}
-                  >
-                    {wt.voice.macPermMic}
-                  </button>
-                )}
-                {!macPerm.accessibility_trusted && (
-                  <button
-                    type="button"
-                    className="wx-btn primary"
-                    onClick={() => {
-                      void ipc.openMacosPrivacySettings("accessibility");
-                      window.setTimeout(() => void refreshMacPerm(), 600);
-                    }}
-                  >
-                    {wt.voice.macPermGrant}
-                  </button>
-                )}
-                {!macPerm.input_monitoring_granted && (
-                  <button
-                    type="button"
-                    className="wx-btn primary"
-                    onClick={() => {
-                      void ipc.openMacosPrivacySettings("input");
-                      window.setTimeout(() => void refreshMacPerm(), 600);
-                    }}
-                  >
-                    {wt.voice.macPermInput}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="wx-btn"
-                  onClick={() => void refreshMacPerm()}
-                >
-                  {wt.voice.macPermRecheck}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+      <MacPermissionCard hideWhenReady />
 
       {snapshot?.last_error && dismissedErrorText !== snapshot.last_error && (
         <div
