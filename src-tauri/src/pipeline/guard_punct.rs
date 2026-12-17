@@ -95,6 +95,46 @@ impl FactGuardVerifyStage {
             }
         }
 
+        if ctx.mode == PipelineMode::QuickDictation && !ctx.is_local_fallback {
+            if ctx.draft_text.trim().is_empty() && !ctx.pre_corrected.trim().is_empty() {
+                let rescued = fact_guard::safe_fallback(
+                    &ctx.pre_corrected,
+                    &ctx.protected_facts,
+                    ctx.punctuation_style,
+                );
+                if !rescued.trim().is_empty() {
+                    ctx.draft_text = rescued;
+                    ctx.diag_notes.push(
+                        "[completeness_guard] empty LLM draft restored from deterministic clean text"
+                            .to_string(),
+                    );
+                }
+            } else if ctx.effective_template == PolishTemplate::QuickClean
+                && ctx.voice_transform_cmd.is_none()
+                && ctx.protected_facts.self_corrections.is_empty()
+            {
+                let source_for_guard = if ctx.protected_facts.effective_text.trim().is_empty() {
+                    ctx.pre_corrected.as_str()
+                } else {
+                    ctx.protected_facts.effective_text.as_str()
+                };
+                if crate::domain::is_dictation_output_truncated(source_for_guard, &ctx.draft_text) {
+                    let rescued = fact_guard::safe_fallback(
+                        &ctx.pre_corrected,
+                        &ctx.protected_facts,
+                        ctx.punctuation_style,
+                    );
+                    if !rescued.trim().is_empty() {
+                        ctx.draft_text = rescued;
+                        ctx.diag_notes.push(
+                            "[completeness_guard] LLM output severely truncated or dropped tail sentences; restored deterministic clean text"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+
         if ctx.mode == PipelineMode::QuickDictation
             && !ctx.is_local_fallback
             && !ctx.bypass_fact_guard

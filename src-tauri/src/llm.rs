@@ -803,7 +803,7 @@ fn strip_tag_block(text: &str, open_tag: &str, close_tag: &str) -> String {
 
 pub fn sanitize_quick_output(text: &str) -> String {
     let without_app = strip_tag_block(text, "<app>", "</app>");
-    let without_tags = without_app
+    let raw_untagged = without_app
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("<app>\n", "")
@@ -818,8 +818,8 @@ pub fn sanitize_quick_output(text: &str) -> String {
         .replace("<input>", "")
         .replace("\n</input>", "")
         .replace("</input>", "");
-
-    let starts_with_newline = without_tags.starts_with('\n');
+    let starts_with_newline = raw_untagged.starts_with('\n');
+    let without_tags = crate::domain::sanitize_asr_raw_output(&raw_untagged);
     let mut lines: Vec<String> = Vec::new();
     for raw_line in without_tags.split('\n') {
         let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2004,7 +2004,7 @@ pub async fn request_polish_draft(
     };
     let temperature = if use_specialized_dictation_polish { 0.0 } else { 0.15 };
     let input_chars = trimmed.chars().count();
-    let max_tokens = Some((((input_chars as u32).saturating_mul(3) / 2) + 96).clamp(128, 1024));
+    let max_tokens = Some((((input_chars as u32).saturating_mul(2)) + 128).clamp(160, 2048));
     let timeout = compute_quick_polish_timeout_secs(endpoint.is_cloud, input_chars);
     let (cleaned_text, duration_ms, model_used) = send_completion_via_endpoint(
         endpoint,
@@ -2042,7 +2042,7 @@ pub async fn request_fact_guard_repair(
     let repair_user = format!(
         "<input>\n{trimmed}\n</input>\n<draft>\n{draft_text}\n</draft>\n<violations>\n{violations_formatted}\n</violations>"
     );
-    let repair_max_tokens = Some(((input_chars.saturating_mul(3) / 2) + 96).clamp(128, 1024));
+    let repair_max_tokens = Some(((input_chars.saturating_mul(2)) + 128).clamp(160, 2048));
     let (rep_text, rep_ms, _) = send_completion_via_endpoint(
         endpoint,
         repair_prompt,

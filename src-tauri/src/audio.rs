@@ -50,4 +50,11 @@ impl AudioRecorder {
         let _ = self.app.emit_to("main", "audio-level", 0.0_f32);
         result
     }
+
+    pub fn abort(self) -> AudioStopResult {
+        let result = self.capture.abort();
+        let _ = self.app.emit_to("overlay", "audio-level", 0.0_f32);
+        let _ = self.app.emit_to("main", "audio-level", 0.0_f32);
+        result
+    }
 }

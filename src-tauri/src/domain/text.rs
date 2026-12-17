@@ -857,9 +857,289 @@ pub fn post_clean_dictation_output(text: &str) -> String {
     tidy_chinese_punctuation(&converted_nums)
 }
 
+pub fn sanitize_asr_raw_output(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+
+    // 1. Strip special tokens like <|im_start|>, <|im_end|>, <|endoftext|>, <|zh|>, etc.,
+    //    and standalone Reson8 / tokenizer control tags.
+    let mut no_special = String::with_capacity(raw.len());
+    let mut i = 0_usize;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        if rest.starts_with("<|") {
+            if let Some(rel_end) = rest[2..].find("|>") {
+                let inner = &rest[2..2 + rel_end];
+                if !inner.is_empty()
+                    && inner.len() <= 32
+                    && inner
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    i += 2 + rel_end + 2;
+                    continue;
+                }
+            }
+        }
+
+        if rest.starts_with('<') {
+            let mut matched_control = false;
+            for tag in ["<unk>", "<digits>", "<nodigits>", "<nofiller>", "<verbatim>"] {
+                if rest
+                    .as_bytes()
+                    .get(..tag.len())
+                    .is_some_and(|b| b.eq_ignore_ascii_case(tag.as_bytes()))
+                {
+                    i += tag.len();
+                    matched_control = true;
+                    break;
+                }
+            }
+            if matched_control {
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().expect("non-empty rest");
+        no_special.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // 2. Strip Qwen3-ASR `language <Lang><asr_text>` scaffolds (including spaced, repeated, or EOF-truncated forms).
+    let mut stripped = String::with_capacity(no_special.len());
+    let mut pos = 0_usize;
+    while pos < no_special.len() {
+        let rest = &no_special[pos..];
+        if rest.starts_with('<') {
+            let tag_end_opt = match_asr_scaffold_tag(rest);
+            if let Some(tag_len) = tag_end_opt {
+                trim_trailing_language_prefix(&mut stripped);
+                pos += tag_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        stripped.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    let trimmed = stripped.trim();
+    if is_bare_language_scaffold(trimmed) {
+        return String::new();
+    }
+
+    collapse_repetition_loops(trimmed).trim().to_string()
+}
+
+fn match_asr_scaffold_tag(rest: &str) -> Option<usize> {
+    if !rest.starts_with('<') {
+        return None;
+    }
+    if let Some(close_rel) = rest[1..].find('>') {
+        if close_rel <= 24 {
+            let inner = rest[1..1 + close_rel].trim();
+            if inner.eq_ignore_ascii_case("asr_text") || inner.eq_ignore_ascii_case("asr") {
+                return Some(close_rel + 2);
+            }
+        }
+    }
+    // Handle EOF-truncated `<asr_text` or `<asr_` right at the end of a stream.
+    let lower = rest.trim_end().to_ascii_lowercase();
+    if rest.len() <= 16
+        && (lower == "<asr_text"
+            || lower == "<asr_"
+            || lower == "<asr"
+            || lower.starts_with("<asr_tex"))
+    {
+        return Some(rest.len());
+    }
+    None
+}
+
+fn trim_trailing_language_prefix(buf: &mut String) {
+    // Trim trailing horizontal spaces before inspecting `language <lang...>`.
+    let trimmed_end_len = buf.trim_end_matches(|c: char| c == ' ' || c == '\t').len();
+    let probe_start = trimmed_end_len.saturating_sub(48);
+    // Align probe_start to a valid UTF-8 char boundary.
+    let mut scan = probe_start;
+    while scan < trimmed_end_len && !buf.is_char_boundary(scan) {
+        scan += 1;
+    }
+    let slice = &buf[scan..trimmed_end_len];
+    let lower = slice.to_ascii_lowercase();
+
+    let mut candidate_rel: Option<usize> = None;
+    let mut search_from = 0_usize;
+    while let Some(rel) = lower[search_from..].find("language") {
+        let abs_rel = search_from + rel;
+        let before_ok = abs_rel == 0
+            || !slice[..abs_rel]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_idx = abs_rel + "language".len();
+        let after = &slice[after_idx..];
+        let after_ws_ok = after.starts_with(char::is_whitespace);
+        let tail_words: Vec<&str> = after.split_whitespace().collect();
+        let tail_ascii_ok = !tail_words.is_empty()
+            && tail_words.len() <= 3
+            && tail_words
+                .iter()
+                .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic() || c == '-'));
+        if before_ok && after_ws_ok && tail_ascii_ok {
+            candidate_rel = Some(abs_rel);
+        }
+        search_from = abs_rel + 1;
+    }
+
+    if let Some(rel) = candidate_rel {
+        buf.truncate(scan + rel);
+        while buf.ends_with([' ', '\t']) {
+            buf.pop();
+        }
+    }
+}
+
+fn is_bare_language_scaffold(trimmed: &str) -> bool {
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 2 || words.len() > 4 || !words[0].eq_ignore_ascii_case("language") {
+        return false;
+    }
+    if !words[1..]
+        .iter()
+        .all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic() || c == '-'))
+    {
+        return false;
+    }
+    matches!(
+        words[1].to_ascii_lowercase().as_str(),
+        "chinese"
+            | "english"
+            | "cantonese"
+            | "japanese"
+            | "korean"
+            | "french"
+            | "german"
+            | "spanish"
+            | "russian"
+            | "arabic"
+            | "portuguese"
+            | "italian"
+            | "thai"
+            | "vietnamese"
+            | "indonesian"
+            | "malay"
+            | "turkish"
+            | "hindi"
+            | "dutch"
+            | "polish"
+            | "czech"
+            | "swedish"
+            | "danish"
+            | "finnish"
+            | "norwegian"
+            | "greek"
+            | "hungarian"
+            | "romanian"
+            | "filipino"
+            | "persian"
+            | "none"
+            | "unknown"
+            | "auto"
+    )
+}
+
+pub fn count_content_units(text: &str) -> usize {
+    let mut units = 0_usize;
+    let mut in_ascii = false;
+    for ch in text.chars() {
+        if ('\u{3400}'..='\u{9FFF}').contains(&ch) || ('\u{F900}'..='\u{FAFF}').contains(&ch) {
+            if in_ascii {
+                in_ascii = false;
+            }
+            units += 1;
+        } else if ch.is_ascii_alphanumeric() {
+            if !in_ascii {
+                units += 2;
+                in_ascii = true;
+            }
+        } else {
+            in_ascii = false;
+        }
+    }
+    units
+}
+
+fn is_cjk_tail_stopword(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '呢'
+            | '吗'
+            | '吧'
+            | '啊'
+            | '哦'
+            | '嗯'
+            | '呃'
+            | '额'
+            | '这'
+            | '个'
+            | '那'
+            | '也'
+            | '就'
+            | '说'
+            | '下'
+            | '点'
+            | '是'
+            | '在'
+            | '有'
+            | '和'
+    )
+}
+
+/// Detects empty, severely shrunken, or tail-truncated dictation outputs relative to the
+/// deterministic cleaned ASR transcript.
+pub fn is_dictation_output_truncated(raw_effective: &str, polished: &str) -> bool {
+    let baseline = deterministic_clean_dictation(raw_effective);
+    let base_units = count_content_units(&baseline);
+    if base_units == 0 {
+        return false;
+    }
+    if polished.trim().is_empty() {
+        return true;
+    }
+    let out_units = count_content_units(polished);
+    if base_units >= 28 && out_units.saturating_mul(100) < base_units.saturating_mul(48) {
+        return true;
+    }
+    if base_units >= 36 && base_units.saturating_sub(out_units) >= 24 {
+        let base_cjk: Vec<char> = baseline
+            .chars()
+            .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c) && !is_cjk_tail_stopword(c))
+            .collect();
+        if base_cjk.len() >= 20 {
+            let tail_probe = &base_cjk[base_cjk.len() - 14..];
+            let out_tail_chars: Vec<char> = polished
+                .chars()
+                .rev()
+                .take(40)
+                .collect();
+            let hits = tail_probe
+                .iter()
+                .filter(|c| out_tail_chars.contains(c))
+                .count();
+            if hits < 3 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Deterministic lightweight dictation cleanup used as a safe fallback when LLM polishing fails.
 pub fn deterministic_clean_dictation(raw: &str) -> String {
-    let mut s = raw.trim().to_string();
+    let mut s = sanitize_asr_raw_output(raw);
     if s.is_empty() {
         return s;
     }
@@ -1031,5 +1311,52 @@ mod tests {
         assert_eq!(collapse_repetition_loops("哈哈哈哈哈太好笑了"), "哈哈哈哈哈太好笑了");
         assert_eq!(collapse_repetition_loops("这个界面非常非常好看"), "这个界面非常非常好看");
         assert_eq!(collapse_repetition_loops("请打开 main.rs 检查 test test"), "请打开 main.rs 检查 test test");
+    }
+
+    #[test]
+    fn sanitize_asr_raw_output_strips_qwen3_language_and_control_tags() {
+        assert_eq!(sanitize_asr_raw_output("language Chinese<asr_text>"), "");
+        assert_eq!(sanitize_asr_raw_output("  language Chinese chaoshan<asr_text> "), "");
+        assert_eq!(sanitize_asr_raw_output("language Chinese"), "");
+        assert_eq!(
+            sanitize_asr_raw_output("language Chinese<asr_text>今天先把语音识别生命周期彻底修好。"),
+            "今天先把语音识别生命周期彻底修好。"
+        );
+        assert_eq!(
+            sanitize_asr_raw_output("前面一句正常，language Chinese<asr_text>后面一句继续。<|im_end|>"),
+            "前面一句正常，后面一句继续。"
+        );
+        assert_eq!(
+            sanitize_asr_raw_output("测试收尾截断 language English<asr_tex"),
+            "测试收尾截断"
+        );
+        assert_eq!(
+            sanitize_asr_raw_output("<|audio_start|>你好<|endoftext|><asr_text>世界"),
+            "你好世界"
+        );
+        assert_eq!(
+            sanitize_asr_raw_output("我们在讨论 language model 的性能问题"),
+            "我们在讨论 language model 的性能问题"
+        );
+    }
+
+    #[test]
+    fn is_dictation_output_truncated_catches_empty_shortened_and_tail_dropped_outputs() {
+        let long_speech = "今天我们在公司开会讨论了新版本的上线计划，首先第一点要先把语音识别的稳定性修好，其次第二点要补充自动化测试覆盖所有边界情况，最后第三点大家分头检查各自模块的日志并准时发布。";
+        assert!(is_dictation_output_truncated(long_speech, ""));
+        assert!(is_dictation_output_truncated(
+            long_speech,
+            "今天我们在公司开会讨论了新版本的上线计划。"
+        ));
+        // Tail sentences dropped (>= 24 content units missing and end probe absent)
+        assert!(is_dictation_output_truncated(
+            long_speech,
+            "今天我们在公司开会讨论了新版本的上线计划，首先第一点要先把语音识别的稳定性修好，其次第二点。"
+        ));
+        // Good polish keeping full meaning + trailing sentences must pass
+        assert!(!is_dictation_output_truncated(
+            long_speech,
+            "今天我们在公司开会讨论了新版本的上线计划：\n1. 先把语音识别的稳定性修好。\n2. 补充自动化测试覆盖边界情况。\n3. 大家分头检查模块日志并准时发布。"
+        ));
     }
 }

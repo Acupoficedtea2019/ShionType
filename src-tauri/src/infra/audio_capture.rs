@@ -157,7 +157,7 @@ impl SharedCaptureSink {
 }
 
 pub struct AudioCapture {
-    stop_tx: Option<Sender<()>>,
+    stop_tx: Option<Sender<bool>>,
     join_handle: Option<JoinHandle<(usize, f32)>>,
     started_at: Instant,
 }
@@ -174,7 +174,7 @@ impl AudioCapture {
         S: FnMut(Vec<f32>) + Send + 'static,
         P: FnMut(f32, Duration) + Send + 'static,
     {
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<bool>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let started_at = Instant::now();
 
@@ -208,9 +208,10 @@ impl AudioCapture {
 
             let _ = ready_tx.send(Ok(()));
 
-            loop {
+            let drain_tail = loop {
                 match stop_rx.recv_timeout(poll_interval) {
-                    Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(drain) => break drain,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break false,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         let lvl = level_peak
                             .lock()
@@ -223,8 +224,11 @@ impl AudioCapture {
                         on_poll(lvl, started_at.elapsed());
                     }
                 }
-            }
+            };
 
+            if drain_tail {
+                thread::sleep(Duration::from_millis(65));
+            }
             capture_sink.mark_stopped();
             let _ = stream.pause();
             capture_sink.close();
@@ -253,12 +257,16 @@ impl AudioCapture {
     }
 
     pub fn stop(mut self) -> AudioStopResult {
-        self.stop_inner()
+        self.stop_with_mode(true)
     }
 
-    fn stop_inner(&mut self) -> AudioStopResult {
+    pub fn abort(mut self) -> AudioStopResult {
+        self.stop_with_mode(false)
+    }
+
+    fn stop_with_mode(&mut self, drain_tail: bool) -> AudioStopResult {
         if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(drain_tail);
         }
         let (sample_count, max_peak) = self
             .join_handle
@@ -277,7 +285,7 @@ impl AudioCapture {
 impl Drop for AudioCapture {
     fn drop(&mut self) {
         if self.join_handle.is_some() {
-            let _ = self.stop_inner();
+            let _ = self.stop_with_mode(false);
         }
     }
 }

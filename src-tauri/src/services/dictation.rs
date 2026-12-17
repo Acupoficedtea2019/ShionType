@@ -22,6 +22,48 @@ const CONTEXT_TTL_SECS: u64 = 45;
 const CONTEXT_MAX_CHARS: usize = 60;
 const CONTEXT_SKIP_RAW_CHARS: usize = 45;
 
+#[derive(Default)]
+struct LiveUtteranceProgress {
+    live_draft: String,
+    pipelined_segments: Vec<String>,
+    uncommitted_toggle_draft: String,
+    toggle_seg_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    toggle_force_drain_tx: Option<tokio::sync::watch::Sender<bool>>,
+    typed_in_dialog: String,
+    initial_hwnd: isize,
+    initial_app_context: Option<String>,
+}
+
+impl LiveUtteranceProgress {
+    fn recover_hold_text(&self, draft_backup: &str) -> String {
+        let joined_segs =
+            crate::domain::sanitize_asr_raw_output(&self.pipelined_segments.join(""));
+        let draft = crate::domain::sanitize_asr_raw_output(&self.live_draft);
+        let backup = crate::domain::sanitize_asr_raw_output(draft_backup);
+
+        let mut best = String::new();
+        for cand in [joined_segs, draft, backup] {
+            if crate::domain::count_content_units(&cand)
+                > crate::domain::count_content_units(&best)
+            {
+                best = cand;
+            }
+        }
+        best
+    }
+}
+
+fn compute_asr_join_timeout_secs(asr_mode: AsrEngineMode, duration_ms: u64) -> u64 {
+    let audio_secs = (duration_ms / 1000).max(1);
+    match asr_mode {
+        AsrEngineMode::SenseVoice => (8 + audio_secs / 2).clamp(10, 30),
+        AsrEngineMode::Qwen3Asr17B => (18 + audio_secs).clamp(22, 55),
+        AsrEngineMode::Qwen3Asr06B | AsrEngineMode::WhisperTurbo => {
+            (15 + (audio_secs * 2) / 3).clamp(18, 45)
+        }
+    }
+}
+
 struct PrePolishState {
     consumed_seg_count: usize,
     polished_chunks: Vec<String>,
@@ -49,9 +91,15 @@ impl HoldWorkerOutcome {
     }
 }
 
+type ActiveAsrWorker = (
+    VoiceOperationToken,
+    Arc<Mutex<LiveUtteranceProgress>>,
+    std::thread::JoinHandle<HoldWorkerOutcome>,
+);
+
 pub struct DictationService {
     recorder: Mutex<Option<(u64, AudioRecorder)>>,
-    asr_worker: Mutex<Option<(VoiceOperationToken, std::thread::JoinHandle<HoldWorkerOutcome>)>>,
+    asr_worker: Mutex<Option<ActiveAsrWorker>>,
     recent_context: Mutex<(String, Option<Instant>, isize)>,
     toggle_session_active: Arc<AtomicBool>,
     operations: VoiceOperations,
@@ -195,9 +243,9 @@ impl DictationService {
             .map_err(|_| "recorder lock poisoned".to_string())?
             .take()
         {
-            let _ = prev_rec.stop();
+            let _ = prev_rec.abort();
         }
-        if let Some((prev_tok, prev_worker)) = self
+        if let Some((prev_tok, _, prev_worker)) = self
             .asr_worker
             .lock()
             .map_err(|_| "asr worker lock poisoned".to_string())?
@@ -342,6 +390,12 @@ impl DictationService {
         let app_clone = app.clone();
         let token_for_asr = token.clone();
         let mode = forced_mode;
+        let progress = Arc::new(Mutex::new(LiveUtteranceProgress {
+            initial_hwnd,
+            initial_app_context: initial_app_context.clone(),
+            ..LiveUtteranceProgress::default()
+        }));
+        let progress_for_worker = Arc::clone(&progress);
         let worker = std::thread::spawn(move || {
             let st_eng = app_clone.state::<super::AppState>();
             let Some(asr_eng) = st_eng.engines.ensure_asr_loaded(
@@ -362,6 +416,11 @@ impl DictationService {
 
             if trigger_mode == TriggerMode::Toggle {
                 let (seg_tx, mut seg_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                let (force_drain_tx, mut force_drain_rx) = tokio::sync::watch::channel(false);
+                if let Ok(mut g) = progress_for_worker.lock() {
+                    g.toggle_seg_tx = Some(seg_tx.clone());
+                    g.toggle_force_drain_tx = Some(force_drain_tx.clone());
+                }
                 let consumer_app = app_clone.clone();
                 let token_for_async = token_for_asr.clone();
                 let toggle_app_ctx = initial_app_context.clone();
@@ -387,11 +446,23 @@ impl DictationService {
                         st.dictation.notify_coordinator_finished(op_id);
                     });
 
-                    while let Some(seg_text) =
-                        run_cancellable(token_for_async.cancel_receiver(), seg_rx.recv())
-                            .await
-                            .flatten()
-                    {
+                    loop {
+                        let next_msg = tokio::select! {
+                            biased;
+                            _ = async {
+                                while !*force_drain_rx.borrow() {
+                                    if force_drain_rx.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => None,
+                            res = run_cancellable(token_for_async.cancel_receiver(), seg_rx.recv()) => {
+                                res.flatten()
+                            }
+                        };
+                        let Some(seg_text) = next_msg else {
+                            break;
+                        };
                         if token_for_async.is_cancelled() {
                             break;
                         }
@@ -407,6 +478,26 @@ impl DictationService {
                             &token_for_async,
                         )
                         .await;
+                    }
+
+                    if !token_for_async.is_cancelled() {
+                        while let Ok(seg_text) = seg_rx.try_recv() {
+                            if token_for_async.is_cancelled() {
+                                break;
+                            }
+                            commit_quick_segment(
+                                consumer_app.clone(),
+                                seg_text,
+                                String::new(),
+                                initial_hwnd,
+                                toggle_app_ctx.clone(),
+                                false,
+                                "连续语音输入",
+                                false,
+                                &token_for_async,
+                            )
+                            .await;
+                        }
                     }
 
                     let st = consumer_app.state::<super::AppState>();
@@ -434,8 +525,13 @@ impl DictationService {
                         break;
                     }
                     let step = session.accept_samples(&chunk);
-                    for seg in step.committed_segments {
-                        let _ = seg_tx.send(seg);
+                    for seg in &step.committed_segments {
+                        let _ = seg_tx.send(seg.clone());
+                    }
+                    if !step.committed_segments.is_empty() || step.live_draft != last_emitted {
+                        if let Ok(mut g) = progress_for_worker.lock() {
+                            g.uncommitted_toggle_draft = step.live_draft.clone();
+                        }
                     }
                     if step.live_draft != last_emitted {
                         last_emitted = step.live_draft.clone();
@@ -460,10 +556,17 @@ impl DictationService {
                     st.bus.append_diag("[dictation] toggle_finish_tail_start");
                     if !token_for_asr.is_cancelled() {
                         if let Some(tail) = session.finish_tail() {
+                            if let Ok(mut g) = progress_for_worker.lock() {
+                                g.uncommitted_toggle_draft.clear();
+                            }
                             let _ = seg_tx.send(tail);
                         }
                     }
                     st.bus.append_diag("[dictation] toggle_finish_tail_done");
+                }
+                if let Ok(mut g) = progress_for_worker.lock() {
+                    g.toggle_seg_tx = None;
+                    g.toggle_force_drain_tx = None;
                 }
                 drop(seg_tx);
 
@@ -500,27 +603,51 @@ impl DictationService {
                     })
                     .ok();
                 let stop_pre_polish = Arc::new(AtomicBool::new(false));
-                let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none()
-                    && pre_polish_cfg
+                let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none() {
+                    let (raw_tx, mut raw_rx) =
+                        tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
+                    let pre_pair = if pre_polish_cfg
                         .as_ref()
                         .is_some_and(|c| c.3 != PunctuationStyle::RawNoPunct)
-                {
-                    let (ltx, lrx) = tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-                    let cfg = pre_polish_cfg.expect("checked is_some");
-                    let handle = spawn_hold_pre_polish_task(
-                        token_for_asr.clone(),
-                        Arc::clone(&stop_pre_polish),
-                        lrx,
-                        cfg.0,
-                        cfg.1,
-                        cfg.2,
-                        cfg.3,
-                        cfg.4,
-                        (!cfg.5.is_empty()).then_some(cfg.5),
-                        initial_app_context.clone(),
-                        cfg.6,
-                    );
-                    (Some(ltx), Some(handle))
+                    {
+                        let (ptx, prx) =
+                            tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
+                        let cfg = pre_polish_cfg.expect("checked is_some");
+                        let handle = spawn_hold_pre_polish_task(
+                            token_for_asr.clone(),
+                            Arc::clone(&stop_pre_polish),
+                            prx,
+                            cfg.0,
+                            cfg.1,
+                            cfg.2,
+                            cfg.3,
+                            cfg.4,
+                            (!cfg.5.is_empty()).then_some(cfg.5),
+                            initial_app_context.clone(),
+                            cfg.6,
+                        );
+                        (Some(ptx), Some(handle))
+                    } else {
+                        (None, None)
+                    };
+                    let progress_collector = Arc::clone(&progress_for_worker);
+                    let collector_token = token_for_asr.clone();
+                    let pre_tx_opt = pre_pair.0;
+                    tauri::async_runtime::spawn(async move {
+                        while let Some(item) =
+                            run_cancellable(collector_token.cancel_receiver(), raw_rx.recv())
+                                .await
+                                .flatten()
+                        {
+                            if let Ok(mut g) = progress_collector.lock() {
+                                g.pipelined_segments.push(item.1.clone());
+                            }
+                            if let Some(ref pre_tx) = pre_tx_opt {
+                                let _ = pre_tx.send(item);
+                            }
+                        }
+                    });
+                    (Some(raw_tx), pre_pair.1)
                 } else {
                     (None, None)
                 };
@@ -560,6 +687,11 @@ impl DictationService {
                             }
                         }
 
+                        if let Ok(mut g) = progress_for_worker.lock() {
+                            g.live_draft = draft.clone();
+                            g.typed_in_dialog = typed_in_dialog.clone();
+                        }
+
                         let st = app_clone.state::<super::AppState>();
                         st.dictation.operations.update_if_active(&token_for_asr, || {
                             let _ = st.bus.write_runtime(|rt| {
@@ -579,6 +711,11 @@ impl DictationService {
                     session.finish_pass2_with_segments()
                 };
                 if !cancelled && !token_for_asr.is_cancelled() {
+                    if !pass2.full_text.is_empty() {
+                        if let Ok(mut g) = progress_for_worker.lock() {
+                            g.live_draft = pass2.full_text.clone();
+                        }
+                    }
                     let st = app_clone.state::<super::AppState>();
                     st.dictation.operations.update_if_active(&token_for_asr, || {
                         let _ = st.bus.write_runtime(|rt| {
@@ -703,7 +840,7 @@ impl DictationService {
         });
 
         if let Ok(mut worker_guard) = self.asr_worker.lock() {
-            *worker_guard = Some((token.clone(), worker));
+            *worker_guard = Some((token.clone(), progress, worker));
         }
 
         let mut snapshot: Option<AppSnapshot> = None;
@@ -741,7 +878,7 @@ impl DictationService {
             rec_guard.take()
         };
         let result = match recorder {
-            Some((_, rec)) => rec.stop(),
+            Some((_, rec)) => rec.abort(),
             None => AudioStopResult {
                 sample_count: 0,
                 duration_ms: 0,
@@ -757,7 +894,7 @@ impl DictationService {
             worker_guard.take()
         };
         let finish = worker
-            .and_then(|(_, h)| h.join().ok())
+            .and_then(|(_, _, h)| h.join().ok())
             .map(|o| o.worker)
             .unwrap_or(WorkerFinish {
                 final_raw_text: String::new(),
@@ -813,7 +950,7 @@ impl DictationService {
                 .lock()
                 .map_err(|_| "asr worker lock poisoned".to_string())?;
             match worker_guard.as_ref() {
-                Some((tok, _)) if tok.id() == expected_op_id => worker_guard.take(),
+                Some((tok, _, _)) if tok.id() == expected_op_id => worker_guard.take(),
                 _ => None,
             }
         };
@@ -848,7 +985,7 @@ impl DictationService {
             },
         };
 
-        let Some((token, worker_handle)) = worker else {
+        let Some((token, progress, worker_handle)) = worker else {
             self.notify_coordinator_finished(expected_op_id);
             return Ok(result);
         };
@@ -863,40 +1000,47 @@ impl DictationService {
 
         if active_trigger == Some(TriggerMode::Toggle) && mode == InputMode::Quick {
             // Toggle mode's consumer task owns finish/idle transition and notify_coordinator_finished;
-            // monitor the worker here only to invalidate hung ASR if finish_tail exceeds timeout.
+            // on tail-decode timeout, flush uncommitted tail draft directly to the consumer instead
+            // of discarding the session or invalidating the ASR engine.
             let app_clone = app.clone();
             let toggle_token = token.clone();
+            let progress_for_toggle = Arc::clone(&progress);
+            let audio_duration_ms = result.duration_ms;
             tauri::async_runtime::spawn(async move {
-                let asr_timeout_secs = match asr_mode {
-                    AsrEngineMode::SenseVoice => 6,
-                    _ => 12,
-                };
+                let asr_timeout_secs = compute_asr_join_timeout_secs(asr_mode, audio_duration_ms);
                 let joined = run_cancellable(
                     toggle_token.cancel_receiver(),
                     tokio::time::timeout(
                         Duration::from_secs(asr_timeout_secs),
-                        tauri::async_runtime::spawn_blocking(move || worker_handle.join().ok()),
+                        tauri::async_runtime::spawn_blocking(move || worker_handle.join().is_ok()),
                     ),
                 )
                 .await;
-                if let Some(Err(_)) = joined {
+                let worker_panicked = matches!(joined, Some(Ok(Ok(false))) | Some(Ok(Err(_))));
+                if matches!(joined, Some(Err(_))) || worker_panicked {
                     let st_inner = app_clone.state::<super::AppState>();
-                    st_inner
-                        .bus
-                        .append_diag(&format!("[dictation] WARN toggle_asr_join_timeout ({asr_timeout_secs}s)"));
-                    st_inner.engines.invalidate_asr();
-                    st_inner.dictation.operations.cancel_if_current(&toggle_token, || {
-                        let _ = st_inner.bus.write_runtime(|rt| {
-                            rt.phase = AppPhase::Idle;
-                            rt.active_trigger_mode = None;
-                            rt.partial_text.clear();
-                        });
-                        st_inner.bus.emit_snapshot(&app_clone);
-                        st_inner.bus.hide_overlay_for_op(&app_clone, expected_op_id);
-                    });
-                    st_inner
-                        .dictation
-                        .notify_coordinator_finished(expected_op_id);
+                    if worker_panicked {
+                        st_inner
+                            .bus
+                            .append_diag("[dictation] WARN toggle_asr_worker_panicked");
+                        st_inner.engines.invalidate_asr();
+                    } else {
+                        st_inner.bus.append_diag(&format!(
+                            "[dictation] WARN toggle_asr_join_timeout ({asr_timeout_secs}s); draining live tail draft"
+                        ));
+                    }
+                    if let Ok(mut g) = progress_for_toggle.lock() {
+                        let tail = std::mem::take(&mut g.uncommitted_toggle_draft);
+                        let clean_tail = crate::domain::sanitize_asr_raw_output(&tail);
+                        if let Some(tx) = g.toggle_seg_tx.take() {
+                            if !clean_tail.is_empty() {
+                                let _ = tx.send(clean_tail);
+                            }
+                        }
+                        if let Some(drain_tx) = g.toggle_force_drain_tx.take() {
+                            let _ = drain_tx.send_replace(true);
+                        }
+                    }
                 }
             });
             return Ok(result);
@@ -952,15 +1096,12 @@ impl DictationService {
                 let st_inner = app_clone.state::<super::AppState>();
                 st_inner.bus.append_diag("[dictation] 1_asr_join_start");
                 let join_started = Instant::now();
-                let asr_timeout_secs = match asr_mode {
-                    AsrEngineMode::SenseVoice => 6,
-                    _ => 12,
-                };
+                let asr_timeout_secs = compute_asr_join_timeout_secs(asr_mode, result.duration_ms);
                 let join_res = run_cancellable(
                     token_for_async.cancel_receiver(),
                     tokio::time::timeout(
                         Duration::from_secs(asr_timeout_secs),
-                        tauri::async_runtime::spawn_blocking(move || worker_handle.join().ok()),
+                        tauri::async_runtime::spawn_blocking(move || worker_handle.join()),
                     ),
                 )
                 .await;
@@ -973,25 +1114,54 @@ impl DictationService {
                 }
 
                 let mut outcome = match timed_join {
-                    Ok(joined) => joined.ok().flatten().unwrap_or_else(|| {
-                        HoldWorkerOutcome::from_worker(WorkerFinish {
-                            final_raw_text: String::new(),
-                            typed_in_dialog: String::new(),
-                            initial_hwnd: 0,
-                            initial_app_context: None,
-                        })
-                    }),
-                    Err(_) => {
-                        let draft_chars = draft_backup.chars().count();
-                        st_inner.bus.append_diag(&format!(
-                            "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) fallback_draft_chars={draft_chars}"
-                        ));
+                    Ok(Ok(Ok(out))) => out,
+                    Ok(Ok(Err(_panic))) => {
+                        st_inner
+                            .bus
+                            .append_diag("[dictation] WARN 2_asr_worker_panicked; recovering live progress");
                         st_inner.engines.invalidate_asr();
+                        if let Ok(g) = progress.lock() {
+                            HoldWorkerOutcome::from_worker(WorkerFinish {
+                                final_raw_text: g.recover_hold_text(&draft_backup),
+                                typed_in_dialog: g.typed_in_dialog.clone(),
+                                initial_hwnd: g.initial_hwnd,
+                                initial_app_context: g.initial_app_context.clone(),
+                            })
+                        } else {
+                            HoldWorkerOutcome::from_worker(WorkerFinish {
+                                final_raw_text: crate::domain::sanitize_asr_raw_output(&draft_backup),
+                                typed_in_dialog: String::new(),
+                                initial_hwnd: 0,
+                                initial_app_context: None,
+                            })
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        let (recovered_text, typed_in_dialog, rec_hwnd, rec_ctx) =
+                            if let Ok(g) = progress.lock() {
+                                (
+                                    g.recover_hold_text(&draft_backup),
+                                    g.typed_in_dialog.clone(),
+                                    g.initial_hwnd,
+                                    g.initial_app_context.clone(),
+                                )
+                            } else {
+                                (
+                                    crate::domain::sanitize_asr_raw_output(&draft_backup),
+                                    String::new(),
+                                    0,
+                                    None,
+                                )
+                            };
+                        st_inner.bus.append_diag(&format!(
+                            "[dictation] WARN 2_asr_join_timeout ({asr_timeout_secs}s) recovered_chars={}",
+                            recovered_text.chars().count()
+                        ));
                         HoldWorkerOutcome::from_worker(WorkerFinish {
-                            final_raw_text: draft_backup,
-                            typed_in_dialog: String::new(),
-                            initial_hwnd: 0,
-                            initial_app_context: None,
+                            final_raw_text: recovered_text,
+                            typed_in_dialog,
+                            initial_hwnd: rec_hwnd,
+                            initial_app_context: rec_ctx,
                         })
                     }
                 };
@@ -1486,7 +1656,7 @@ async fn commit_quick_segment(
     }
 
     let op_id = token.id();
-    let raw_trimmed = raw_text.trim().to_string();
+    let raw_trimmed = crate::domain::sanitize_asr_raw_output(&raw_text);
     let state = app.state::<super::AppState>();
 
     if raw_trimmed.is_empty() || llm::is_pure_filler(&raw_trimmed) {
@@ -1665,7 +1835,19 @@ async fn commit_quick_segment(
                 state.bus.append_diag(&note);
             }
 
-            let cleaned_was_empty = cleaned_text.is_empty();
+            let (cleaned_text, cleaned_was_empty) = if cleaned_text.trim().is_empty() {
+                let rescued = crate::domain::deterministic_clean_dictation(&raw_trimmed);
+                if rescued.is_empty() {
+                    (String::new(), true)
+                } else {
+                    state.bus.append_diag(
+                        "[dictation] completeness_guard rescued empty cleaned_text before delivery",
+                    );
+                    (rescued, false)
+                }
+            } else {
+                (cleaned_text, false)
+            };
             let (delivery, copied_fallback, delivered_into_field) = if cleaned_was_empty {
                 ("整理后为空跳过".to_string(), false, false)
             } else {
@@ -2068,6 +2250,7 @@ fn spawn_hold_pre_polish_task(
                 continue;
             }
 
+            let batch_has_content = !crate::domain::deterministic_clean_dictation(&batch_raw).is_empty();
             let chunk_prev_ctx = state
                 .polished_chunks
                 .last()
@@ -2097,6 +2280,10 @@ fn spawn_hold_pre_polish_task(
             };
             match outcome {
                 PipelineOutcome::EmptyOrFiller => {
+                    if batch_has_content {
+                        state.had_fallback = true;
+                        break;
+                    }
                     state.consumed_seg_count = last_idx + 1;
                 }
                 PipelineOutcome::Completed {
@@ -2108,7 +2295,9 @@ fn spawn_hold_pre_polish_task(
                     ..
                 } => {
                     state.diag_notes.extend(diag_notes);
-                    if local_fallback_notice.is_some() {
+                    if local_fallback_notice.is_some()
+                        || (cleaned_text.trim().is_empty() && batch_has_content)
+                    {
                         state.had_fallback = true;
                         break;
                     }
@@ -2258,7 +2447,12 @@ async fn try_commit_pre_polished_hold(
                 return true;
             };
             match tail_out {
-                PipelineOutcome::EmptyOrFiller => {}
+                PipelineOutcome::EmptyOrFiller => {
+                    let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
+                    if !tail_det.is_empty() {
+                        pre.polished_chunks.push(tail_det);
+                    }
+                }
                 PipelineOutcome::Completed {
                     cleaned_text,
                     duration_ms,
@@ -2270,6 +2464,11 @@ async fn try_commit_pre_polished_hold(
                     pre.diag_notes.extend(diag_notes);
                     if !cleaned_text.trim().is_empty() {
                         pre.polished_chunks.push(cleaned_text);
+                    } else {
+                        let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
+                        if !tail_det.is_empty() {
+                            pre.polished_chunks.push(tail_det);
+                        }
                     }
                     pre.total_llm_ms = pre.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
                     if pre.model_used.is_empty() {
@@ -2300,7 +2499,7 @@ async fn try_commit_pre_polished_hold(
     }
 
     let final_text = stitch_polished_chunks(&pre.polished_chunks, punctuation_style);
-    if final_text.is_empty() {
+    if final_text.is_empty() || crate::domain::is_dictation_output_truncated(&raw_trimmed, &final_text) {
         return false;
     }
 
@@ -2528,5 +2727,25 @@ mod tests {
             ),
             "你好世界测试完成"
         );
+    }
+
+    #[test]
+    fn dynamic_asr_timeout_and_live_progress_recovery_preserve_long_utterances() {
+        assert_eq!(compute_asr_join_timeout_secs(AsrEngineMode::SenseVoice, 2_000), 10);
+        assert_eq!(compute_asr_join_timeout_secs(AsrEngineMode::Qwen3Asr06B, 30_000), 35);
+        assert_eq!(compute_asr_join_timeout_secs(AsrEngineMode::Qwen3Asr17B, 30_000), 48);
+
+        let mut progress = LiveUtteranceProgress {
+            live_draft: "language Chinese<asr_text>前面两句话在这里，后面最后一句也要完整保留下来。".to_string(),
+            pipelined_segments: vec!["前面两句话在这里，".to_string()],
+            ..LiveUtteranceProgress::default()
+        };
+        assert_eq!(
+            progress.recover_hold_text("前面"),
+            "前面两句话在这里，后面最后一句也要完整保留下来。"
+        );
+
+        progress.live_draft.clear();
+        assert_eq!(progress.recover_hold_text("前面"), "前面两句话在这里，");
     }
 }

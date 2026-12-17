@@ -361,19 +361,101 @@ pub fn preferred_asr_providers() -> Vec<&'static str> {
 }
 
 pub fn optimal_asr_threads() -> (i32, i32) {
-    #[cfg(target_os = "macos")]
-    {
-        return (2, 4);
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let paraformer = (cores / 4).clamp(2, 4) as i32;
+    let sense_voice = if cfg!(target_os = "macos") {
+        ((cores * 3) / 4).clamp(4, 8) as i32
+    } else {
+        (cores / 2).clamp(4, 8) as i32
+    };
+    (paraformer, sense_voice)
+}
+
+fn qwen3_language_option(norm_lang: &str) -> Option<&'static str> {
+    match norm_lang {
+        "zh" => Some("Chinese"),
+        "yue" => Some("Cantonese"),
+        "en" => Some("English"),
+        "ja" => Some("Japanese"),
+        "ko" => Some("Korean"),
+        _ => None,
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let paraformer = (cores / 4).clamp(2, 4) as i32;
-        let sense_voice = (cores / 2).clamp(4, 8) as i32;
-        (paraformer, sense_voice)
+}
+
+pub(crate) fn has_audible_speech(samples: &[f32], min_len: usize) -> bool {
+    if samples.len() < min_len {
+        return false;
     }
+    let mut peak = 0.0_f32;
+    let mut sq_sum = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        let d = s as f64;
+        sq_sum += d * d;
+    }
+    let rms = (sq_sum / samples.len() as f64).sqrt() as f32;
+    peak >= 0.014 && rms >= 0.0032
+}
+
+/// Splits long audio segments (> `max_chunk_samples`) along low-energy pause valleys
+/// so autoregressive Qwen3-ASR never exceeds its token/KV budget.
+pub(crate) fn split_audio_at_energy_valleys(
+    samples: &[f32],
+    max_chunk_samples: usize,
+) -> Vec<&[f32]> {
+    if samples.len() <= max_chunk_samples || max_chunk_samples < 3_200 {
+        return vec![samples];
+    }
+
+    const WIN: usize = 320;
+    const STEP: usize = 160;
+    let tail_grace = SAMPLE_RATE_HZ as usize;
+    let mut chunks = Vec::new();
+    let mut cursor = 0_usize;
+
+    while cursor < samples.len() {
+        let remaining = samples.len() - cursor;
+        if remaining <= max_chunk_samples.saturating_add(tail_grace) {
+            chunks.push(&samples[cursor..]);
+            break;
+        }
+
+        let search_start = cursor + (max_chunk_samples * 7) / 10;
+        let search_end = (cursor + max_chunk_samples).min(samples.len());
+        let mut best_split = search_end;
+        let mut best_energy = f64::INFINITY;
+
+        if search_end >= search_start + WIN {
+            let mut pos = search_start;
+            while pos + WIN <= search_end {
+                let energy: f64 = samples[pos..pos + WIN]
+                    .iter()
+                    .map(|&s| {
+                        let d = s as f64;
+                        d * d
+                    })
+                    .sum();
+                if energy < best_energy {
+                    best_energy = energy;
+                    best_split = pos + WIN / 2;
+                }
+                pos += STEP;
+            }
+        }
+
+        if best_split <= cursor {
+            best_split = search_end;
+        }
+        chunks.push(&samples[cursor..best_split]);
+        cursor = best_split;
+    }
+
+    chunks
 }
 
 pub struct StreamingAsrEngine {
@@ -571,43 +653,76 @@ impl StreamingAsrEngine {
             return String::new();
         }
 
-        if let Some(recognizer) = &self.offline_precise {
+        if self.offline_precise.is_some() {
             if samples_16k.len() <= SENSE_VOICE_DIRECT_MAX_SAMPLES {
-                return decode_offline_precise(recognizer, self.offline_is_qwen3, "", samples_16k)
-                    .unwrap_or_default();
+                return self.decode_precise_segment("", samples_16k).unwrap_or_default();
             }
             if let Some(vad_path) = &self.vad_path {
-                if let Some(text) =
-                    decode_long_via_vad(recognizer, self.offline_is_qwen3, "", vad_path, samples_16k)
-                {
+                if let Some(text) = decode_long_via_vad(self, "", vad_path, samples_16k) {
                     return text;
                 }
             }
-            let mut parts = Vec::new();
-            for chunk in samples_16k.chunks(SENSE_VOICE_DIRECT_MAX_SAMPLES) {
-                if let Some(text) =
-                    decode_offline_precise(recognizer, self.offline_is_qwen3, "", chunk)
-                {
-                    parts.push(text);
-                }
+            if let Some(text) = self.decode_precise_segment("", samples_16k) {
+                return text;
             }
-            return join_sentences(&parts).unwrap_or_default();
         }
 
         if let Some(recognizer) = &self.online_draft {
-            let stream = recognizer.create_stream();
-            stream.accept_waveform(SAMPLE_RATE_HZ, samples_16k);
-            let tail_silence = vec![0.0_f32; 6400];
-            stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
-            stream.input_finished();
-            drain_online_decode(recognizer, &stream);
-            return recognizer
-                .get_result(&stream)
-                .map(|r| r.text.trim().to_string())
-                .unwrap_or_default();
+            return decode_online_buffer(recognizer, samples_16k).unwrap_or_default();
         }
 
         String::new()
+    }
+
+    pub(crate) fn decode_precise_segment(&self, hotwords_csv: &str, samples: &[f32]) -> Option<String> {
+        if samples.len() < 1600 {
+            return None;
+        }
+        let peak = samples
+            .iter()
+            .copied()
+            .map(f32::abs)
+            .fold(0.0_f32, f32::max);
+        if peak <= 0.006 {
+            return None;
+        }
+
+        let max_chunk = if self.offline_is_qwen3 {
+            SAMPLE_RATE_HZ as usize * 10
+        } else {
+            SAMPLE_RATE_HZ as usize * 20
+        };
+        let lang_opt = qwen3_language_option(&self.language);
+        let mut parts = Vec::new();
+
+        for sub in split_audio_at_energy_valleys(samples, max_chunk) {
+            let precise = self.offline_precise.as_ref().and_then(|recognizer| {
+                decode_offline_precise(recognizer, self.offline_is_qwen3, lang_opt, hotwords_csv, sub)
+            });
+            if let Some(text) = precise {
+                parts.push(text);
+                continue;
+            }
+            if has_audible_speech(sub, 4_800) {
+                if let Some(ref pf) = self.online_draft {
+                    if let Some(pf_text) = decode_online_buffer(pf, sub) {
+                        if !crate::llm::is_pure_filler(&pf_text) {
+                            parts.push(pf_text);
+                        }
+                    }
+                }
+            }
+        }
+
+        join_sentences(&parts)
+    }
+
+    pub(crate) fn offline_speech_max_duration_secs(&self) -> f32 {
+        if self.offline_is_qwen3 {
+            10.0
+        } else {
+            14.0
+        }
     }
 
     #[allow(dead_code)]
@@ -645,34 +760,31 @@ impl StreamingAsrEngine {
                     let mut vad_cfg = VadModelConfig::default();
                     vad_cfg.silero_vad = SileroVadModelConfig {
                         model: Some(vp.clone()),
-                        threshold: 0.45,
-                        min_silence_duration: 0.55,
+                        threshold: 0.38,
+                        min_silence_duration: 0.48,
                         min_speech_duration: 0.20,
                         window_size: VAD_WINDOW_SAMPLES as i32,
-                        max_speech_duration: 15.0,
+                        max_speech_duration: self.offline_speech_max_duration_secs(),
                     };
                     vad_cfg.sample_rate = SAMPLE_RATE_HZ;
                     vad_cfg.num_threads = 1;
                     vad_cfg.provider = Some("cpu".to_string());
 
-                    if let Some(detector) = VoiceActivityDetector::create(&vad_cfg, 60.0) {
+                    if let Some(detector) = VoiceActivityDetector::create(&vad_cfg, 120.0) {
                         let (tx, rx) = std::sync::mpsc::channel::<Vec<f32>>();
                         let engine_bg = Arc::clone(self);
                         let hw_for_bg = hotwords_csv.clone();
                         let cancel_bg = Arc::clone(&cancel_flag);
                         let worker = std::thread::spawn(move || {
                             let mut parts = Vec::new();
-                            if let Some(ref recognizer) = engine_bg.offline_precise {
+                            if engine_bg.offline_precise.is_some() {
                                 while let Ok(seg) = rx.recv() {
                                     if cancel_bg.load(Ordering::Acquire) {
                                         break;
                                     }
-                                    if let Some(text) = decode_offline_precise(
-                                        recognizer,
-                                        engine_bg.offline_is_qwen3,
-                                        &hw_for_bg,
-                                        &seg,
-                                    ) {
+                                    if let Some(text) =
+                                        engine_bg.decode_precise_segment(&hw_for_bg, &seg)
+                                    {
                                         if cancel_bg.load(Ordering::Acquire) {
                                             break;
                                         }
@@ -704,6 +816,7 @@ impl StreamingAsrEngine {
             pcm_buf: Vec::with_capacity(SAMPLE_RATE_HZ as usize * 8),
             vad,
             pending_vad: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
+            vad_covered_end_samples: 0,
             pipelined_tx,
             pipelined_worker,
             pipelined_segments_sent: 0,
@@ -737,16 +850,16 @@ impl StreamingAsrEngine {
                 let mut vad_cfg = VadModelConfig::default();
                 vad_cfg.silero_vad = SileroVadModelConfig {
                     model: Some(vp.clone()),
-                    threshold: 0.45,
-                    min_silence_duration: 1.2,
-                    min_speech_duration: 0.25,
+                    threshold: 0.38,
+                    min_silence_duration: 0.70,
+                    min_speech_duration: 0.20,
                     window_size: VAD_WINDOW_SAMPLES as i32,
-                    max_speech_duration: 18.0,
+                    max_speech_duration: self.offline_speech_max_duration_secs(),
                 };
                 vad_cfg.sample_rate = SAMPLE_RATE_HZ;
                 vad_cfg.num_threads = 1;
                 vad_cfg.provider = Some("cpu".to_string());
-                VoiceActivityDetector::create(&vad_cfg, 30.0).map(Mutex::new)
+                VoiceActivityDetector::create(&vad_cfg, 120.0).map(Mutex::new)
             })
         } else {
             None
@@ -757,7 +870,8 @@ impl StreamingAsrEngine {
             stream,
             vad,
             pending_vad: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
-            current_seg_fallback: Vec::with_capacity(SAMPLE_RATE_HZ as usize * 6),
+            current_seg_fallback: Vec::with_capacity(SAMPLE_RATE_HZ as usize * 8),
+            pending_online_drafts: Vec::new(),
             whisper_cfg,
             hotwords_csv,
         }
@@ -890,6 +1004,7 @@ pub struct QuickTwoPassSession {
     pcm_buf: Vec<f32>,
     vad: Option<Mutex<VoiceActivityDetector>>,
     pending_vad: Vec<f32>,
+    vad_covered_end_samples: usize,
     pipelined_tx: Option<std::sync::mpsc::Sender<Vec<f32>>>,
     pipelined_worker: Option<std::thread::JoinHandle<Vec<String>>>,
     pipelined_segments_sent: usize,
@@ -905,13 +1020,28 @@ impl Drop for QuickTwoPassSession {
     }
 }
 
+fn is_pass2_truncated(pass1_full_text: &str, pass2_text: &str) -> bool {
+    let pass1_units = crate::domain::count_content_units(pass1_full_text);
+    let pass2_units = crate::domain::count_content_units(pass2_text);
+    if pass1_units >= 10 && pass2_units == 0 {
+        return true;
+    }
+    if pass1_units >= 16
+        && pass1_units.saturating_sub(pass2_units) >= 8
+        && pass2_units.saturating_mul(100) < pass1_units.saturating_mul(62)
+    {
+        return true;
+    }
+    pass1_units >= 36 && crate::domain::is_dictation_output_truncated(pass1_full_text, pass2_text)
+}
+
 impl QuickTwoPassSession {
     pub fn cancel(&mut self) {
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.pipelined_tx.take();
     }
     /// Feed 16kHz audio during key-hold, returning Pass-1 live draft while pipelining
-    /// completed VAD segments to SenseVoice in the background.
+    /// completed VAD segments to SenseVoice / Qwen3-ASR in the background.
     pub fn accept_samples(&mut self, samples_16k: &[f32]) -> String {
         if !samples_16k.is_empty() && self.pcm_buf.len() < QUICK_MAX_BUFFER_SAMPLES {
             let remaining = QUICK_MAX_BUFFER_SAMPLES - self.pcm_buf.len();
@@ -928,6 +1058,11 @@ impl QuickTwoPassSession {
                         vad_guard.accept_waveform(&window);
                         while !vad_guard.is_empty() {
                             if let Some(seg) = vad_guard.front() {
+                                let seg_end = (seg.start().max(0) as usize)
+                                    .saturating_add(seg.samples().len());
+                                self.vad_covered_end_samples = self
+                                    .vad_covered_end_samples
+                                    .max(seg_end.min(self.pcm_buf.len()));
                                 if tx.send(seg.samples().to_vec()).is_ok() {
                                     self.pipelined_segments_sent += 1;
                                 }
@@ -947,7 +1082,7 @@ impl QuickTwoPassSession {
 
             let current = recognizer
                 .get_result(stream)
-                .map(|r| r.text.trim().to_string())
+                .map(|r| crate::domain::sanitize_asr_raw_output(&r.text))
                 .unwrap_or_default();
 
             if recognizer.is_endpoint(stream) {
@@ -964,7 +1099,26 @@ impl QuickTwoPassSession {
         String::new()
     }
 
-    /// On key release, flush only the remaining tail VAD segment and join pipelined SenseVoice results.
+    fn flush_pass1_full_text(&mut self) -> String {
+        if let (Some(recognizer), Some(stream)) = (&self.engine.online_draft, &self.stream) {
+            let tail_silence = vec![0.0_f32; 6400];
+            stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
+            stream.input_finished();
+            drain_online_decode(recognizer, stream);
+            let current = recognizer
+                .get_result(stream)
+                .map(|r| crate::domain::sanitize_asr_raw_output(&r.text))
+                .unwrap_or_default();
+            return crate::domain::sanitize_asr_raw_output(&join_draft_parts(
+                &self.committed_drafts,
+                &current,
+            ));
+        }
+        crate::domain::sanitize_asr_raw_output(&self.committed_drafts.join(""))
+    }
+
+    /// On key release, flush remaining tail audio, join pipelined Pass-2 results, and align
+    /// against complete flushed Pass-1 draft so tail sentences are never dropped.
     #[allow(dead_code)]
     pub fn finish_pass2(&mut self) -> String {
         self.finish_pass2_with_segments().full_text
@@ -980,28 +1134,25 @@ impl QuickTwoPassSession {
             return QuickPass2Finish::default();
         }
 
-        let pass1_committed_chars: usize = self
-            .committed_drafts
-            .iter()
-            .map(|s| s.chars().count())
-            .sum();
+        let pass1_full_text = self.flush_pass1_full_text();
+        let has_pass1 = self.engine.online_draft.is_some();
         let mut fallback_truncated_pass2: Option<String> = None;
 
         if let Some(ref wcfg) = self.whisper_cfg {
             if let Some(text) =
                 decode_via_whisper(wcfg, self.engine.vad_path.as_deref(), &self.pcm_buf)
             {
-                let pass2_chars = text.chars().count();
-                let truncated = pass1_committed_chars >= 30
-                    && pass2_chars.saturating_mul(100) < pass1_committed_chars.saturating_mul(45);
-                if !truncated || self.engine.online_draft.is_none() {
-                    return QuickPass2Finish {
-                        full_text: text,
-                        segments: Vec::new(),
-                        from_pipelined_vad: false,
-                    };
+                let clean = crate::domain::sanitize_asr_raw_output(&text);
+                if !clean.is_empty() {
+                    if !has_pass1 || !is_pass2_truncated(&pass1_full_text, &clean) {
+                        return QuickPass2Finish {
+                            full_text: clean,
+                            segments: Vec::new(),
+                            from_pipelined_vad: false,
+                        };
+                    }
+                    fallback_truncated_pass2 = Some(clean);
                 }
-                fallback_truncated_pass2 = Some(text);
             }
         }
 
@@ -1021,6 +1172,11 @@ impl QuickTwoPassSession {
                 vad_guard.flush();
                 while !vad_guard.is_empty() {
                     if let Some(seg) = vad_guard.front() {
+                        let seg_end = (seg.start().max(0) as usize)
+                            .saturating_add(seg.samples().len());
+                        self.vad_covered_end_samples = self
+                            .vad_covered_end_samples
+                            .max(seg_end.min(self.pcm_buf.len()));
                         if tx.send(seg.samples().to_vec()).is_ok() {
                             self.pipelined_segments_sent += 1;
                         }
@@ -1028,16 +1184,21 @@ impl QuickTwoPassSession {
                     vad_guard.pop();
                 }
             }
+
+            // If VAD dropped soft speech right before key release, queue the uncovered audio tail too.
+            let tail_start = self.vad_covered_end_samples.min(self.pcm_buf.len());
+            if self.pcm_buf.len().saturating_sub(tail_start) >= 2_400 {
+                let tail_slice = &self.pcm_buf[tail_start..];
+                if has_audible_speech(tail_slice, 2_400) && tx.send(tail_slice.to_vec()).is_ok() {
+                    self.pipelined_segments_sent += 1;
+                }
+            }
             drop(tx);
 
             if let Some(worker) = self.pipelined_worker.take() {
                 if let Ok(parts) = worker.join() {
                     if let Some(text) = join_sentences(&parts) {
-                        let pass2_chars = text.chars().count();
-                        let truncated = pass1_committed_chars >= 30
-                            && pass2_chars.saturating_mul(100)
-                                < pass1_committed_chars.saturating_mul(45);
-                        if !truncated || self.engine.online_draft.is_none() {
+                        if !has_pass1 || !is_pass2_truncated(&pass1_full_text, &text) {
                             return QuickPass2Finish {
                                 full_text: text,
                                 segments: parts,
@@ -1055,74 +1216,42 @@ impl QuickTwoPassSession {
             }
         }
 
-        if let Some(recognizer) = &self.engine.offline_precise {
-            if self.pcm_buf.len() >= 2400 {
-                let peak = self
-                    .pcm_buf
-                    .iter()
-                    .copied()
-                    .map(f32::abs)
-                    .fold(0.0_f32, f32::max);
-                if peak > 0.008 {
-                    let pass2_opt = if self.pcm_buf.len() <= SENSE_VOICE_DIRECT_MAX_SAMPLES {
-                        decode_offline_precise(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            &self.hotwords_csv,
-                            &self.pcm_buf,
-                        )
-                    } else if let Some(vad_path) = &self.engine.vad_path {
-                        decode_long_via_vad(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            &self.hotwords_csv,
-                            vad_path,
-                            &self.pcm_buf,
-                        )
-                    } else {
-                        decode_offline_precise(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            &self.hotwords_csv,
-                            &self.pcm_buf,
-                        )
-                    };
-                    if let Some(text) = pass2_opt {
-                        let pass2_chars = text.chars().count();
-                        let truncated = pass1_committed_chars >= 30
-                            && pass2_chars.saturating_mul(100)
-                                < pass1_committed_chars.saturating_mul(45);
-                        if !truncated || self.engine.online_draft.is_none() {
-                            return QuickPass2Finish {
-                                full_text: text,
-                                segments: Vec::new(),
-                                from_pipelined_vad: false,
-                            };
-                        }
-                        fallback_truncated_pass2 = Some(text);
+        if self.engine.offline_precise.is_some() && self.pcm_buf.len() >= 2400 {
+            let peak = self
+                .pcm_buf
+                .iter()
+                .copied()
+                .map(f32::abs)
+                .fold(0.0_f32, f32::max);
+            if peak > 0.008 {
+                let pass2_opt = if self.pcm_buf.len() <= SENSE_VOICE_DIRECT_MAX_SAMPLES {
+                    self.engine
+                        .decode_precise_segment(&self.hotwords_csv, &self.pcm_buf)
+                } else if let Some(vad_path) = &self.engine.vad_path {
+                    decode_long_via_vad(&self.engine, &self.hotwords_csv, vad_path, &self.pcm_buf)
+                } else {
+                    self.engine
+                        .decode_precise_segment(&self.hotwords_csv, &self.pcm_buf)
+                };
+                if let Some(text) = pass2_opt {
+                    if !has_pass1 || !is_pass2_truncated(&pass1_full_text, &text) {
+                        return QuickPass2Finish {
+                            full_text: text,
+                            segments: Vec::new(),
+                            from_pipelined_vad: false,
+                        };
                     }
+                    fallback_truncated_pass2 = Some(text);
                 }
             }
         }
 
-        // Fallback to flushed Pass-1 Paraformer text.
-        if let (Some(recognizer), Some(stream)) = (&self.engine.online_draft, &self.stream) {
-            let tail_silence = vec![0.0_f32; 6400];
-            stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
-            stream.input_finished();
-            drain_online_decode(recognizer, stream);
-            let current = recognizer
-                .get_result(stream)
-                .map(|r| r.text.trim().to_string())
-                .unwrap_or_default();
-            let joined = join_draft_parts(&self.committed_drafts, &current);
-            if !joined.is_empty() {
-                return QuickPass2Finish {
-                    full_text: joined,
-                    segments: Vec::new(),
-                    from_pipelined_vad: false,
-                };
-            }
+        if !pass1_full_text.is_empty() {
+            return QuickPass2Finish {
+                full_text: pass1_full_text,
+                segments: Vec::new(),
+                from_pipelined_vad: false,
+            };
         }
 
         QuickPass2Finish {
@@ -1144,6 +1273,7 @@ pub struct ContinuousQuickSession {
     vad: Option<Mutex<VoiceActivityDetector>>,
     pending_vad: Vec<f32>,
     current_seg_fallback: Vec<f32>,
+    pending_online_drafts: Vec<String>,
     whisper_cfg: Option<WhisperPass2Config>,
     hotwords_csv: String,
 }
@@ -1154,26 +1284,24 @@ impl ContinuousQuickSession {
             if let Some(text) =
                 decode_via_whisper(wcfg, self.engine.vad_path.as_deref(), samples)
             {
-                return Some(text);
+                let clean = crate::domain::sanitize_asr_raw_output(&text);
+                if !clean.is_empty() {
+                    return Some(clean);
+                }
             }
         }
-        self.engine.offline_precise.as_ref().and_then(|recognizer| {
-            decode_offline_precise(
-                recognizer,
-                self.engine.offline_is_qwen3,
-                &self.hotwords_csv,
-                samples,
-            )
-        })
+        self.engine
+            .decode_precise_segment(&self.hotwords_csv, samples)
     }
 
     pub fn accept_samples(&mut self, samples_16k: &[f32]) -> ContinuousStep {
         let mut committed_segments = Vec::new();
         let mut reset_online_after_vad = false;
 
-        if !samples_16k.is_empty() && self.current_seg_fallback.len() < SAMPLE_RATE_HZ as usize * 20
-        {
-            self.current_seg_fallback.extend_from_slice(samples_16k);
+        if !samples_16k.is_empty() && self.current_seg_fallback.len() < QUICK_MAX_BUFFER_SAMPLES {
+            let remaining = QUICK_MAX_BUFFER_SAMPLES - self.current_seg_fallback.len();
+            let take = samples_16k.len().min(remaining);
+            self.current_seg_fallback.extend_from_slice(&samples_16k[..take]);
         }
 
         if let Some(vad_mutex) = &self.vad {
@@ -1193,6 +1321,7 @@ impl ContinuousQuickSession {
                     vad_guard.pop();
                 }
             }
+            let vad_emitted_segments = !segments_to_decode.is_empty();
             for seg in segments_to_decode {
                 if let Some(text) = self.decode_vad_segment(&seg) {
                     committed_segments.push(text);
@@ -1201,6 +1330,17 @@ impl ContinuousQuickSession {
             }
             if reset_online_after_vad {
                 self.current_seg_fallback.clear();
+                self.pending_online_drafts.clear();
+            } else if vad_emitted_segments && !self.pending_online_drafts.is_empty() {
+                let rescued = crate::domain::sanitize_asr_raw_output(
+                    &self.pending_online_drafts.join(""),
+                );
+                if !rescued.is_empty() {
+                    committed_segments.push(rescued);
+                }
+                self.pending_online_drafts.clear();
+                self.current_seg_fallback.clear();
+                reset_online_after_vad = true;
             }
         }
 
@@ -1213,16 +1353,21 @@ impl ContinuousQuickSession {
                 drain_online_decode(recognizer, stream);
                 let current = recognizer
                     .get_result(stream)
-                    .map(|r| r.text.trim().to_string())
+                    .map(|r| crate::domain::sanitize_asr_raw_output(&r.text))
                     .unwrap_or_default();
 
                 if recognizer.is_endpoint(stream) {
                     recognizer.reset(stream);
-                    if self.vad.is_none() && !current.is_empty() {
-                        committed_segments.push(current);
+                    if !current.is_empty() {
+                        if self.vad.is_none() {
+                            committed_segments.push(current);
+                        } else {
+                            self.pending_online_drafts.push(current);
+                        }
                     }
+                    live_draft = self.pending_online_drafts.join("");
                 } else {
-                    live_draft = current;
+                    live_draft = join_draft_parts(&self.pending_online_drafts, &current);
                 }
             }
         }
@@ -1234,6 +1379,29 @@ impl ContinuousQuickSession {
     }
 
     pub fn finish_tail(&mut self) -> Option<String> {
+        let online_tail = if let (Some(recognizer), Some(stream)) =
+            (&self.engine.online_draft, &self.stream)
+        {
+            let tail_silence = vec![0.0_f32; 6400];
+            stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
+            stream.input_finished();
+            drain_online_decode(recognizer, stream);
+            let current = recognizer
+                .get_result(stream)
+                .map(|r| crate::domain::sanitize_asr_raw_output(&r.text))
+                .unwrap_or_default();
+            let joined = crate::domain::sanitize_asr_raw_output(&join_draft_parts(
+                &self.pending_online_drafts,
+                &current,
+            ));
+            self.pending_online_drafts.clear();
+            (!joined.is_empty()).then_some(joined)
+        } else {
+            let joined = crate::domain::sanitize_asr_raw_output(&self.pending_online_drafts.join(""));
+            self.pending_online_drafts.clear();
+            (!joined.is_empty()).then_some(joined)
+        };
+
         if let Some(vad_mutex) = &self.vad {
             let mut segments_to_decode: Vec<Vec<f32>> = Vec::new();
             if let Ok(vad_guard) = vad_mutex.lock() {
@@ -1258,8 +1426,13 @@ impl ContinuousQuickSession {
                 }
             }
 
-            if !parts.is_empty() {
-                return join_sentences(&parts);
+            if let Some(text) = join_sentences(&parts) {
+                if let Some(ref p1) = online_tail {
+                    if is_pass2_truncated(p1, &text) {
+                        return Some(p1.clone());
+                    }
+                }
+                return Some(text);
             }
 
             if self.current_seg_fallback.len() >= 2400 {
@@ -1271,28 +1444,19 @@ impl ContinuousQuickSession {
                     .fold(0.0_f32, f32::max);
                 if peak > 0.008 {
                     if let Some(text) = self.decode_vad_segment(&self.current_seg_fallback) {
+                        if let Some(ref p1) = online_tail {
+                            if is_pass2_truncated(p1, &text) {
+                                return Some(p1.clone());
+                            }
+                        }
                         return Some(text);
                     }
                 }
             }
-            return None;
+            return online_tail;
         }
 
-        if let (Some(recognizer), Some(stream)) = (&self.engine.online_draft, &self.stream) {
-            let tail_silence = vec![0.0_f32; 6400];
-            stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
-            stream.input_finished();
-            drain_online_decode(recognizer, stream);
-            let text = recognizer
-                .get_result(stream)
-                .map(|r| r.text.trim().to_string())
-                .unwrap_or_default();
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-
-        None
+        online_tail
     }
 }
 
@@ -1439,9 +1603,28 @@ fn decode_via_whisper(
     join_sentences(&parts)
 }
 
+fn decode_online_buffer(recognizer: &OnlineRecognizer, samples: &[f32]) -> Option<String> {
+    if samples.len() < 1600 {
+        return None;
+    }
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(SAMPLE_RATE_HZ, samples);
+    let tail_silence = vec![0.0_f32; 6400];
+    stream.accept_waveform(SAMPLE_RATE_HZ, &tail_silence);
+    stream.input_finished();
+    drain_online_decode(recognizer, &stream);
+    let raw = recognizer
+        .get_result(&stream)
+        .map(|r| r.text)
+        .unwrap_or_default();
+    let cleaned = crate::domain::sanitize_asr_raw_output(&raw);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
 fn decode_offline_precise(
     recognizer: &OfflineRecognizer,
     is_qwen3: bool,
+    language_opt: Option<&str>,
     hotwords_csv: &str,
     samples: &[f32],
 ) -> Option<String> {
@@ -1464,6 +1647,11 @@ fn decode_offline_precise(
         if !clean_hw.is_empty() {
             stream.set_option("hotwords", &clean_hw);
         }
+        if let Some(lang) = language_opt {
+            if !lang.is_empty() && !lang.contains('\0') {
+                stream.set_option("language", lang);
+            }
+        }
     }
     stream.accept_waveform(SAMPLE_RATE_HZ, samples);
     recognizer.decode(&stream);
@@ -1471,7 +1659,7 @@ fn decode_offline_precise(
         .get_result()
         .map(|r| r.text.trim().to_string())
         .unwrap_or_default();
-    let text = crate::domain::collapse_repetition_loops(&raw);
+    let text = crate::domain::sanitize_asr_raw_output(&raw);
     if text.trim().is_empty() {
         None
     } else {
@@ -1480,8 +1668,7 @@ fn decode_offline_precise(
 }
 
 fn decode_long_via_vad(
-    recognizer: &OfflineRecognizer,
-    is_qwen3: bool,
+    engine: &StreamingAsrEngine,
     hotwords_csv: &str,
     vad_path: &str,
     samples: &[f32],
@@ -1489,18 +1676,19 @@ fn decode_long_via_vad(
     let mut vad_cfg = VadModelConfig::default();
     vad_cfg.silero_vad = SileroVadModelConfig {
         model: Some(vad_path.to_string()),
-        threshold: 0.45,
-        min_silence_duration: 0.55,
+        threshold: 0.38,
+        min_silence_duration: 0.48,
         min_speech_duration: 0.20,
         window_size: VAD_WINDOW_SAMPLES as i32,
-        max_speech_duration: 18.0,
+        max_speech_duration: engine.offline_speech_max_duration_secs(),
     };
     vad_cfg.sample_rate = SAMPLE_RATE_HZ;
     vad_cfg.num_threads = 1;
     vad_cfg.provider = Some("cpu".to_string());
 
-    let vad = VoiceActivityDetector::create(&vad_cfg, 60.0)?;
+    let vad = VoiceActivityDetector::create(&vad_cfg, 120.0)?;
     let mut parts = Vec::new();
+    let mut covered_end = 0_usize;
     for chunk in samples.chunks(VAD_WINDOW_SAMPLES) {
         if chunk.len() == VAD_WINDOW_SAMPLES {
             vad.accept_waveform(chunk);
@@ -1511,9 +1699,9 @@ fn decode_long_via_vad(
         }
         while !vad.is_empty() {
             if let Some(seg) = vad.front() {
-                if let Some(text) =
-                    decode_offline_precise(recognizer, is_qwen3, hotwords_csv, seg.samples())
-                {
+                let seg_end = (seg.start().max(0) as usize).saturating_add(seg.samples().len());
+                covered_end = covered_end.max(seg_end.min(samples.len()));
+                if let Some(text) = engine.decode_precise_segment(hotwords_csv, seg.samples()) {
                     parts.push(text);
                 }
             }
@@ -1524,19 +1712,29 @@ fn decode_long_via_vad(
 
     while !vad.is_empty() {
         if let Some(seg) = vad.front() {
-            if let Some(text) =
-                decode_offline_precise(recognizer, is_qwen3, hotwords_csv, seg.samples())
-            {
+            let seg_end = (seg.start().max(0) as usize).saturating_add(seg.samples().len());
+            covered_end = covered_end.max(seg_end.min(samples.len()));
+            if let Some(text) = engine.decode_precise_segment(hotwords_csv, seg.samples()) {
                 parts.push(text);
             }
         }
         vad.pop();
     }
+
+    if samples.len().saturating_sub(covered_end) >= 2_400 {
+        let tail = &samples[covered_end..];
+        if has_audible_speech(tail, 2_400) {
+            if let Some(text) = engine.decode_precise_segment(hotwords_csv, tail) {
+                parts.push(text);
+            }
+        }
+    }
+
     join_sentences(&parts)
 }
 
 fn join_sentences(parts: &[String]) -> Option<String> {
-    let joined = crate::domain::collapse_repetition_loops(&parts.join(""));
+    let joined = crate::domain::sanitize_asr_raw_output(&parts.join(""));
     let trimmed = joined.trim();
     if trimmed.is_empty() {
         None
@@ -1574,18 +1772,14 @@ impl ReviewSession {
                 let mut committed_parts = Vec::new();
                 while !vad_guard.is_empty() {
                     if let Some(seg) = vad_guard.front() {
-                        if let Some(text) = decode_offline_precise(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            "",
-                            seg.samples(),
-                        ) {
+                        if let Some(text) = self.engine.decode_precise_segment("", seg.samples()) {
                             committed_parts.push(text);
                             *any_vad_emitted = true;
                         }
                     }
                     vad_guard.pop();
                 }
+                let _ = recognizer;
 
                 let committed = join_sentences(&committed_parts);
                 let partial = if vad_guard.detected() {
@@ -1652,12 +1846,7 @@ impl ReviewSession {
                 let mut parts = Vec::new();
                 while !vad_guard.is_empty() {
                     if let Some(seg) = vad_guard.front() {
-                        if let Some(text) = decode_offline_precise(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            "",
-                            seg.samples(),
-                        ) {
+                        if let Some(text) = self.engine.decode_precise_segment("", seg.samples()) {
                             parts.push(text);
                             *any_vad_emitted = true;
                         }
@@ -1672,16 +1861,12 @@ impl ReviewSession {
                         .map(f32::abs)
                         .fold(0.0_f32, f32::max);
                     if peak > 0.01 {
-                        if let Some(text) = decode_offline_precise(
-                            recognizer,
-                            self.engine.offline_is_qwen3,
-                            "",
-                            raw_fallback,
-                        ) {
+                        if let Some(text) = self.engine.decode_precise_segment("", raw_fallback) {
                             parts.push(text);
                         }
                     }
                 }
+                let _ = recognizer;
 
                 join_sentences(&parts)
             }
@@ -1785,7 +1970,8 @@ mod tests {
         fs::write(dir06.join("tokenizer").join("vocab.json"), b"{}").unwrap();
         fs::write(dir06.join("tokenizer").join("merges.txt"), b"m").unwrap();
         let r06 = resolve_qwen3_asr_files(&base, "0.6b").unwrap();
-        assert_eq!(r06.max_total_len, 512);
+        assert_eq!(r06.max_total_len, 1024);
+        assert_eq!(r06.max_new_tokens, 448);
 
         let dir17 = base.join("qwen3-asr-1.7b");
         fs::create_dir_all(dir17.join("tokenizer")).unwrap();
@@ -1850,7 +2036,42 @@ mod tests {
         }
 
         let recognizer = engine.offline_precise.as_ref().expect("offline_precise present");
-        let _ = decode_offline_precise(recognizer, true, &hw_csv, &wave);
+        let _ = decode_offline_precise(recognizer, true, Some("Chinese"), &hw_csv, &wave);
         println!("qwen3-asr-0.6b direct decode finished without process exit");
+    }
+
+    #[test]
+    fn split_audio_at_energy_valleys_splits_quiet_pauses_without_losing_samples() {
+        let max_chunk = 16_000 * 10;
+        let total = 16_000 * 35;
+        let mut audio = vec![0.25_f32; total];
+        // Carve quiet pause valleys around 8.5s and 18.0s inside [70%, 100%] search windows.
+        for s in (16_000 * 8)..(16_000 * 8 + 3200) {
+            audio[s] = 0.0;
+        }
+        for s in (16_000 * 17)..(16_000 * 17 + 3200) {
+            audio[s] = 0.0;
+        }
+
+        let chunks = split_audio_at_energy_valleys(&audio, max_chunk);
+        assert!(chunks.len() >= 3);
+        let sum_len: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(sum_len, total);
+        for chunk in &chunks[..chunks.len() - 1] {
+            assert!(chunk.len() <= max_chunk);
+        }
+        // First split should land right inside the 8.0s..8.2s silence valley.
+        assert!((16_000 * 8..=16_000 * 8 + 3200).contains(&chunks[0].len()));
+    }
+
+    #[test]
+    fn is_pass2_truncated_detects_missing_tail_or_empty_pass2() {
+        let pass1 = "今天我们在公司开会讨论新版本，第一点要先把语音识别的稳定性修好，第二点要补充自动化测试覆盖所有边界情况，第三点大家分头检查日志并准时发布。";
+        assert!(is_pass2_truncated(pass1, ""));
+        assert!(is_pass2_truncated(pass1, "今天我们在公司开会讨论新版本。"));
+        assert!(!is_pass2_truncated(
+            pass1,
+            "今天我们在公司开会讨论新版本。第一点先把语音识别稳定性修好，第二点补充自动化测试覆盖边界情况，第三点分头检查日志准时发布。"
+        ));
     }
 }

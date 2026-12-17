@@ -676,7 +676,8 @@ mod tests {
         let s06 = qwen3_asr_spec("0.6b").unwrap();
         assert_eq!(s06.dir_name, "qwen3-asr-0.6b");
         assert_eq!(s06.files.len(), 6);
-        assert_eq!(s06.max_total_len, 512);
+        assert_eq!(s06.max_total_len, 1024);
+        assert_eq!(s06.max_new_tokens, 448);
         let u06_cn = build_qwen3_file_urls(DownloadMirror::CnMirror, "", &s06, &s06.files[0]);
         assert!(u06_cn[0].starts_with("https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_0.6B/"));
         let u06_gh = build_qwen3_file_urls(DownloadMirror::GithubOfficial, "", &s06, &s06.files[0]);
@@ -686,7 +687,8 @@ mod tests {
         assert_eq!(s17.variant, "1.7b");
         assert_eq!(s17.dir_name, "qwen3-asr-1.7b");
         assert_eq!(s17.files.len(), 6);
-        assert_eq!(s17.max_total_len, 512);
+        assert_eq!(s17.max_total_len, 1024);
+        assert_eq!(s17.max_new_tokens, 448);
         let u17_cn = build_qwen3_file_urls(DownloadMirror::CnMirror, "", &s17, &s17.files[2]);
         assert_eq!(
             u17_cn[0],

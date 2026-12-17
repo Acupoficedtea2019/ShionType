@@ -837,8 +837,23 @@ const KNOWN_FILE_EXTS: &[&str] = &[
     "jpg", "jpeg", "svg", "gguf", "onnx", "app", "msi",
 ];
 
+fn is_internal_model_tag(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "asr_text"
+            | "im_start"
+            | "im_end"
+            | "audio_start"
+            | "audio_end"
+            | "audio_pad"
+            | "endoftext"
+            | "protected_facts"
+            | "emo_unknown"
+    )
+}
+
 fn looks_like_code_identifier(tok: &str) -> bool {
-    if tok.len() < 2 || tok.len() > 96 {
+    if tok.len() < 2 || tok.len() > 96 || is_internal_model_tag(tok) {
         return false;
     }
     if tok.contains('/') || tok.contains('\\') {
@@ -915,7 +930,7 @@ pub fn extract_identifiers(text: &str) -> Vec<String> {
                 c,
                 '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '）' | '【' | '】'
                     | '《' | '》' | '“' | '”' | '‘' | '’' | ',' | ';' | '(' | ')' | '[' | ']'
-                    | '{' | '}' | '"' | '\'' | '`'
+                    | '{' | '}' | '<' | '>' | '"' | '\'' | '`'
             )
     }) {
         let trimmed = seg.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
@@ -1245,17 +1260,14 @@ pub fn safe_fallback(raw_text: &str, facts: &ProtectedFacts, style: PunctuationS
     } else {
         raw_text.trim()
     };
-    let mut cleaned = base.to_string();
-    for filler in ["嗯，", "啊，", "那个，", "就是，", "然后，"] {
-        if cleaned.starts_with(filler) {
-            cleaned = cleaned[filler.len()..].trim_start().to_string();
-        }
+    let sanitized = crate::domain::sanitize_asr_raw_output(base);
+    let mut cleaned = crate::domain::deterministic_clean_dictation(&sanitized);
+    if cleaned.is_empty() {
+        cleaned = sanitized;
     }
     match style {
         PunctuationStyle::RawNoPunct => strip_all_punctuation(&cleaned),
-        PunctuationStyle::CasualNoPeriod => {
-            cleaned.trim_end_matches(['。', '.']).trim().to_string()
-        }
+        PunctuationStyle::CasualNoPeriod => crate::domain::strip_trailing_period(&cleaned),
         _ => cleaned,
     }
 }
@@ -1399,6 +1411,18 @@ mod tests {
                 "可在2B、8B、9B之间切换，红黄绿3种指示灯，输入6位密码，2阶段"
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn excludes_leaked_asr_scaffold_tokens_from_protected_identifiers() {
+        let raw = "language Chinese<asr_text>打开 MainWorkbench.tsx 看看";
+        let facts = extract_protected_facts(raw);
+        assert!(!facts.identifiers.iter().any(|id| id.eq_ignore_ascii_case("asr_text")));
+        assert!(facts.identifiers.contains(&"MainWorkbench.tsx".to_string()));
+        assert_eq!(
+            safe_fallback("language Chinese<asr_text>先看下日志。", &ProtectedFacts::default(), PunctuationStyle::Smart),
+            "先看下日志。"
         );
     }
 }
