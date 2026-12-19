@@ -1,6 +1,6 @@
 use crate::llm::{
-    compose_system_prompt, default_system_prompts, send_json_completion_via_endpoint,
-    strip_thinking_tags, LlmEndpoint,
+    compose_system_prompt, default_system_prompts, is_legacy_or_default_history_prompt,
+    send_json_completion_via_endpoint, strip_thinking_tags, LlmEndpoint,
 };
 use crate::vault::StoredLogEntry;
 use chrono::Local;
@@ -849,8 +849,9 @@ pub fn parse_and_validate_summary(
 }
 
 fn format_entries_for_prompt(date: &str, entries: &[StoredLogEntry]) -> String {
-    let mut lines = Vec::with_capacity(entries.len() + 2);
+    let mut lines = Vec::with_capacity(entries.len() + 4);
     lines.push(format!("日期：{date}（共 {} 条语音转换记录）", entries.len()));
+    lines.push("<entries>".to_string());
     let mut total_chars = 0usize;
     for e in entries {
         let body = if e.polished_text.trim().is_empty() {
@@ -860,13 +861,20 @@ fn format_entries_for_prompt(date: &str, entries: &[StoredLogEntry]) -> String {
         };
         let normalized = body.replace('\n', " ");
         let clipped: String = normalized.chars().take(420).collect();
-        let line = format!("[{}] ({}) {}", e.time.trim(), e.mode_label.trim(), clipped);
+        let app_ctx: String = e.app_context.trim().chars().take(24).collect();
+        let label = if app_ctx.is_empty() {
+            e.mode_label.trim().to_string()
+        } else {
+            format!("{} · {}", e.mode_label.trim(), app_ctx)
+        };
+        let line = format!("[{}] ({}) {}", e.time.trim(), label, clipped);
         total_chars += line.chars().count();
         lines.push(line);
         if total_chars >= 7600 {
             break;
         }
     }
+    lines.push("</entries>".to_string());
     lines.join("\n")
 }
 
@@ -891,8 +899,13 @@ pub async fn summarize_day_entries(
 4. 严禁脑补：每条结论都必须完全忠实于原文；每条 action 与 misc_item 的 timestamps 必须原样复制输入里存在的 [HH:MM:SS]，禁止编造时间点。\n\
 5. 严格 JSON 语法：字符串内容中如需引号请用「」或“”代替，严禁出现未转义的英文双引号 \" 或反斜杠 \\，描述精炼简洁避免超长截断。";
 
+    let effective_custom = if is_legacy_or_default_history_prompt(custom_prompt) {
+        ""
+    } else {
+        custom_prompt
+    };
     let system_prompt = compose_system_prompt(
-        custom_prompt,
+        effective_custom,
         &defaults.history_projects,
         &[],
         None,
@@ -1070,5 +1083,20 @@ mod tests {
         assert!(summary.keywords.is_empty());
         assert_eq!(summary.projects.len(), 1);
         assert_eq!(summary.projects[0].actions[0].timestamps, vec!["09:15:30"]);
+    }
+
+    #[test]
+    fn format_entries_for_prompt_wraps_in_entries_tag_and_includes_app_context() {
+        let mut entries = sample_entries();
+        entries[0].app_context = "Cursor - ShionType 项目设置超长名称截断验证测试".to_string();
+        let formatted = format_entries_for_prompt("2026-12-12", &entries);
+        assert!(formatted.contains("日期：2026-12-12（共 2 条语音转换记录）"));
+        assert!(formatted.contains("<entries>\n[09:15:30] (极速模式 · "));
+        assert!(formatted.contains("[14:20:05] (极速模式) 10 + 21 = 31"));
+        assert!(formatted.ends_with("\n</entries>"));
+        let first_entry_line = formatted.lines().nth(2).unwrap();
+        let app_prefix_start = first_entry_line.find(" · ").unwrap() + " · ".len();
+        let app_prefix_end = first_entry_line[app_prefix_start..].find(')').unwrap() + app_prefix_start;
+        assert_eq!(first_entry_line[app_prefix_start..app_prefix_end].chars().count(), 24);
     }
 }
