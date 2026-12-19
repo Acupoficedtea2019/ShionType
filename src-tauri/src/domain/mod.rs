@@ -457,6 +457,14 @@ fn default_whisper_server_url() -> String {
     "http://127.0.0.1:18082".to_string()
 }
 
+fn default_empty_string() -> String {
+    String::new()
+}
+
+fn default_omni_asr_model() -> String {
+    "Qwen/Qwen3-ASR-1.7B".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
@@ -547,6 +555,10 @@ pub struct AppConfig {
     pub whisper_model_path: String,
     #[serde(default = "default_whisper_server_url")]
     pub whisper_server_url: String,
+    #[serde(default = "default_empty_string")]
+    pub asr_omni_base_url: String,
+    #[serde(default = "default_omni_asr_model")]
+    pub asr_omni_model: String,
     #[serde(default = "default_true")]
     pub auto_start_on_login: bool,
     #[serde(default = "default_true")]
@@ -620,6 +632,8 @@ impl Default for AppConfig {
             whisper_binary_path: String::new(),
             whisper_model_path: String::new(),
             whisper_server_url: default_whisper_server_url(),
+            asr_omni_base_url: default_empty_string(),
+            asr_omni_model: default_omni_asr_model(),
             auto_start_on_login: true,
             hotkey_wake_daemon_enabled: true,
             selected_mic: None,
@@ -755,5 +769,7 @@ mod tests {
         assert_eq!(legacy_cfg.polish_template, PolishTemplate::Auto);
         assert_eq!(legacy_cfg.punctuation_style, PunctuationStyle::Smart);
         assert_eq!(legacy_cfg.paste_restore_delay_ms, 120);
+        assert!(legacy_cfg.asr_omni_base_url.is_empty());
+        assert_eq!(legacy_cfg.asr_omni_model, "Qwen/Qwen3-ASR-1.7B");
     }
 }

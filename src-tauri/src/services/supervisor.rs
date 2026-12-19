@@ -91,10 +91,47 @@ impl EngineSupervisor {
         engine_mode: AsrEngineMode,
         hotwords: &[String],
     ) -> Option<Arc<StreamingAsrEngine>> {
+        let (omni_base_url, omni_model) = bus
+            .read_runtime(|rt| {
+                (
+                    rt.config.asr_omni_base_url.clone(),
+                    rt.config.asr_omni_model.clone(),
+                )
+            })
+            .unwrap_or_default();
+        self.ensure_asr_loaded_with_omni(
+            app,
+            bus,
+            asr_dir,
+            asr_language,
+            engine_mode,
+            hotwords,
+            &omni_base_url,
+            &omni_model,
+        )
+    }
+
+    pub fn ensure_asr_loaded_with_omni(
+        &self,
+        app: &AppHandle,
+        bus: &AppEventBus,
+        asr_dir: &str,
+        asr_language: &str,
+        engine_mode: AsrEngineMode,
+        hotwords: &[String],
+        omni_base_url: &str,
+        omni_model: &str,
+    ) -> Option<Arc<StreamingAsrEngine>> {
         let norm_lang = asr::normalize_asr_language(asr_language);
+        let norm_omni_url = omni_base_url.trim();
+        let norm_omni_model = omni_model.trim();
         if let Ok(guard) = self.asr_engine.lock() {
             if let Some(ref existing) = *guard {
-                if existing.language == norm_lang && existing.engine_mode == engine_mode {
+                if existing.language == norm_lang
+                    && existing.engine_mode == engine_mode
+                    && existing.omni_base_url == norm_omni_url
+                    && existing.omni_model == norm_omni_model
+                {
                     return Some(Arc::clone(existing));
                 }
             }
@@ -103,18 +140,29 @@ impl EngineSupervisor {
         let _load_guard = self.asr_load_lock.lock().ok()?;
         if let Ok(guard) = self.asr_engine.lock() {
             if let Some(ref existing) = *guard {
-                if existing.language == norm_lang && existing.engine_mode == engine_mode {
+                if existing.language == norm_lang
+                    && existing.engine_mode == engine_mode
+                    && existing.omni_base_url == norm_omni_url
+                    && existing.omni_model == norm_omni_model
+                {
                     return Some(Arc::clone(existing));
                 }
             }
         }
 
-        if !asr::check_asr_models_for_mode(asr_dir, engine_mode).ready {
+        if norm_omni_url.is_empty() && !asr::check_asr_models_for_mode(asr_dir, engine_mode).ready {
             return None;
         }
 
         let hw_csv = asr::build_qwen3_hotwords_csv(hotwords);
-        match StreamingAsrEngine::load_for_mode(asr_dir, norm_lang, engine_mode, &hw_csv) {
+        match StreamingAsrEngine::load_for_mode_with_omni(
+            asr_dir,
+            norm_lang,
+            engine_mode,
+            &hw_csv,
+            norm_omni_url,
+            norm_omni_model,
+        ) {
             Ok(engine) => {
                 let arc = Arc::new(engine);
                 if let Ok(mut guard) = self.asr_engine.lock() {
@@ -141,18 +189,30 @@ impl EngineSupervisor {
         app: &AppHandle,
         bus: &AppEventBus,
     ) -> Result<AppSnapshot, String> {
-        let (asr_dir, asr_lang, asr_mode, hotwords) = bus.read_runtime(|rt| {
-            (
-                rt.config.asr_model_dir.clone(),
-                rt.config.asr_language.clone(),
-                rt.config.asr_engine_mode,
-                rt.config.hotwords.clone(),
-            )
-        })?;
+        let (asr_dir, asr_lang, asr_mode, hotwords, omni_url, omni_model) =
+            bus.read_runtime(|rt| {
+                (
+                    rt.config.asr_model_dir.clone(),
+                    rt.config.asr_language.clone(),
+                    rt.config.asr_engine_mode,
+                    rt.config.hotwords.clone(),
+                    rt.config.asr_omni_base_url.clone(),
+                    rt.config.asr_omni_model.clone(),
+                )
+            })?;
         self.invalidate_asr();
-        let loaded =
-            self.ensure_asr_loaded(app, bus, &asr_dir, &asr_lang, asr_mode, &hotwords)
-                .is_some();
+        let loaded = self
+            .ensure_asr_loaded_with_omni(
+                app,
+                bus,
+                &asr_dir,
+                &asr_lang,
+                asr_mode,
+                &hotwords,
+                &omni_url,
+                &omni_model,
+            )
+            .is_some();
         let snap = bus.write_runtime(|rt| {
             rt.asr_loaded = loaded;
             rt.snapshot()
@@ -617,13 +677,15 @@ impl EngineSupervisor {
     pub fn spawn_boot_warmup(app: AppHandle, warmup_cfg: crate::domain::AppConfig) {
         std::thread::spawn(move || {
             let st = app.state::<super::AppState>();
-            let _ = st.engines.ensure_asr_loaded(
+            let _ = st.engines.ensure_asr_loaded_with_omni(
                 &app,
                 &st.bus,
                 &warmup_cfg.asr_model_dir,
                 &warmup_cfg.asr_language,
                 warmup_cfg.asr_engine_mode,
                 &warmup_cfg.hotwords,
+                &warmup_cfg.asr_omni_base_url,
+                &warmup_cfg.asr_omni_model,
             );
 
             if warmup_cfg.asr_engine_mode == AsrEngineMode::WhisperTurbo {
@@ -710,4 +772,16 @@ impl EngineSupervisor {
             }
         });
     }
+}
+
+#[tauri::command]
+pub async fn test_omni_asr_connection(
+    base_url: String,
+    model: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::qwen3_asr_server::probe_sglang_omni_endpoint(&base_url, &model)
+    })
+    .await
+    .map_err(|e| format!("测试 sglang-omni 连接任务失败: {e}"))?
 }

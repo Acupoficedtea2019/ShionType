@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AppIcon, SHION_POSES } from "../../components/AppIcon";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
@@ -81,6 +81,17 @@ export function EngineTab() {
   const [customInRate, setCustomInRate] = useState<string>("");
   const [customOutRate, setCustomOutRate] = useState<string>("");
   const [customRateCurrency, setCustomRateCurrency] = useState<"CNY" | "USD">("CNY");
+  const [omniPanelOpen, setOmniPanelOpen] = useState<boolean>(false);
+  const [draftOmniUrl, setDraftOmniUrl] = useState<string>("");
+  const [draftOmniModel, setDraftOmniModel] = useState<string>("Qwen/Qwen3-ASR-1.7B");
+  const [omniTesting, setOmniTesting] = useState<boolean>(false);
+  const [omniStatusText, setOmniStatusText] = useState<string>("");
+  const [omniStatusError, setOmniStatusError] = useState<boolean>(false);
+
+  useEffect(() => {
+    setDraftOmniUrl(cfg?.asr_omni_base_url ?? "");
+    setDraftOmniModel(cfg?.asr_omni_model || "Qwen/Qwen3-ASR-1.7B");
+  }, [cfg?.asr_omni_base_url, cfg?.asr_omni_model]);
 
   if (!cfg) return null;
 
@@ -540,6 +551,115 @@ export function EngineTab() {
                 </div>
               );
             })()}
+
+          <div
+            style={{
+              marginTop: 10,
+              paddingTop: 10,
+              borderTop: "1px dashed var(--border)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setOmniPanelOpen((v) => !v)}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                background: "transparent",
+                border: "none",
+                padding: 0,
+                cursor: "pointer",
+                fontSize: 12.5,
+                color: omniPanelOpen ? "var(--accent)" : "var(--muted)",
+                fontWeight: 500,
+              }}
+            >
+              <span>{omniPanelOpen ? "▾" : "▸"}</span>
+              <span>高速外部 ASR 服务（sglang-omni / MLX · 可选）</span>
+            </button>
+            {omniPanelOpen && (
+              <div className="wx-whisper-panel" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div className="wx-split-grid">
+                  <input
+                    type="text"
+                    className="wx-input"
+                    aria-label="sglang-omni 服务地址"
+                    placeholder="http://127.0.0.1:8000"
+                    value={draftOmniUrl}
+                    onChange={(e) => setDraftOmniUrl(e.target.value)}
+                  />
+                  <input
+                    type="text"
+                    className="wx-input"
+                    aria-label="sglang-omni 模型名称"
+                    placeholder="Qwen/Qwen3-ASR-1.7B"
+                    value={draftOmniModel}
+                    onChange={(e) => setDraftOmniModel(e.target.value)}
+                  />
+                </div>
+                <div className="wx-row-actions" style={{ alignItems: "center", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="wx-btn"
+                    disabled={omniTesting}
+                    onClick={async () => {
+                      const url = draftOmniUrl.trim();
+                      const model = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
+                      setOmniTesting(true);
+                      setOmniStatusError(false);
+                      setOmniStatusText("正在测试连接...");
+                      try {
+                        const msg = await ipc.testOmniAsrConnection(url, model);
+                        setOmniStatusError(false);
+                        setOmniStatusText(msg);
+                      } catch (err) {
+                        setOmniStatusError(true);
+                        setOmniStatusText(String(err));
+                      } finally {
+                        setOmniTesting(false);
+                      }
+                    }}
+                  >
+                    {omniTesting ? "测试中..." : "测试连接"}
+                  </button>
+                  <button
+                    type="button"
+                    className="wx-btn primary"
+                    onClick={() => {
+                      const nextUrl = draftOmniUrl.trim();
+                      const nextModel = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
+                      void persistConfigPatch(
+                        {
+                          asr_omni_base_url: nextUrl,
+                          asr_omni_model: nextModel,
+                        },
+                        "已保存外部 ASR 服务配置",
+                      ).then(() => {
+                        setOmniStatusError(false);
+                        setOmniStatusText(
+                          nextUrl ? `已保存：${nextUrl}` : "已清空外部服务地址，将使用本地引擎",
+                        );
+                        void refreshEngines();
+                      });
+                    }}
+                  >
+                    保存
+                  </button>
+                  {omniStatusText && (
+                    <span
+                      style={{
+                        fontSize: 12,
+                        color: omniStatusError ? "#b91c1c" : "#106e5d",
+                      }}
+                    >
+                      {omniStatusText}
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="wx-row">

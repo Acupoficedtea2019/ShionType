@@ -227,6 +227,8 @@ export const ipc = {
   checkAsrStatus: () => invoke<AsrModelStatus>("check_asr_status"),
   checkWhisperStatus: () => invoke<WhisperStatus>("check_whisper_status"),
   reloadAsrEngine: () => invoke<AppSnapshot>("reload_asr_engine"),
+  testOmniAsrConnection: (baseUrl: string, model: string) =>
+    invoke<string>("test_omni_asr_connection", { baseUrl, model }),
   installWhisperTurbo: () => invoke<void>("install_whisper_turbo"),
   cancelWhisperInstall: () => invoke<void>("cancel_whisper_install"),
   startWhisperServer: () => invoke<AppSnapshot>("start_whisper_server"),

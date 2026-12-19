@@ -1010,7 +1010,9 @@ impl VaultRepositoryService {
         bus.write_runtime(|guard| {
             let need_reload_asr = guard.config.asr_language != config.asr_language
                 || guard.config.asr_model_dir != config.asr_model_dir
-                || guard.config.asr_engine_mode != config.asr_engine_mode;
+                || guard.config.asr_engine_mode != config.asr_engine_mode
+                || guard.config.asr_omni_base_url.trim() != config.asr_omni_base_url.trim()
+                || guard.config.asr_omni_model.trim() != config.asr_omni_model.trim();
             let weather_changed = guard.config.weather_enabled != config.weather_enabled
                 || guard.config.weather_city != config.weather_city;
             let startup_sync_changed = guard.config.auto_start_on_login
@@ -1067,15 +1069,19 @@ impl VaultRepositoryService {
             let asr_lang = plan.asr_lang;
             let new_asr_mode = plan.new_asr_mode;
             let hw_for_reload = plan.cfg_snapshot.hotwords.clone();
+            let omni_url_for_reload = plan.cfg_snapshot.asr_omni_base_url.clone();
+            let omni_model_for_reload = plan.cfg_snapshot.asr_omni_model.clone();
             std::thread::spawn(move || {
                 let st_r = reload_app.state::<super::AppState>();
-                let _ = st_r.engines.ensure_asr_loaded(
+                let _ = st_r.engines.ensure_asr_loaded_with_omni(
                     &reload_app,
                     &st_r.bus,
                     &asr_dir,
                     &asr_lang,
                     new_asr_mode,
                     &hw_for_reload,
+                    &omni_url_for_reload,
+                    &omni_model_for_reload,
                 );
             });
         }

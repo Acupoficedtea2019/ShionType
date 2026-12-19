@@ -253,8 +253,12 @@ pub fn check_asr_models_for_mode(raw_dir: &str, active_mode: AsrEngineMode) -> A
 
     let sense_voice_present = resolve_sense_voice_files(&dir).is_some();
     let qwen3_06b_present = crate::qwen3_asr_server::resolve_qwen3_asr_gguf_files(&dir, "0.6b").is_some()
+        || (crate::qwen3_asr_server::resolve_sglang_omni_mlx_binary(&dir).is_some()
+            && crate::qwen3_asr_server::resolve_qwen3_asr_mlx_dir(&dir, "0.6b").is_some())
         || resolve_qwen3_asr_files(&dir, "0.6b").is_some();
     let qwen3_17b_present = crate::qwen3_asr_server::resolve_qwen3_asr_gguf_files(&dir, "1.7b").is_some()
+        || (crate::qwen3_asr_server::resolve_sglang_omni_mlx_binary(&dir).is_some()
+            && crate::qwen3_asr_server::resolve_qwen3_asr_mlx_dir(&dir, "1.7b").is_some())
         || resolve_qwen3_asr_files(&dir, "1.7b").is_some();
     let paraformer_ready = tokens_present && encoder_present && decoder_present;
     let ready = sense_voice_present || paraformer_ready || qwen3_06b_present || qwen3_17b_present;
@@ -429,7 +433,8 @@ pub(crate) fn has_sustained_missed_speech(slice: &[f32], full_pcm: &[f32]) -> bo
 }
 
 /// Splits long audio segments (> `max_chunk_samples`) along low-energy pause valleys
-/// so autoregressive Qwen3-ASR never exceeds its token/KV budget.
+/// so autoregressive Qwen3-ASR never exceeds its token/KV budget, while guarding
+/// against stub trailing chunks (`min_tail_s = 5s` when `max_chunk_samples >= 160_000`).
 pub(crate) fn split_audio_at_energy_valleys(
     samples: &[f32],
     max_chunk_samples: usize,
@@ -440,7 +445,17 @@ pub(crate) fn split_audio_at_energy_valleys(
 
     const WIN: usize = 320;
     const STEP: usize = 160;
-    let tail_grace = SAMPLE_RATE_HZ as usize;
+    const MIN_TAIL_SAMPLES: usize = 16_000 * 5;
+    let min_tail_samples = if max_chunk_samples >= 160_000 {
+        MIN_TAIL_SAMPLES
+    } else {
+        0
+    };
+    let tail_grace = if min_tail_samples > 0 {
+        0
+    } else {
+        SAMPLE_RATE_HZ as usize
+    };
     let mut chunks = Vec::new();
     let mut cursor = 0_usize;
 
@@ -474,7 +489,45 @@ pub(crate) fn split_audio_at_energy_valleys(
             }
         }
 
+        // sglang-omni RMSSplitter min_tail_s protection: avoid leaving a 1-2s stub tail.
+        let tail_after = samples.len().saturating_sub(best_split);
+        if min_tail_samples > 0 && tail_after > 0 && tail_after < min_tail_samples {
+            let pull_start =
+                (cursor + min_tail_samples).max(samples.len().saturating_sub(max_chunk_samples));
+            let pull_end = samples
+                .len()
+                .saturating_sub(min_tail_samples)
+                .min(cursor + max_chunk_samples);
+            if pull_start <= pull_end {
+                best_split = pull_end;
+                best_energy = f64::INFINITY;
+                if pull_end >= pull_start + WIN {
+                    let mut pos = pull_start;
+                    while pos + WIN <= pull_end {
+                        let cand = pos + WIN / 2;
+                        let energy: f64 = samples[pos..pos + WIN]
+                            .iter()
+                            .map(|&s| {
+                                let d = s as f64;
+                                d * d
+                            })
+                            .sum();
+                        if energy + 1e-9 < best_energy
+                            || ((energy - best_energy).abs() <= 1e-9 && cand > best_split)
+                        {
+                            best_energy = energy;
+                            best_split = cand;
+                        }
+                        pos += STEP;
+                    }
+                }
+                best_split = best_split.clamp(pull_start, pull_end);
+            }
+        }
+
         if best_split <= cursor {
+            best_split = search_end;
+        } else if best_split > search_end {
             best_split = search_end;
         }
         chunks.push(&samples[cursor..best_split]);
@@ -487,18 +540,21 @@ pub(crate) fn split_audio_at_energy_valleys(
 pub struct StreamingAsrEngine {
     online_draft: Option<OnlineRecognizer>,
     offline_precise: Option<OfflineRecognizer>,
+    qwen3_omni: Option<crate::qwen3_asr_server::SglangOmniAsrClient>,
     qwen3_gguf: Option<crate::qwen3_asr_server::Qwen3GgufBackend>,
     offline_is_qwen3: bool,
     vad_path: Option<String>,
     pub language: String,
     pub engine_mode: AsrEngineMode,
+    pub omni_base_url: String,
+    pub omni_model: String,
     #[allow(dead_code)]
     pub engine_label: String,
 }
 
 impl StreamingAsrEngine {
     pub fn has_offline_precise(&self) -> bool {
-        self.qwen3_gguf.is_some() || self.offline_precise.is_some()
+        self.qwen3_omni.is_some() || self.qwen3_gguf.is_some() || self.offline_precise.is_some()
     }
     #[allow(dead_code)]
     pub fn load(raw_dir: &str, language: &str) -> Result<Self, String> {
@@ -511,8 +567,21 @@ impl StreamingAsrEngine {
         mode: AsrEngineMode,
         default_hotwords_csv: &str,
     ) -> Result<Self, String> {
+        Self::load_for_mode_with_omni(raw_dir, language, mode, default_hotwords_csv, "", "")
+    }
+
+    pub fn load_for_mode_with_omni(
+        raw_dir: &str,
+        language: &str,
+        mode: AsrEngineMode,
+        default_hotwords_csv: &str,
+        omni_base_url: &str,
+        omni_model: &str,
+    ) -> Result<Self, String> {
         let dir = resolve_workspace_or_exe_path(raw_dir);
         let norm_lang = normalize_asr_language(language).to_string();
+        let trimmed_omni_url = omni_base_url.trim().to_string();
+        let trimmed_omni_model = omni_model.trim().to_string();
         let (pf_threads, sv_threads) = optimal_asr_threads();
         let providers = preferred_asr_providers();
 
@@ -558,49 +627,89 @@ impl StreamingAsrEngine {
             AsrEngineMode::SenseVoice | AsrEngineMode::WhisperTurbo => None,
         };
 
+        let mut qwen3_omni: Option<crate::qwen3_asr_server::SglangOmniAsrClient> = None;
         let mut qwen3_gguf: Option<crate::qwen3_asr_server::Qwen3GgufBackend> = None;
         let mut offline_precise = None;
 
-        if let Some(variant) = qwen3_variant {
-            match crate::qwen3_asr_server::Qwen3GgufBackend::try_spawn(&dir, variant) {
-                Ok(backend) => {
+        // Priority 1: explicitly configured reachable sglang-omni endpoint.
+        if !trimmed_omni_url.is_empty() {
+            match crate::qwen3_asr_server::SglangOmniAsrClient::connect_remote(
+                &trimmed_omni_url,
+                &trimmed_omni_model,
+            ) {
+                Ok(client) => {
+                    offline_is_qwen3 = true;
+                    loaded_qwen3_variant = qwen3_variant;
+                    qwen3_omni = Some(client);
+                }
+                Err(err) => {
+                    eprintln!("[asr] sglang-omni endpoint unavailable ({trimmed_omni_url}): {err}");
+                }
+            }
+        }
+
+        // Priority 2: local sglang-omni-mlx sidecar (with optional DFlash draft dir).
+        if qwen3_omni.is_none() {
+            if let Some(variant) = qwen3_variant {
+                if let Ok(client) =
+                    crate::qwen3_asr_server::SglangOmniAsrClient::try_spawn_mlx(&dir, variant)
+                {
                     offline_is_qwen3 = true;
                     loaded_qwen3_variant = Some(variant);
-                    qwen3_gguf = Some(backend);
+                    qwen3_omni = Some(client);
                 }
-                Err(_) => {
-                    if let Some(qpaths) = resolve_qwen3_asr_files(&dir, variant) {
-                        let clean_hw = default_hotwords_csv.replace('\0', "");
-                        let qwen3_providers: Vec<&'static str> =
-                            if cfg!(any(target_os = "windows", target_os = "macos")) {
-                                vec!["cpu"]
-                            } else {
-                                providers.clone()
-                            };
-                        for &prov in &qwen3_providers {
-                            let mut cfg = OfflineRecognizerConfig::default();
-                            cfg.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {
-                                conv_frontend: Some(qpaths.conv_frontend.to_string_lossy().into_owned()),
-                                encoder: Some(qpaths.encoder.to_string_lossy().into_owned()),
-                                decoder: Some(qpaths.decoder.to_string_lossy().into_owned()),
-                                tokenizer: Some(qpaths.tokenizer_dir.to_string_lossy().into_owned()),
-                                max_total_len: qpaths.max_total_len,
-                                max_new_tokens: qpaths.max_new_tokens,
-                                temperature: 1e-6,
-                                top_p: 0.8,
-                                seed: 42,
-                                hotwords: (!clean_hw.is_empty()).then(|| clean_hw.clone()),
-                            };
-                            cfg.model_config.tokens = None;
-                            cfg.model_config.num_threads = if prov == "cpu" { sv_threads } else { 2 };
-                            cfg.model_config.provider = Some(prov.to_string());
-                            cfg.decoding_method = Some("greedy_search".to_string());
-                            if let Some(rec) = OfflineRecognizer::create(&cfg) {
-                                offline_provider_used = prov;
-                                offline_is_qwen3 = true;
-                                loaded_qwen3_variant = Some(variant);
-                                offline_precise = Some(rec);
-                                break;
+            }
+        }
+
+        // Priority 3: local Qwen3-ASR GGUF llama-server (with optional DFlash -md).
+        // Priority 4: existing ONNX Qwen3-ASR fallback.
+        if qwen3_omni.is_none() {
+            if let Some(variant) = qwen3_variant {
+                match crate::qwen3_asr_server::Qwen3GgufBackend::try_spawn(&dir, variant) {
+                    Ok(backend) => {
+                        offline_is_qwen3 = true;
+                        loaded_qwen3_variant = Some(variant);
+                        qwen3_gguf = Some(backend);
+                    }
+                    Err(_) => {
+                        if let Some(qpaths) = resolve_qwen3_asr_files(&dir, variant) {
+                            let clean_hw = default_hotwords_csv.replace('\0', "");
+                            let qwen3_providers: Vec<&'static str> =
+                                if cfg!(any(target_os = "windows", target_os = "macos")) {
+                                    vec!["cpu"]
+                                } else {
+                                    providers.clone()
+                                };
+                            for &prov in &qwen3_providers {
+                                let mut cfg = OfflineRecognizerConfig::default();
+                                cfg.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {
+                                    conv_frontend: Some(
+                                        qpaths.conv_frontend.to_string_lossy().into_owned(),
+                                    ),
+                                    encoder: Some(qpaths.encoder.to_string_lossy().into_owned()),
+                                    decoder: Some(qpaths.decoder.to_string_lossy().into_owned()),
+                                    tokenizer: Some(
+                                        qpaths.tokenizer_dir.to_string_lossy().into_owned(),
+                                    ),
+                                    max_total_len: qpaths.max_total_len,
+                                    max_new_tokens: qpaths.max_new_tokens,
+                                    temperature: 1e-6,
+                                    top_p: 0.8,
+                                    seed: 42,
+                                    hotwords: (!clean_hw.is_empty()).then(|| clean_hw.clone()),
+                                };
+                                cfg.model_config.tokens = None;
+                                cfg.model_config.num_threads =
+                                    if prov == "cpu" { sv_threads } else { 2 };
+                                cfg.model_config.provider = Some(prov.to_string());
+                                cfg.decoding_method = Some("greedy_search".to_string());
+                                if let Some(rec) = OfflineRecognizer::create(&cfg) {
+                                    offline_provider_used = prov;
+                                    offline_is_qwen3 = true;
+                                    loaded_qwen3_variant = Some(variant);
+                                    offline_precise = Some(rec);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -608,7 +717,7 @@ impl StreamingAsrEngine {
             }
         }
 
-        if qwen3_gguf.is_none() && offline_precise.is_none() {
+        if qwen3_omni.is_none() && qwen3_gguf.is_none() && offline_precise.is_none() {
             if let Some((model, tokens, vad_opt)) = resolve_sense_voice_files(&dir) {
                 if vad_path.is_none() {
                     vad_path = vad_opt.map(|p| p.to_string_lossy().into_owned());
@@ -633,14 +742,20 @@ impl StreamingAsrEngine {
             }
         }
 
-        if online_draft.is_none() && qwen3_gguf.is_none() && offline_precise.is_none() {
+        if online_draft.is_none()
+            && qwen3_omni.is_none()
+            && qwen3_gguf.is_none()
+            && offline_precise.is_none()
+        {
             return Err(format!(
                 "在目录 {} 中未找到可用的 Paraformer、SenseVoice 或 Qwen3-ASR 模型文件",
                 dir.display()
             ));
         }
 
-        let accel_tag = if let Some(ref g) = qwen3_gguf {
+        let accel_tag = if let Some(ref omni) = qwen3_omni {
+            omni.accel_label.clone()
+        } else if let Some(ref g) = qwen3_gguf {
             g.accel_label.clone()
         } else {
             match (offline_provider_used, pf_provider_used) {
@@ -650,15 +765,23 @@ impl StreamingAsrEngine {
             }
         };
 
-        let offline_name = match (qwen3_gguf.is_some(), loaded_qwen3_variant) {
-            (true, Some("1.7b")) => "Qwen3-ASR 1.7B GGUF",
-            (true, Some("0.6b")) => "Qwen3-ASR 0.6B GGUF",
-            (false, Some("1.7b")) => "Qwen3-ASR 1.7B INT8",
-            (false, Some("0.6b")) => "Qwen3-ASR 0.6B INT8",
+        let offline_name = match (
+            qwen3_omni.is_some(),
+            qwen3_gguf.is_some(),
+            loaded_qwen3_variant,
+        ) {
+            (true, _, Some("1.7b")) => "Qwen3-ASR 1.7B",
+            (true, _, Some("0.6b")) => "Qwen3-ASR 0.6B",
+            (true, _, None) => "Qwen3-ASR",
+            (false, true, Some("1.7b")) => "Qwen3-ASR 1.7B GGUF",
+            (false, true, Some("0.6b")) => "Qwen3-ASR 0.6B GGUF",
+            (false, false, Some("1.7b")) => "Qwen3-ASR 1.7B INT8",
+            (false, false, Some("0.6b")) => "Qwen3-ASR 0.6B INT8",
             _ => "SenseVoice-Small",
         };
 
-        let has_any_offline = qwen3_gguf.is_some() || offline_precise.is_some();
+        let has_any_offline =
+            qwen3_omni.is_some() || qwen3_gguf.is_some() || offline_precise.is_some();
         let engine_label = match (&online_draft, has_any_offline) {
             (Some(_), true) => {
                 format!("2-Pass 流水线双引擎（Paraformer + {offline_name} · {accel_tag}）")
@@ -671,11 +794,14 @@ impl StreamingAsrEngine {
         Ok(Self {
             online_draft,
             offline_precise,
+            qwen3_omni,
             qwen3_gguf,
             offline_is_qwen3,
             vad_path,
             language: norm_lang,
             engine_mode: mode,
+            omni_base_url: trimmed_omni_url,
+            omni_model: trimmed_omni_model,
             engine_label,
         })
     }
@@ -731,7 +857,7 @@ impl StreamingAsrEngine {
             return None;
         }
 
-        let max_chunk = if self.qwen3_gguf.is_some() {
+        let max_chunk = if self.qwen3_omni.is_some() || self.qwen3_gguf.is_some() {
             SAMPLE_RATE_HZ as usize * 24
         } else if self.offline_is_qwen3 {
             SAMPLE_RATE_HZ as usize * 12
@@ -739,11 +865,25 @@ impl StreamingAsrEngine {
             SAMPLE_RATE_HZ as usize * 20
         };
         let lang_opt = qwen3_language_option(&self.language);
+        let omni_keyterms: Vec<String> = if self.qwen3_omni.is_some() {
+            let raw_terms: Vec<String> = hotwords_csv
+                .split([',', '，'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            crate::qwen3_asr_server::normalize_keyterms_for_omni(&raw_terms)
+        } else {
+            Vec::new()
+        };
         let mut parts = Vec::new();
 
         for sub in split_audio_at_energy_valleys(samples, max_chunk) {
             let prepped = prepare_offline_audio(sub);
-            let precise = if let Some(ref gguf) = self.qwen3_gguf {
+            let precise = if let Some(ref omni) = self.qwen3_omni {
+                omni.transcribe_16k(&prepped, lang_opt, &omni_keyterms)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            } else if let Some(ref gguf) = self.qwen3_gguf {
                 gguf.transcribe_16k(&prepped, lang_opt)
                     .ok()
                     .filter(|t| !t.trim().is_empty())
@@ -771,7 +911,7 @@ impl StreamingAsrEngine {
     }
 
     pub(crate) fn offline_speech_max_duration_secs(&self) -> f32 {
-        if self.qwen3_gguf.is_some() {
+        if self.qwen3_omni.is_some() || self.qwen3_gguf.is_some() {
             20.0
         } else if self.offline_is_qwen3 {
             12.0
@@ -2242,6 +2382,37 @@ mod tests {
         }
         // First split should land right inside the 8.0s..8.2s silence valley.
         assert!((16_000 * 8..=16_000 * 8 + 3200).contains(&chunks[0].len()));
+    }
+
+    #[test]
+    fn split_audio_at_energy_valleys_protects_min_tail_s() {
+        let max_chunk = 16_000 * 24;
+        let total = 16_000 * 25;
+        let mut audio = vec![0.25_f32; total];
+        // Valley near 23.5s would leave only ~1.5s stub without min_tail_s guard.
+        for s in (16_000 * 23 + 8_000)..(16_000 * 23 + 12_000) {
+            audio[s] = 0.0;
+        }
+        // Earlier valley at 18.0s should be chosen when pulling back.
+        for s in (16_000 * 18)..(16_000 * 18 + 3_200) {
+            audio[s] = 0.0;
+        }
+
+        let chunks = split_audio_at_energy_valleys(&audio, max_chunk);
+        assert_eq!(chunks.len(), 2);
+        let sum_len: usize = chunks.iter().map(|c| c.len()).sum();
+        assert_eq!(sum_len, total);
+        assert!(chunks.iter().all(|c| c.len() <= max_chunk));
+        assert!(chunks.last().unwrap().len() >= 16_000 * 5);
+        assert!((16_000 * 18..=16_000 * 18 + 3_200).contains(&chunks[0].len()));
+
+        // Flat 25s audio with 24s max also pulls cut back so tail >= 5s.
+        let flat = vec![0.25_f32; total];
+        let flat_chunks = split_audio_at_energy_valleys(&flat, max_chunk);
+        assert_eq!(flat_chunks.len(), 2);
+        assert_eq!(flat_chunks[0].len() + flat_chunks[1].len(), total);
+        assert!(flat_chunks[0].len() <= max_chunk);
+        assert!(flat_chunks[1].len() >= 16_000 * 5);
     }
 
     #[test]

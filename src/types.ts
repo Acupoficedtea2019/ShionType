@@ -169,6 +169,8 @@ export interface AppConfig {
   whisper_binary_path?: string;
   whisper_model_path?: string;
   whisper_server_url?: string;
+  asr_omni_base_url?: string;
+  asr_omni_model?: string;
   auto_start_on_login?: boolean;
   hotkey_wake_daemon_enabled?: boolean;
   selected_mic: string | null;

@@ -76,6 +76,7 @@ pub fn run() {
             commands::engine::start_llm_server,
             commands::engine::stop_llm_server,
             commands::engine::reload_asr_engine,
+            services::supervisor::test_omni_asr_connection,
             commands::system::toggle_overlay,
             commands::system::hide_overlay,
             commands::system::import_glossary_text,
