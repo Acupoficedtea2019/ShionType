@@ -289,7 +289,21 @@ impl AssetInstallerService {
         bus: &AppEventBus,
         variant: String,
     ) -> Result<(), String> {
-        let Some(spec) = installer::qwen3_asr_spec(&variant) else {
+        let (asr_dir_raw, mirror, custom_mirror_base) = bus.read_runtime(|rt| {
+            (
+                rt.config.asr_model_dir.clone(),
+                rt.config.download_mirror,
+                rt.config.custom_mirror_base.clone(),
+            )
+        })?;
+        let asr_dir_probe = infra::paths::resolve_workspace_or_exe_path(&asr_dir_raw);
+        let spec_opt = if crate::qwen3_asr_server::resolve_llama_server_for_asr(&asr_dir_probe).is_some()
+        {
+            installer::qwen3_asr_gguf_spec(&variant).or_else(|| installer::qwen3_asr_spec(&variant))
+        } else {
+            installer::qwen3_asr_spec(&variant)
+        };
+        let Some(spec) = spec_opt else {
             return Err(format!("不支持的 Qwen3-ASR 规格: {variant}"));
         };
 
@@ -302,14 +316,6 @@ impl AssetInstallerService {
         }
         self.qwen3_asr_download_cancel.store(false, Ordering::SeqCst);
 
-        let (asr_dir_raw, mirror, custom_mirror_base) = bus.read_runtime(|rt| {
-            (
-                rt.config.asr_model_dir.clone(),
-                rt.config.download_mirror,
-                rt.config.custom_mirror_base.clone(),
-            )
-        })?;
-
         let cancel_flag = Arc::clone(&self.qwen3_asr_download_cancel);
         let running_flag = Arc::clone(&self.qwen3_asr_download_running);
         let app_clone = app.clone();
@@ -317,7 +323,13 @@ impl AssetInstallerService {
         tauri::async_runtime::spawn(async move {
             let asr_dir = infra::paths::resolve_workspace_or_exe_path(&asr_dir_raw);
             let dest_dir = asr_dir.join(spec.dir_name);
-            if let Err(e) = std::fs::create_dir_all(dest_dir.join("tokenizer")) {
+            let needs_tokenizer = spec.files.iter().any(|f| f.rel_path.starts_with("tokenizer/"));
+            let dir_to_create = if needs_tokenizer {
+                dest_dir.join("tokenizer")
+            } else {
+                dest_dir.clone()
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir_to_create) {
                 let msg = format!("创建 Qwen3-ASR 目录失败: {e}");
                 emit_qwen3_download_progress(
                     &app_clone,

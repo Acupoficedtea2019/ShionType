@@ -131,6 +131,22 @@ impl FactGuardVerifyStage {
                                 .to_string(),
                         );
                     }
+                } else if let Some(reason) = crate::domain::detect_unfaithful_dictation_polish(
+                    source_for_guard,
+                    &ctx.draft_text,
+                    &ctx.hotwords,
+                ) {
+                    let rescued = fact_guard::safe_fallback(
+                        &ctx.pre_corrected,
+                        &ctx.protected_facts,
+                        ctx.punctuation_style,
+                    );
+                    if !rescued.trim().is_empty() {
+                        ctx.draft_text = rescued;
+                        ctx.diag_notes.push(format!(
+                            "[faithfulness_guard] rejected unfaithful LLM rewrite ({reason}); restored deterministic clean text"
+                        ));
+                    }
                 }
             }
         }

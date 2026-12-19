@@ -116,34 +116,18 @@ pub fn resolve_qwen3_asr_files(asr_dir: &Path, variant: &str) -> Option<Qwen3Asr
     })
 }
 
-/// Builds a concise CSV hotwords string (`<= 160` chars) for `OfflineStream::set_option("hotwords", ...)`
-/// by stripping `<=` alias rules and prepending user terms ahead of core AI/tech terms.
+/// Builds a concise CSV hotwords string (`<= 64` chars, max 8 terms) for Qwen3-ASR from
+/// user-configured hotwords only, stripping `<=` alias rules so unmentioned terms never pollute decoding.
 pub fn build_qwen3_hotwords_csv(hotwords: &[String]) -> String {
-    const BUILTIN_TERMS: &[&str] = &[
-        "ChatGPT",
-        "Claude",
-        "Kimi",
-        "DeepSeek",
-        "OpenAI",
-        "Anthropic",
-        "Gemini",
-        "Cursor",
-        "GitHub",
-        "Markdown",
-        "Qwen",
-    ];
-
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
     for term in crate::hotwords::extract_canonical_hotwords(hotwords) {
         let clean = term.replace(['\0', ',', '，'], " ").trim().to_string();
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
             terms.push(clean);
-        }
-    }
-    for &builtin in BUILTIN_TERMS {
-        if seen.insert(builtin.to_ascii_lowercase()) {
-            terms.push(builtin.to_string());
+            if terms.len() >= 8 {
+                break;
+            }
         }
     }
 
@@ -152,7 +136,7 @@ pub fn build_qwen3_hotwords_csv(hotwords: &[String]) -> String {
     for term in terms {
         let sep_len = usize::from(!out.is_empty());
         let tlen = term.chars().count();
-        if chars_used + sep_len + tlen > 160 {
+        if chars_used + sep_len + tlen > 64 {
             break;
         }
         if !out.is_empty() {
@@ -268,8 +252,10 @@ pub fn check_asr_models_for_mode(raw_dir: &str, active_mode: AsrEngineMode) -> A
     found_files.sort();
 
     let sense_voice_present = resolve_sense_voice_files(&dir).is_some();
-    let qwen3_06b_present = resolve_qwen3_asr_files(&dir, "0.6b").is_some();
-    let qwen3_17b_present = resolve_qwen3_asr_files(&dir, "1.7b").is_some();
+    let qwen3_06b_present = crate::qwen3_asr_server::resolve_qwen3_asr_gguf_files(&dir, "0.6b").is_some()
+        || resolve_qwen3_asr_files(&dir, "0.6b").is_some();
+    let qwen3_17b_present = crate::qwen3_asr_server::resolve_qwen3_asr_gguf_files(&dir, "1.7b").is_some()
+        || resolve_qwen3_asr_files(&dir, "1.7b").is_some();
     let paraformer_ready = tokens_present && encoder_present && decoder_present;
     let ready = sense_voice_present || paraformer_ready || qwen3_06b_present || qwen3_17b_present;
 
@@ -402,6 +388,46 @@ pub(crate) fn has_audible_speech(samples: &[f32], min_len: usize) -> bool {
     peak >= 0.014 && rms >= 0.0032
 }
 
+pub(crate) fn has_sustained_missed_speech(slice: &[f32], full_pcm: &[f32]) -> bool {
+    if slice.len() < 2_400 {
+        return false;
+    }
+    let mut slice_peak = 0.0_f32;
+    let mut slice_sq = 0.0_f64;
+    for &s in slice {
+        let a = s.abs();
+        if a > slice_peak {
+            slice_peak = a;
+        }
+        let d = s as f64;
+        slice_sq += d * d;
+    }
+    let slice_rms = (slice_sq / slice.len() as f64).sqrt() as f32;
+    if slice_peak < 0.020 || slice_rms < 0.0042 {
+        return false;
+    }
+
+    if !full_pcm.is_empty() {
+        let full_sq: f64 = full_pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let full_rms = (full_sq / full_pcm.len() as f64).sqrt() as f32;
+        if slice_rms < full_rms * 0.35 {
+            return false;
+        }
+    }
+
+    const WIN: usize = 1_600; // 100ms
+    let mut active_wins = 0_usize;
+    for chunk in slice.chunks_exact(WIN) {
+        let sq: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let rms = (sq / WIN as f64).sqrt() as f32;
+        if rms >= 0.0045 {
+            active_wins += 1;
+        }
+    }
+    let min_wins = if slice.len() >= WIN * 2 { 2 } else { 1 };
+    active_wins >= min_wins
+}
+
 /// Splits long audio segments (> `max_chunk_samples`) along low-energy pause valleys
 /// so autoregressive Qwen3-ASR never exceeds its token/KV budget.
 pub(crate) fn split_audio_at_energy_valleys(
@@ -461,6 +487,7 @@ pub(crate) fn split_audio_at_energy_valleys(
 pub struct StreamingAsrEngine {
     online_draft: Option<OnlineRecognizer>,
     offline_precise: Option<OfflineRecognizer>,
+    qwen3_gguf: Option<crate::qwen3_asr_server::Qwen3GgufBackend>,
     offline_is_qwen3: bool,
     vad_path: Option<String>,
     pub language: String,
@@ -470,6 +497,9 @@ pub struct StreamingAsrEngine {
 }
 
 impl StreamingAsrEngine {
+    pub fn has_offline_precise(&self) -> bool {
+        self.qwen3_gguf.is_some() || self.offline_precise.is_some()
+    }
     #[allow(dead_code)]
     pub fn load(raw_dir: &str, language: &str) -> Result<Self, String> {
         Self::load_for_mode(raw_dir, language, AsrEngineMode::SenseVoice, "")
@@ -528,51 +558,57 @@ impl StreamingAsrEngine {
             AsrEngineMode::SenseVoice | AsrEngineMode::WhisperTurbo => None,
         };
 
-        let mut offline_precise = if let Some(variant) = qwen3_variant {
-            if let Some(qpaths) = resolve_qwen3_asr_files(&dir, variant) {
-                let mut created = None;
-                let clean_hw = default_hotwords_csv.replace('\0', "");
-                let qwen3_providers: Vec<&'static str> =
-                    if cfg!(any(target_os = "windows", target_os = "macos")) {
-                        vec!["cpu"]
-                    } else {
-                        providers.clone()
-                    };
-                for &prov in &qwen3_providers {
-                    let mut cfg = OfflineRecognizerConfig::default();
-                    cfg.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {
-                        conv_frontend: Some(qpaths.conv_frontend.to_string_lossy().into_owned()),
-                        encoder: Some(qpaths.encoder.to_string_lossy().into_owned()),
-                        decoder: Some(qpaths.decoder.to_string_lossy().into_owned()),
-                        tokenizer: Some(qpaths.tokenizer_dir.to_string_lossy().into_owned()),
-                        max_total_len: qpaths.max_total_len,
-                        max_new_tokens: qpaths.max_new_tokens,
-                        temperature: 1e-6,
-                        top_p: 0.8,
-                        seed: 42,
-                        hotwords: (!clean_hw.is_empty()).then(|| clean_hw.clone()),
-                    };
-                    cfg.model_config.tokens = None;
-                    cfg.model_config.num_threads = if prov == "cpu" { sv_threads } else { 2 };
-                    cfg.model_config.provider = Some(prov.to_string());
-                    cfg.decoding_method = Some("greedy_search".to_string());
-                    if let Some(rec) = OfflineRecognizer::create(&cfg) {
-                        offline_provider_used = prov;
-                        offline_is_qwen3 = true;
-                        loaded_qwen3_variant = Some(variant);
-                        created = Some(rec);
-                        break;
+        let mut qwen3_gguf: Option<crate::qwen3_asr_server::Qwen3GgufBackend> = None;
+        let mut offline_precise = None;
+
+        if let Some(variant) = qwen3_variant {
+            match crate::qwen3_asr_server::Qwen3GgufBackend::try_spawn(&dir, variant) {
+                Ok(backend) => {
+                    offline_is_qwen3 = true;
+                    loaded_qwen3_variant = Some(variant);
+                    qwen3_gguf = Some(backend);
+                }
+                Err(_) => {
+                    if let Some(qpaths) = resolve_qwen3_asr_files(&dir, variant) {
+                        let clean_hw = default_hotwords_csv.replace('\0', "");
+                        let qwen3_providers: Vec<&'static str> =
+                            if cfg!(any(target_os = "windows", target_os = "macos")) {
+                                vec!["cpu"]
+                            } else {
+                                providers.clone()
+                            };
+                        for &prov in &qwen3_providers {
+                            let mut cfg = OfflineRecognizerConfig::default();
+                            cfg.model_config.qwen3_asr = OfflineQwen3ASRModelConfig {
+                                conv_frontend: Some(qpaths.conv_frontend.to_string_lossy().into_owned()),
+                                encoder: Some(qpaths.encoder.to_string_lossy().into_owned()),
+                                decoder: Some(qpaths.decoder.to_string_lossy().into_owned()),
+                                tokenizer: Some(qpaths.tokenizer_dir.to_string_lossy().into_owned()),
+                                max_total_len: qpaths.max_total_len,
+                                max_new_tokens: qpaths.max_new_tokens,
+                                temperature: 1e-6,
+                                top_p: 0.8,
+                                seed: 42,
+                                hotwords: (!clean_hw.is_empty()).then(|| clean_hw.clone()),
+                            };
+                            cfg.model_config.tokens = None;
+                            cfg.model_config.num_threads = if prov == "cpu" { sv_threads } else { 2 };
+                            cfg.model_config.provider = Some(prov.to_string());
+                            cfg.decoding_method = Some("greedy_search".to_string());
+                            if let Some(rec) = OfflineRecognizer::create(&cfg) {
+                                offline_provider_used = prov;
+                                offline_is_qwen3 = true;
+                                loaded_qwen3_variant = Some(variant);
+                                offline_precise = Some(rec);
+                                break;
+                            }
+                        }
                     }
                 }
-                created
-            } else {
-                None
             }
-        } else {
-            None
-        };
+        }
 
-        if offline_precise.is_none() {
+        if qwen3_gguf.is_none() && offline_precise.is_none() {
             if let Some((model, tokens, vad_opt)) = resolve_sense_voice_files(&dir) {
                 if vad_path.is_none() {
                     vad_path = vad_opt.map(|p| p.to_string_lossy().into_owned());
@@ -597,37 +633,45 @@ impl StreamingAsrEngine {
             }
         }
 
-        if online_draft.is_none() && offline_precise.is_none() {
+        if online_draft.is_none() && qwen3_gguf.is_none() && offline_precise.is_none() {
             return Err(format!(
                 "在目录 {} 中未找到可用的 Paraformer、SenseVoice 或 Qwen3-ASR 模型文件",
                 dir.display()
             ));
         }
 
-        let accel_tag = match (offline_provider_used, pf_provider_used) {
-            ("directml", _) | (_, "directml") => "DirectML GPU".to_string(),
-            ("coreml", _) | (_, "coreml") => "CoreML".to_string(),
-            _ => format!("CPU {sv_threads}T"),
+        let accel_tag = if let Some(ref g) = qwen3_gguf {
+            g.accel_label.clone()
+        } else {
+            match (offline_provider_used, pf_provider_used) {
+                ("directml", _) | (_, "directml") => "DirectML GPU".to_string(),
+                ("coreml", _) | (_, "coreml") => "CoreML".to_string(),
+                _ => format!("CPU {sv_threads}T"),
+            }
         };
 
-        let offline_name = match loaded_qwen3_variant {
-            Some("1.7b") => "Qwen3-ASR 1.7B INT8",
-            Some("0.6b") => "Qwen3-ASR 0.6B INT8",
+        let offline_name = match (qwen3_gguf.is_some(), loaded_qwen3_variant) {
+            (true, Some("1.7b")) => "Qwen3-ASR 1.7B GGUF",
+            (true, Some("0.6b")) => "Qwen3-ASR 0.6B GGUF",
+            (false, Some("1.7b")) => "Qwen3-ASR 1.7B INT8",
+            (false, Some("0.6b")) => "Qwen3-ASR 0.6B INT8",
             _ => "SenseVoice-Small",
         };
 
-        let engine_label = match (&online_draft, &offline_precise) {
-            (Some(_), Some(_)) => {
+        let has_any_offline = qwen3_gguf.is_some() || offline_precise.is_some();
+        let engine_label = match (&online_draft, has_any_offline) {
+            (Some(_), true) => {
                 format!("2-Pass 流水线双引擎（Paraformer + {offline_name} · {accel_tag}）")
             }
-            (None, Some(_)) => format!("{offline_name}（{accel_tag}）"),
-            (Some(_), None) => format!("Streaming Paraformer（流式 · {accel_tag}）"),
-            (None, None) => unreachable!(),
+            (None, true) => format!("{offline_name}（{accel_tag}）"),
+            (Some(_), false) => format!("Streaming Paraformer（流式 · {accel_tag}）"),
+            (None, false) => unreachable!(),
         };
 
         Ok(Self {
             online_draft,
             offline_precise,
+            qwen3_gguf,
             offline_is_qwen3,
             vad_path,
             language: norm_lang,
@@ -653,7 +697,7 @@ impl StreamingAsrEngine {
             return String::new();
         }
 
-        if self.offline_precise.is_some() {
+        if self.has_offline_precise() {
             if samples_16k.len() <= SENSE_VOICE_DIRECT_MAX_SAMPLES {
                 return self.decode_precise_segment("", samples_16k).unwrap_or_default();
             }
@@ -687,8 +731,10 @@ impl StreamingAsrEngine {
             return None;
         }
 
-        let max_chunk = if self.offline_is_qwen3 {
-            SAMPLE_RATE_HZ as usize * 10
+        let max_chunk = if self.qwen3_gguf.is_some() {
+            SAMPLE_RATE_HZ as usize * 24
+        } else if self.offline_is_qwen3 {
+            SAMPLE_RATE_HZ as usize * 12
         } else {
             SAMPLE_RATE_HZ as usize * 20
         };
@@ -696,9 +742,16 @@ impl StreamingAsrEngine {
         let mut parts = Vec::new();
 
         for sub in split_audio_at_energy_valleys(samples, max_chunk) {
-            let precise = self.offline_precise.as_ref().and_then(|recognizer| {
-                decode_offline_precise(recognizer, self.offline_is_qwen3, lang_opt, hotwords_csv, sub)
-            });
+            let prepped = prepare_offline_audio(sub);
+            let precise = if let Some(ref gguf) = self.qwen3_gguf {
+                gguf.transcribe_16k(&prepped, lang_opt)
+                    .ok()
+                    .filter(|t| !t.trim().is_empty())
+            } else {
+                self.offline_precise.as_ref().and_then(|recognizer| {
+                    decode_offline_precise(recognizer, self.offline_is_qwen3, lang_opt, hotwords_csv, &prepped)
+                })
+            };
             if let Some(text) = precise {
                 parts.push(text);
                 continue;
@@ -718,8 +771,10 @@ impl StreamingAsrEngine {
     }
 
     pub(crate) fn offline_speech_max_duration_secs(&self) -> f32 {
-        if self.offline_is_qwen3 {
-            10.0
+        if self.qwen3_gguf.is_some() {
+            20.0
+        } else if self.offline_is_qwen3 {
+            12.0
         } else {
             14.0
         }
@@ -755,14 +810,14 @@ impl StreamingAsrEngine {
         let stream = self.online_draft.as_ref().map(|r| r.create_stream());
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (vad, pipelined_tx, pipelined_worker) =
-            if whisper_cfg.is_none() && self.offline_precise.is_some() {
+            if whisper_cfg.is_none() && self.has_offline_precise() {
                 if let Some(ref vp) = self.vad_path {
                     let mut vad_cfg = VadModelConfig::default();
                     vad_cfg.silero_vad = SileroVadModelConfig {
                         model: Some(vp.clone()),
-                        threshold: 0.38,
+                        threshold: 0.30,
                         min_silence_duration: 0.48,
-                        min_speech_duration: 0.20,
+                        min_speech_duration: 0.15,
                         window_size: VAD_WINDOW_SAMPLES as i32,
                         max_speech_duration: self.offline_speech_max_duration_secs(),
                     };
@@ -777,7 +832,7 @@ impl StreamingAsrEngine {
                         let cancel_bg = Arc::clone(&cancel_flag);
                         let worker = std::thread::spawn(move || {
                             let mut parts = Vec::new();
-                            if engine_bg.offline_precise.is_some() {
+                            if engine_bg.has_offline_precise() {
                                 while let Ok(seg) = rx.recv() {
                                     if cancel_bg.load(Ordering::Acquire) {
                                         break;
@@ -816,6 +871,7 @@ impl StreamingAsrEngine {
             pcm_buf: Vec::with_capacity(SAMPLE_RATE_HZ as usize * 8),
             vad,
             pending_vad: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
+            vad_covered_start_samples: None,
             vad_covered_end_samples: 0,
             pipelined_tx,
             pipelined_worker,
@@ -845,14 +901,14 @@ impl StreamingAsrEngine {
         hotwords_csv: String,
     ) -> ContinuousQuickSession {
         let stream = self.online_draft.as_ref().map(|r| r.create_stream());
-        let vad = if self.offline_precise.is_some() || whisper_cfg.is_some() {
+        let vad = if self.has_offline_precise() || whisper_cfg.is_some() {
             self.vad_path.as_ref().and_then(|vp| {
                 let mut vad_cfg = VadModelConfig::default();
                 vad_cfg.silero_vad = SileroVadModelConfig {
                     model: Some(vp.clone()),
-                    threshold: 0.38,
+                    threshold: 0.30,
                     min_silence_duration: 0.70,
-                    min_speech_duration: 0.20,
+                    min_speech_duration: 0.15,
                     window_size: VAD_WINDOW_SAMPLES as i32,
                     max_speech_duration: self.offline_speech_max_duration_secs(),
                 };
@@ -878,30 +934,32 @@ impl StreamingAsrEngine {
     }
 
     pub fn create_review_session(self: &Arc<Self>) -> ReviewSession {
-        if let (Some(_), Some(vad_path)) = (&self.offline_precise, &self.vad_path) {
-            let mut vad_cfg = VadModelConfig::default();
-            vad_cfg.silero_vad = SileroVadModelConfig {
-                model: Some(vad_path.clone()),
-                threshold: 0.45,
-                min_silence_duration: 0.55,
-                min_speech_duration: 0.20,
-                window_size: VAD_WINDOW_SAMPLES as i32,
-                max_speech_duration: 15.0,
-            };
-            vad_cfg.sample_rate = SAMPLE_RATE_HZ;
-            vad_cfg.num_threads = 1;
-            vad_cfg.provider = Some("cpu".to_string());
-
-            if let Some(vad) = VoiceActivityDetector::create(&vad_cfg, 30.0) {
-                return ReviewSession {
-                    engine: Arc::clone(self),
-                    inner: ReviewInner::SenseVoice {
-                        vad: Mutex::new(vad),
-                        pending_vad: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
-                        raw_fallback: Vec::new(),
-                        any_vad_emitted: false,
-                    },
+        if self.has_offline_precise() {
+            if let Some(ref vad_path) = self.vad_path {
+                let mut vad_cfg = VadModelConfig::default();
+                vad_cfg.silero_vad = SileroVadModelConfig {
+                    model: Some(vad_path.clone()),
+                    threshold: 0.30,
+                    min_silence_duration: 0.55,
+                    min_speech_duration: 0.18,
+                    window_size: VAD_WINDOW_SAMPLES as i32,
+                    max_speech_duration: self.offline_speech_max_duration_secs(),
                 };
+                vad_cfg.sample_rate = SAMPLE_RATE_HZ;
+                vad_cfg.num_threads = 1;
+                vad_cfg.provider = Some("cpu".to_string());
+
+                if let Some(vad) = VoiceActivityDetector::create(&vad_cfg, 30.0) {
+                    return ReviewSession {
+                        engine: Arc::clone(self),
+                        inner: ReviewInner::SenseVoice {
+                            vad: Mutex::new(vad),
+                            pending_vad: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
+                            raw_fallback: Vec::new(),
+                            any_vad_emitted: false,
+                        },
+                    };
+                }
             }
         }
 
@@ -1004,6 +1062,7 @@ pub struct QuickTwoPassSession {
     pcm_buf: Vec<f32>,
     vad: Option<Mutex<VoiceActivityDetector>>,
     pending_vad: Vec<f32>,
+    vad_covered_start_samples: Option<usize>,
     vad_covered_end_samples: usize,
     pipelined_tx: Option<std::sync::mpsc::Sender<Vec<f32>>>,
     pipelined_worker: Option<std::thread::JoinHandle<Vec<String>>>,
@@ -1011,6 +1070,69 @@ pub struct QuickTwoPassSession {
     cancel_flag: Arc<AtomicBool>,
     whisper_cfg: Option<WhisperPass2Config>,
     hotwords_csv: String,
+}
+
+const VAD_SEGMENT_PAD_SAMPLES: usize = 3_520; // 220ms margin before & after Silero VAD boundaries
+
+fn extract_padded_vad_slice(
+    pcm: &[f32],
+    seg_start: usize,
+    seg_samples: &[f32],
+    first_start: &mut Option<usize>,
+    covered_end: &mut usize,
+) -> Vec<f32> {
+    let seg_end = seg_start.saturating_add(seg_samples.len());
+    if seg_end <= pcm.len() {
+        let pad_start = seg_start
+            .saturating_sub(VAD_SEGMENT_PAD_SAMPLES)
+            .max(*covered_end);
+        let pad_end = seg_end.saturating_add(VAD_SEGMENT_PAD_SAMPLES).min(pcm.len());
+        if pad_end > pad_start {
+            *first_start = Some(first_start.map_or(pad_start, |prev| prev.min(pad_start)));
+            *covered_end = (*covered_end).max(pad_end);
+            return pcm[pad_start..pad_end].to_vec();
+        }
+        *first_start = Some(first_start.map_or(seg_start, |prev| prev.min(seg_start)));
+        *covered_end = (*covered_end).max(seg_end.min(pcm.len()));
+    } else {
+        *covered_end = (*covered_end).max(seg_end.min(pcm.len()));
+    }
+    seg_samples.to_vec()
+}
+
+fn prepare_offline_audio(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut peak = 0.0_f32;
+    let mut sq_sum = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        let d = s as f64;
+        sq_sum += d * d;
+    }
+    let rms = (sq_sum / samples.len() as f64).sqrt() as f32;
+    let gain = if peak > 0.014 && peak < 0.14 && rms >= 0.0032 {
+        (0.24 / peak).min(0.065 / rms.max(1e-4)).clamp(1.0, 4.2)
+    } else {
+        1.0
+    };
+
+    const SILENCE_PAD: usize = 2_560; // 160ms silence padding head & tail
+    let mut padded = Vec::with_capacity(samples.len() + SILENCE_PAD * 2);
+    padded.resize(SILENCE_PAD, 0.0);
+    if (gain - 1.0).abs() < 1e-3 {
+        padded.extend_from_slice(samples);
+    } else {
+        for &s in samples {
+            padded.push((s * gain).clamp(-0.95, 0.95));
+        }
+    }
+    padded.resize(padded.len() + SILENCE_PAD, 0.0);
+    padded
 }
 
 impl Drop for QuickTwoPassSession {
@@ -1058,12 +1180,15 @@ impl QuickTwoPassSession {
                         vad_guard.accept_waveform(&window);
                         while !vad_guard.is_empty() {
                             if let Some(seg) = vad_guard.front() {
-                                let seg_end = (seg.start().max(0) as usize)
-                                    .saturating_add(seg.samples().len());
-                                self.vad_covered_end_samples = self
-                                    .vad_covered_end_samples
-                                    .max(seg_end.min(self.pcm_buf.len()));
-                                if tx.send(seg.samples().to_vec()).is_ok() {
+                                let seg_start = seg.start().max(0) as usize;
+                                let chunk_vec = extract_padded_vad_slice(
+                                    &self.pcm_buf,
+                                    seg_start,
+                                    seg.samples(),
+                                    &mut self.vad_covered_start_samples,
+                                    &mut self.vad_covered_end_samples,
+                                );
+                                if tx.send(chunk_vec).is_ok() {
                                     self.pipelined_segments_sent += 1;
                                 }
                             }
@@ -1172,12 +1297,15 @@ impl QuickTwoPassSession {
                 vad_guard.flush();
                 while !vad_guard.is_empty() {
                     if let Some(seg) = vad_guard.front() {
-                        let seg_end = (seg.start().max(0) as usize)
-                            .saturating_add(seg.samples().len());
-                        self.vad_covered_end_samples = self
-                            .vad_covered_end_samples
-                            .max(seg_end.min(self.pcm_buf.len()));
-                        if tx.send(seg.samples().to_vec()).is_ok() {
+                        let seg_start = seg.start().max(0) as usize;
+                        let chunk_vec = extract_padded_vad_slice(
+                            &self.pcm_buf,
+                            seg_start,
+                            seg.samples(),
+                            &mut self.vad_covered_start_samples,
+                            &mut self.vad_covered_end_samples,
+                        );
+                        if tx.send(chunk_vec).is_ok() {
                             self.pipelined_segments_sent += 1;
                         }
                     }
@@ -1189,23 +1317,42 @@ impl QuickTwoPassSession {
             let tail_start = self.vad_covered_end_samples.min(self.pcm_buf.len());
             if self.pcm_buf.len().saturating_sub(tail_start) >= 2_400 {
                 let tail_slice = &self.pcm_buf[tail_start..];
-                if has_audible_speech(tail_slice, 2_400) && tx.send(tail_slice.to_vec()).is_ok() {
+                if has_sustained_missed_speech(tail_slice, &self.pcm_buf)
+                    && tx.send(tail_slice.to_vec()).is_ok()
+                {
                     self.pipelined_segments_sent += 1;
                 }
             }
             drop(tx);
 
+            let uncovered_head_end = self.vad_covered_start_samples.unwrap_or(0).min(self.pcm_buf.len());
+            let head_has_audible =
+                has_sustained_missed_speech(&self.pcm_buf[..uncovered_head_end], &self.pcm_buf);
+            let prefer_full_short_decode =
+                head_has_audible && self.pcm_buf.len() <= SAMPLE_RATE_HZ as usize * 12;
+
             if let Some(worker) = self.pipelined_worker.take() {
-                if let Ok(parts) = worker.join() {
-                    if let Some(text) = join_sentences(&parts) {
-                        if !has_pass1 || !is_pass2_truncated(&pass1_full_text, &text) {
-                            return QuickPass2Finish {
-                                full_text: text,
-                                segments: parts,
-                                from_pipelined_vad: true,
-                            };
+                if let Ok(mut parts) = worker.join() {
+                    if !prefer_full_short_decode {
+                        if head_has_audible {
+                            let head_end = (uncovered_head_end + 1_600).min(self.pcm_buf.len());
+                            if let Some(head_text) = self
+                                .engine
+                                .decode_precise_segment(&self.hotwords_csv, &self.pcm_buf[..head_end])
+                            {
+                                parts.insert(0, head_text);
+                            }
                         }
-                        fallback_truncated_pass2 = Some(text);
+                        if let Some(text) = join_sentences(&parts) {
+                            if !has_pass1 || !is_pass2_truncated(&pass1_full_text, &text) {
+                                return QuickPass2Finish {
+                                    full_text: text,
+                                    segments: parts,
+                                    from_pipelined_vad: true,
+                                };
+                            }
+                            fallback_truncated_pass2 = Some(text);
+                        }
                     }
                 }
             }
@@ -1216,7 +1363,7 @@ impl QuickTwoPassSession {
             }
         }
 
-        if self.engine.offline_precise.is_some() && self.pcm_buf.len() >= 2400 {
+        if self.engine.has_offline_precise() && self.pcm_buf.len() >= 2400 {
             let peak = self
                 .pcm_buf
                 .iter()
@@ -1676,9 +1823,9 @@ fn decode_long_via_vad(
     let mut vad_cfg = VadModelConfig::default();
     vad_cfg.silero_vad = SileroVadModelConfig {
         model: Some(vad_path.to_string()),
-        threshold: 0.38,
+        threshold: 0.30,
         min_silence_duration: 0.48,
-        min_speech_duration: 0.20,
+        min_speech_duration: 0.15,
         window_size: VAD_WINDOW_SAMPLES as i32,
         max_speech_duration: engine.offline_speech_max_duration_secs(),
     };
@@ -1688,6 +1835,7 @@ fn decode_long_via_vad(
 
     let vad = VoiceActivityDetector::create(&vad_cfg, 120.0)?;
     let mut parts = Vec::new();
+    let mut first_start: Option<usize> = None;
     let mut covered_end = 0_usize;
     for chunk in samples.chunks(VAD_WINDOW_SAMPLES) {
         if chunk.len() == VAD_WINDOW_SAMPLES {
@@ -1699,9 +1847,15 @@ fn decode_long_via_vad(
         }
         while !vad.is_empty() {
             if let Some(seg) = vad.front() {
-                let seg_end = (seg.start().max(0) as usize).saturating_add(seg.samples().len());
-                covered_end = covered_end.max(seg_end.min(samples.len()));
-                if let Some(text) = engine.decode_precise_segment(hotwords_csv, seg.samples()) {
+                let seg_start = seg.start().max(0) as usize;
+                let slice = extract_padded_vad_slice(
+                    samples,
+                    seg_start,
+                    seg.samples(),
+                    &mut first_start,
+                    &mut covered_end,
+                );
+                if let Some(text) = engine.decode_precise_segment(hotwords_csv, &slice) {
                     parts.push(text);
                 }
             }
@@ -1712,13 +1866,29 @@ fn decode_long_via_vad(
 
     while !vad.is_empty() {
         if let Some(seg) = vad.front() {
-            let seg_end = (seg.start().max(0) as usize).saturating_add(seg.samples().len());
-            covered_end = covered_end.max(seg_end.min(samples.len()));
-            if let Some(text) = engine.decode_precise_segment(hotwords_csv, seg.samples()) {
+            let seg_start = seg.start().max(0) as usize;
+            let slice = extract_padded_vad_slice(
+                samples,
+                seg_start,
+                seg.samples(),
+                &mut first_start,
+                &mut covered_end,
+            );
+            if let Some(text) = engine.decode_precise_segment(hotwords_csv, &slice) {
                 parts.push(text);
             }
         }
         vad.pop();
+    }
+
+    if let Some(fs) = first_start.filter(|&s| s >= 2_400) {
+        let head = &samples[..fs.min(samples.len())];
+        if has_audible_speech(head, 2_400) {
+            let head_end = (fs + 1_600).min(samples.len());
+            if let Some(text) = engine.decode_precise_segment(hotwords_csv, &samples[..head_end]) {
+                parts.insert(0, text);
+            }
+        }
     }
 
     if samples.len().saturating_sub(covered_end) >= 2_400 {
@@ -1745,7 +1915,11 @@ fn join_sentences(parts: &[String]) -> Option<String> {
 
 impl ReviewSession {
     pub fn accept_samples(&mut self, samples_16k: &[f32]) -> StreamingStep {
-        match (&mut self.inner, &self.engine.offline_precise, &self.engine.online_draft) {
+        match (
+            &mut self.inner,
+            self.engine.has_offline_precise(),
+            &self.engine.online_draft,
+        ) {
             (
                 ReviewInner::SenseVoice {
                     vad,
@@ -1753,7 +1927,7 @@ impl ReviewSession {
                     raw_fallback,
                     any_vad_emitted,
                 },
-                Some(recognizer),
+                true,
                 _,
             ) => {
                 if !samples_16k.is_empty() {
@@ -1779,7 +1953,6 @@ impl ReviewSession {
                     }
                     vad_guard.pop();
                 }
-                let _ = recognizer;
 
                 let committed = join_sentences(&committed_parts);
                 let partial = if vad_guard.detected() {
@@ -1824,7 +1997,11 @@ impl ReviewSession {
     }
 
     pub fn finish(&mut self) -> Option<String> {
-        match (&mut self.inner, &self.engine.offline_precise, &self.engine.online_draft) {
+        match (
+            &mut self.inner,
+            self.engine.has_offline_precise(),
+            &self.engine.online_draft,
+        ) {
             (
                 ReviewInner::SenseVoice {
                     vad,
@@ -1832,7 +2009,7 @@ impl ReviewSession {
                     raw_fallback,
                     any_vad_emitted,
                 },
-                Some(recognizer),
+                true,
                 _,
             ) => {
                 let vad_guard = vad.lock().unwrap();
@@ -1866,7 +2043,6 @@ impl ReviewSession {
                         }
                     }
                 }
-                let _ = recognizer;
 
                 join_sentences(&parts)
             }
@@ -1944,18 +2120,19 @@ mod tests {
 
     #[test]
     fn build_qwen3_hotwords_csv_strips_aliases_and_caps_length() {
+        assert!(build_qwen3_hotwords_csv(&[]).is_empty());
         let csv = build_qwen3_hotwords_csv(&[
             "Claude <= 克劳德, 可劳德".to_string(),
             "ShionType <= 时音".to_string(),
             "自定义热词".to_string(),
         ]);
-        assert!(csv.starts_with("Claude,ShionType,自定义热词"));
-        assert!(csv.contains("ChatGPT"));
+        assert_eq!(csv, "Claude,ShionType,自定义热词");
+        assert!(!csv.contains("ChatGPT"));
         assert!(!csv.contains("<="));
 
         let many: Vec<String> = (0..40).map(|i| format!("CustomTerm{i}")).collect();
         let capped = build_qwen3_hotwords_csv(&many);
-        assert!(capped.chars().count() <= 160);
+        assert!(capped.chars().count() <= 64);
     }
 
     #[test]
@@ -1999,7 +2176,11 @@ mod tests {
         let Some(model_dir) = candidate_dirs
             .iter()
             .map(String::as_str)
-            .find(|d| resolve_qwen3_asr_files(&resolve_workspace_or_exe_path(d), "0.6b").is_some())
+            .find(|d| {
+                let p = resolve_workspace_or_exe_path(d);
+                resolve_qwen3_asr_files(&p, "0.6b").is_some()
+                    || crate::qwen3_asr_server::resolve_qwen3_asr_gguf_files(&p, "0.6b").is_some()
+            })
         else {
             return;
         };
@@ -2018,7 +2199,7 @@ mod tests {
             .expect("load qwen3 0.6b"),
         );
         assert!(
-            engine.offline_is_qwen3,
+            engine.offline_is_qwen3 && engine.has_offline_precise(),
             "expected Qwen3-ASR 0.6B recognizer to load cleanly from {}",
             model_dir
         );
@@ -2035,8 +2216,7 @@ mod tests {
             println!("qwen3-asr-0.6b quick session cycle {} finished", cycle + 1);
         }
 
-        let recognizer = engine.offline_precise.as_ref().expect("offline_precise present");
-        let _ = decode_offline_precise(recognizer, true, Some("Chinese"), &hw_csv, &wave);
+        let _ = engine.decode_precise_segment(&hw_csv, &wave);
         println!("qwen3-asr-0.6b direct decode finished without process exit");
     }
 
@@ -2072,6 +2252,28 @@ mod tests {
         assert!(!is_pass2_truncated(
             pass1,
             "今天我们在公司开会讨论新版本。第一点先把语音识别稳定性修好，第二点补充自动化测试覆盖边界情况，第三点分头检查日志准时发布。"
+        ));
+    }
+
+    #[test]
+    fn has_sustained_missed_speech_rejects_silence_click_and_keeps_quiet_speech() {
+        // S02/S03 profile: 2.5s room hiss (~0.0008 rms) + single 0.016 click before loud speech.
+        let mut full = vec![0.0008_f32; 16_000 * 6];
+        full[5_000] = 0.016;
+        for (idx, s) in full[40_000..].iter_mut().enumerate() {
+            *s = 0.08 * (2.0 * std::f32::consts::PI * 220.0 * (idx as f32) / 16_000.0).sin();
+        }
+        assert!(!has_sustained_missed_speech(&full[..40_000], &full));
+
+        // XS02 profile: quiet sustained speech (~0.036 peak, ~0.008 rms across utterance).
+        let quiet: Vec<f32> = (0..16_000 * 3)
+            .map(|i| 0.012 * (2.0 * std::f32::consts::PI * 260.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let mut quiet_with_peak = quiet;
+        quiet_with_peak[8_000] = 0.036;
+        assert!(has_sustained_missed_speech(
+            &quiet_with_peak[..16_000],
+            &quiet_with_peak
         ));
     }
 }

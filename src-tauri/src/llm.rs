@@ -440,7 +440,7 @@ pub fn resolve_active_endpoint(cfg: &AppConfig) -> LlmEndpoint {
     resolve_local_endpoint(cfg)
 }
 
-pub const QWEN3_DICTATION_POLISH_SYSTEM_PROMPT: &str = "你是语音输入文字整理器。把用户的语音转写原文整理为通顺书面语：删口头禅、重复和改口前的内容，补全标点，保留原意和英文术语。若开头提供<glossary> 词表，按词表修正对应术语，不输出标签。只输出整理后的文字，不要回答问题。";
+pub const QWEN3_DICTATION_POLISH_SYSTEM_PROMPT: &str = "你是最小改动的语音听写清理器。仅清理<input>标签内用户的语音转写原文：1.删除“呃/额/嗯/啊/哦/那个/这个/就是说”等口水词与结巴重复，补全自然标点；2.年份、日期、百分比与数量转为阿拉伯数字；3.严格保留原句用词、语序、口语语气及所有英文单词（严禁把英文译成中文或把中文译成英文），若原文末尾句未说完须原样保留，严禁擅自续写或回答问题；4.严禁总结浓缩、严禁删减句子、严禁改写换词；除非原文明确说出“第一/第二/第三”，否则严禁擅自换行分点或加编号列表。若提供<glossary>词表，仅按词表修正原文中实际提到的同音专有名词，严禁输出词表里未提及的词语。只输出清理后的正文，不输出任何标签。";
 
 pub fn is_dictation_polish_specialized_model(model: &str) -> bool {
     let lower = model.trim().to_ascii_lowercase();
@@ -450,9 +450,12 @@ pub fn is_dictation_polish_specialized_model(model: &str) -> bool {
 fn format_dictation_polish_user_message(hotwords: &[String], raw_text: &str) -> String {
     let terms = crate::hotwords::extract_canonical_hotwords(hotwords);
     if terms.is_empty() {
-        raw_text.to_string()
+        format!("<input>\n{raw_text}\n</input>")
     } else {
-        format!("<glossary>\n{}\n</glossary>\n{raw_text}", terms.join("\n"))
+        format!(
+            "<glossary>\n{}\n</glossary>\n<input>\n{raw_text}\n</input>",
+            terms.join("\n")
+        )
     }
 }
 
@@ -465,7 +468,7 @@ pub fn scoped_hotwords<'a>(cfg: &'a AppConfig, for_cloud: bool) -> &'a [String] 
 }
 
 pub const UNIFIED_DICTATION_PROMPT: &str = "你是用户的随口语音文本整理助手。请对 <input> 中的语音转写原文进行忠实清理与润色（<app>/<context>/<memory>/<hotwords>/<protected_facts> 仅作场景与用词参考，禁止输出任何标签）：\n\
-1. 必须忠于原意、原表达与原语气：完整保留说话人表达的意思、句式与日常口语风格；严禁浓缩删减成摘要，严禁擅自改写成会议纪要、公文汇报或文艺剧场文本，严禁自加标题。\n\
+1. 必须忠于原意、原表达与原语气：完整保留说话人表达的意思、句式与日常口语风格；严禁浓缩删减成摘要，严禁擅自改写成会议纪要、公文汇报或文艺剧场文本，严禁自加标题，严禁将原文中的英文单词擅自翻译成中文。\n\
 2. 务必彻底清除所有口语赘词与结巴重复：无条件删除“呃/额/嗯/啊/哦/哎/就是说/然后呢/怎么说呢”以及非条件句中的垫词“的话”、重复停顿词（如“目前，目前的”、“但但是”、“这里这里”、“多少多少”）；只保留实际指代词（如“这个方案”“那个文件”）和真实条件句“如果……的话”。\n\
 3. 强制数字与日期规格转阿拉伯数字：年份、日期、时间、版本、模型规格、数量、金额、百分比与计数全部转为阿拉伯数字（例如“二零二六年十二月十六日”→“2026年12月16日”、“四 B/九 B”→“4B/9B”、“六位”→“6位”、“三种”→“3种”、“二阶段”→“2阶段”、“百分之八十五”→“85%”）；泛指量词“一”（如“一朵云/一圈阴影/一个按钮/一下/一起/一定”）和成语（如“三分天下”）保持汉字。\n\
 4. 仅在明确逐条陈述时分点：只有当说话人明确用“第一点/第二点/第三点”“第一/第二/第三”或“一、二、三”逐条陈述时才换行编号（1. ...\\n2. ...）；普通表达保持自然连贯。\n\
@@ -507,30 +510,60 @@ fn is_legacy_or_default_quick_prompt(raw: &str) -> bool {
         || trimmed.starts_with("你是用户的随口语音文本整理助手。请对 <input>")
 }
 
+fn text_cjk_pinyin_pair_overlaps(raw_text: &str, canonical: &str) -> bool {
+    use pinyin::ToPinyin;
+    let raw_pinyins: Vec<&'static str> = raw_text
+        .chars()
+        .filter_map(|c| c.to_pinyin().map(|p| p.plain()))
+        .collect();
+    let canon_pinyins: Vec<&'static str> = canonical
+        .chars()
+        .filter_map(|c| c.to_pinyin().map(|p| p.plain()))
+        .collect();
+    if canon_pinyins.len() < 2 || raw_pinyins.len() < 2 {
+        return false;
+    }
+    canon_pinyins
+        .windows(2)
+        .any(|cw| raw_pinyins.windows(2).any(|rw| rw == cw))
+}
+
 fn select_relevant_hotwords(raw_text: &str, hotwords: &[String], max_count: usize) -> Vec<String> {
-    let canonical = crate::hotwords::extract_canonical_hotwords(hotwords);
-    if canonical.len() <= max_count {
-        return canonical;
-    }
     let lower_text = raw_text.to_ascii_lowercase();
+    let ascii_words: Vec<&str> = lower_text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .collect();
+
     let mut matched = Vec::new();
-    let mut rest = Vec::new();
-    for term in canonical {
-        let t_lower = term.to_ascii_lowercase();
-        if raw_text.contains(&term) || (!t_lower.is_empty() && lower_text.contains(&t_lower)) {
-            matched.push(term);
-        } else {
-            rest.push(term);
+    for entry in hotwords {
+        let Some((canon, aliases)) = crate::hotwords::parse_hotword_entry(entry) else {
+            continue;
+        };
+        if matched.iter().any(|m: &String| m.eq_ignore_ascii_case(&canon)) {
+            continue;
+        }
+        let canon_lower = canon.to_ascii_lowercase();
+        let exact_match = canon.chars().count() >= 2
+            && (raw_text.contains(&canon) || lower_text.contains(&canon_lower));
+        let alias_match = aliases
+            .iter()
+            .any(|a| a.chars().count() >= 2 && lower_text.contains(&a.to_ascii_lowercase()));
+        let ascii_prefix_match = canon_lower.is_ascii()
+            && canon_lower.len() >= 4
+            && ascii_words
+                .iter()
+                .any(|rw| canon_lower.starts_with(rw) || rw.starts_with(&canon_lower[..4]));
+        let cjk_overlap = text_cjk_pinyin_pair_overlaps(raw_text, &canon);
+
+        if exact_match || alias_match || ascii_prefix_match || cjk_overlap {
+            matched.push(canon);
+            if matched.len() >= max_count {
+                break;
+            }
         }
     }
-    let mut out = Vec::with_capacity(max_count);
-    for t in matched.into_iter().chain(rest) {
-        if out.len() >= max_count {
-            break;
-        }
-        out.push(t);
-    }
-    out
+    matched
 }
 
 pub fn compose_system_prompt(
@@ -802,8 +835,17 @@ fn strip_tag_block(text: &str, open_tag: &str, close_tag: &str) -> String {
 }
 
 pub fn sanitize_quick_output(text: &str) -> String {
-    let without_app = strip_tag_block(text, "<app>", "</app>");
-    let raw_untagged = without_app
+    let mut cleaned = strip_tag_block(text, "<app>", "</app>");
+    for (open, close) in [
+        ("<context>", "</context>"),
+        ("<glossary>", "</glossary>"),
+        ("<hotwords>", "</hotwords>"),
+        ("<memory>", "</memory>"),
+        ("<protected_facts>", "</protected_facts>"),
+    ] {
+        cleaned = strip_tag_block(&cleaned, open, close);
+    }
+    let raw_untagged = cleaned
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace("<app>\n", "")
@@ -814,6 +856,22 @@ pub fn sanitize_quick_output(text: &str) -> String {
         .replace("<context>", "")
         .replace("</context>\n", "")
         .replace("</context>", "")
+        .replace("<glossary>\n", "")
+        .replace("<glossary>", "")
+        .replace("</glossary>\n", "")
+        .replace("</glossary>", "")
+        .replace("<hotwords>\n", "")
+        .replace("<hotwords>", "")
+        .replace("</hotwords>\n", "")
+        .replace("</hotwords>", "")
+        .replace("<memory>\n", "")
+        .replace("<memory>", "")
+        .replace("</memory>\n", "")
+        .replace("</memory>", "")
+        .replace("<protected_facts>\n", "")
+        .replace("<protected_facts>", "")
+        .replace("</protected_facts>\n", "")
+        .replace("</protected_facts>", "")
         .replace("<input>\n", "")
         .replace("<input>", "")
         .replace("\n</input>", "")
@@ -1106,8 +1164,20 @@ pub fn try_fast_path_quick_clean_with_context(
     }
 
     let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() || chars.len() > 24 {
+    if chars.is_empty() || chars.len() > 48 {
         return None;
+    }
+    if chars.len() > 24 {
+        let has_internal_sep = text
+            .chars()
+            .any(|c| matches!(c, '，' | '、' | '；' | ',' | ';'));
+        let ends_with_terminal_punct = text
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '。' | '！' | '？' | '.' | '!' | '?'));
+        if !has_internal_sep || !ends_with_terminal_punct {
+            return None;
+        }
     }
 
     // Never bypass LLM if comma-less leading or mid-sentence spoken fillers remain.
@@ -1471,6 +1541,7 @@ async fn read_sse_chat_completion(
     Ok((out, usage_out))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_single_endpoint_completion(
     base_url: &str,
     model: &str,
@@ -1484,6 +1555,7 @@ async fn send_single_endpoint_completion(
     timeout_secs: u64,
     cancel_notify: Option<&Arc<Notify>>,
     json_object_mode: bool,
+    repeat_penalty_override: Option<f32>,
 ) -> Result<(String, u64), String> {
     let client = http_client_for_url(base_url, is_cloud)?;
     let started = Instant::now();
@@ -1547,7 +1619,8 @@ async fn send_single_endpoint_completion(
                     ],
                     temperature,
                     max_tokens,
-                    repeat_penalty: (!standard_openai).then_some(1.12),
+                    repeat_penalty: (!standard_openai)
+                        .then_some(repeat_penalty_override.unwrap_or(1.12)),
                     cache_prompt: (!standard_openai).then_some(true),
                     chat_template_kwargs: (!standard_openai)
                         .then_some(ChatTemplateKwargs { enable_thinking: false }),
@@ -1701,6 +1774,7 @@ async fn send_single_endpoint_completion(
     Ok((strip_thinking_tags(&raw_out), duration_ms))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_completion_via_endpoint_inner(
     endpoint: &LlmEndpoint,
     system_prompt: &str,
@@ -1710,6 +1784,7 @@ async fn send_completion_via_endpoint_inner(
     timeout_secs: u64,
     cancel_notify: Option<Arc<Notify>>,
     json_object_mode: bool,
+    repeat_penalty_override: Option<f32>,
 ) -> Result<(String, u64, String), String> {
     let primary = send_single_endpoint_completion(
         &endpoint.base_url,
@@ -1724,6 +1799,7 @@ async fn send_completion_via_endpoint_inner(
         timeout_secs,
         cancel_notify.as_ref(),
         json_object_mode,
+        repeat_penalty_override,
     )
     .await;
 
@@ -1755,6 +1831,7 @@ async fn send_completion_via_endpoint_inner(
                         timeout_secs,
                         cancel_notify.as_ref(),
                         json_object_mode,
+                        repeat_penalty_override,
                     )
                     .await
                     {
@@ -1785,6 +1862,31 @@ pub async fn send_completion_via_endpoint(
         timeout_secs,
         cancel_notify,
         false,
+        None,
+    )
+    .await
+}
+
+pub async fn send_completion_via_endpoint_with_penalty(
+    endpoint: &LlmEndpoint,
+    system_prompt: &str,
+    user_content: &str,
+    temperature: f32,
+    max_tokens: Option<u32>,
+    timeout_secs: u64,
+    cancel_notify: Option<Arc<Notify>>,
+    repeat_penalty_override: Option<f32>,
+) -> Result<(String, u64, String), String> {
+    send_completion_via_endpoint_inner(
+        endpoint,
+        system_prompt,
+        user_content,
+        temperature,
+        max_tokens,
+        timeout_secs,
+        cancel_notify,
+        false,
+        repeat_penalty_override,
     )
     .await
 }
@@ -1807,6 +1909,7 @@ pub async fn send_json_completion_via_endpoint(
         timeout_secs,
         cancel_notify,
         true,
+        None,
     )
     .await
 }
@@ -1896,6 +1999,7 @@ async fn send_chat_completion(
         timeout_secs,
         None,
         false,
+        None,
     )
     .await
 }
@@ -1932,8 +2036,80 @@ pub fn normalize_quick_clean_output(
     s
 }
 
+fn split_long_dictation_into_chunks(text: &str, target_max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 180 {
+        return vec![trimmed.to_string()];
+    }
+    let has_first_list = ["第一点", "第1点", "第一", "一、"]
+        .iter()
+        .any(|cue| trimmed.contains(cue));
+    let has_next_list = ["第二点", "第2点", "第二", "第三点", "二、", "三、"]
+        .iter()
+        .any(|cue| trimmed.contains(cue));
+    if (has_first_list && has_next_list) || crate::fact_guard::has_self_correction_marker(trimmed)
+    {
+        return vec![trimmed.to_string()];
+    }
+
+    let chars: Vec<(usize, char)> = trimmed.char_indices().collect();
+    let mut chunks = Vec::new();
+    let mut start_byte = 0_usize;
+    let mut cur_chars = 0_usize;
+
+    for (idx, &(b_pos, ch)) in chars.iter().enumerate() {
+        cur_chars += 1;
+        let is_sentence_end = matches!(ch, '。' | '！' | '？' | '\n')
+            || (matches!(ch, '.' | '!' | '?')
+                && chars.get(idx + 1).is_none_or(|&(_, n)| n.is_whitespace()));
+        let is_clause_end = matches!(ch, '，' | ',' | '；' | ';');
+        let hit = (is_sentence_end && cur_chars >= 75)
+            || (is_clause_end && cur_chars >= target_max_chars)
+            || cur_chars >= target_max_chars.saturating_add(30);
+        if hit {
+            let end_byte = b_pos + ch.len_utf8();
+            let piece = trimmed[start_byte..end_byte].trim();
+            if !piece.is_empty() {
+                chunks.push(piece.to_string());
+            }
+            start_byte = end_byte;
+            cur_chars = 0;
+        }
+    }
+    if start_byte < trimmed.len() {
+        let piece = trimmed[start_byte..].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_string());
+        }
+    }
+
+    if chunks.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        chunks
+    }
+}
+
+fn join_chunk_outputs(chunks: &[String]) -> String {
+    let mut out = String::new();
+    for part in chunks {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if !out.is_empty()
+            && out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '!' | '?'))
+            && p.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            out.push(' ');
+        }
+        out.push_str(p);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-pub async fn request_polish_draft(
+async fn request_polish_single_chunk(
     endpoint: &LlmEndpoint,
     effective_template: PolishTemplate,
     style: PunctuationStyle,
@@ -1942,19 +2118,38 @@ pub async fn request_polish_draft(
     app_context: Option<&str>,
     personal_memory_hint: Option<&str>,
     protected_facts_block: Option<&str>,
-    raw_text: &str,
+    raw_chunk: &str,
     prompts: &SystemPromptConfig,
 ) -> Result<PolishResult, String> {
-    let trimmed = raw_text.trim();
+    let trimmed = raw_chunk.trim();
     if trimmed.is_empty() {
         return Err("待整理文本为空".to_string());
     }
 
     let defaults = default_system_prompts();
-    let relevant_hw = select_relevant_hotwords(trimmed, hotwords, 24);
+    let relevant_hw = select_relevant_hotwords(trimmed, hotwords, 16);
     let use_specialized_dictation_polish = !endpoint.is_cloud
         && is_dictation_polish_specialized_model(&endpoint.model)
         && is_legacy_or_default_quick_prompt(&prompts.quick_clean);
+    let has_cjk = trimmed
+        .chars()
+        .any(|c| ('\u{3400}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
+    let ascii_alpha_count = trimmed.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if use_specialized_dictation_polish && !has_cjk && ascii_alpha_count >= 12 {
+        let clean = crate::domain::deterministic_clean_dictation(trimmed);
+        return Ok(PolishResult {
+            cleaned_text: normalize_quick_clean_output(
+                &clean,
+                effective_template,
+                style,
+                prev_context,
+                trimmed,
+            ),
+            duration_ms: 0,
+            model: "英文无损直通 (<1ms)".to_string(),
+        });
+    }
+
     let custom_uses_hw_placeholder = !is_legacy_or_default_quick_prompt(&prompts.quick_clean)
         && prompts.quick_clean.contains("{{hotwords}}");
 
@@ -1991,7 +2186,7 @@ pub async fn request_polish_draft(
         &relevant_hw
     };
     let user_content = if use_specialized_dictation_polish {
-        format_dictation_polish_user_message(&relevant_hw, trimmed)
+        format_dictation_polish_user_message(user_hotwords, trimmed)
     } else {
         format_user_message_enriched_with_hotwords(
             prev_context,
@@ -2002,11 +2197,11 @@ pub async fn request_polish_draft(
             trimmed,
         )
     };
-    let temperature = if use_specialized_dictation_polish { 0.0 } else { 0.15 };
-    let input_chars = trimmed.chars().count();
-    let max_tokens = Some((((input_chars as u32).saturating_mul(2)) + 128).clamp(160, 2048));
-    let timeout = compute_quick_polish_timeout_secs(endpoint.is_cloud, input_chars);
-    let (cleaned_text, duration_ms, model_used) = send_completion_via_endpoint(
+    let temperature = if use_specialized_dictation_polish { 0.0 } else { 0.1 };
+    let est_in_toks = crate::cloud_usage::estimate_tokens(trimmed).max(16) as u32;
+    let max_tokens = Some(((est_in_toks * 5) / 4 + 24).clamp(48, 1024));
+    let timeout = compute_quick_polish_timeout_secs(endpoint.is_cloud, trimmed.chars().count());
+    let (cleaned_text, duration_ms, model_used) = send_completion_via_endpoint_with_penalty(
         endpoint,
         &system_prompt,
         &user_content,
@@ -2014,6 +2209,7 @@ pub async fn request_polish_draft(
         max_tokens,
         timeout,
         None,
+        Some(1.0),
     )
     .await?;
 
@@ -2023,6 +2219,86 @@ pub async fn request_polish_draft(
     Ok(PolishResult {
         cleaned_text: normalized,
         duration_ms,
+        model: model_used,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn request_polish_draft(
+    endpoint: &LlmEndpoint,
+    effective_template: PolishTemplate,
+    style: PunctuationStyle,
+    hotwords: &[String],
+    prev_context: Option<&str>,
+    app_context: Option<&str>,
+    personal_memory_hint: Option<&str>,
+    protected_facts_block: Option<&str>,
+    raw_text: &str,
+    prompts: &SystemPromptConfig,
+) -> Result<PolishResult, String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return Err("待整理文本为空".to_string());
+    }
+
+    let chunks = split_long_dictation_into_chunks(trimmed, 130);
+    if chunks.len() <= 1 {
+        return request_polish_single_chunk(
+            endpoint,
+            effective_template,
+            style,
+            hotwords,
+            prev_context,
+            app_context,
+            personal_memory_hint,
+            protected_facts_block,
+            trimmed,
+            prompts,
+        )
+        .await;
+    }
+
+    let mut total_ms = 0_u64;
+    let mut model_used = endpoint.model.clone();
+    let mut out_parts = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let chunk_prev = if idx == 0 { prev_context } else { None };
+        let res = request_polish_single_chunk(
+            endpoint,
+            effective_template,
+            style,
+            hotwords,
+            chunk_prev,
+            app_context,
+            personal_memory_hint,
+            if idx == 0 { protected_facts_block } else { None },
+            chunk,
+            prompts,
+        )
+        .await?;
+        total_ms = total_ms.saturating_add(res.duration_ms);
+        model_used = res.model;
+
+        let bad_chunk = crate::domain::is_dictation_output_truncated(chunk, &res.cleaned_text)
+            || crate::domain::detect_unfaithful_dictation_polish(chunk, &res.cleaned_text, hotwords)
+                .is_some();
+        if bad_chunk {
+            let safe = crate::domain::deterministic_clean_dictation(chunk);
+            out_parts.push(normalize_quick_clean_output(
+                &safe,
+                effective_template,
+                style,
+                chunk_prev,
+                chunk,
+            ));
+        } else {
+            out_parts.push(res.cleaned_text);
+        }
+    }
+
+    Ok(PolishResult {
+        cleaned_text: join_chunk_outputs(&out_parts),
+        duration_ms: total_ms,
         model: model_used,
     })
 }
@@ -3000,12 +3276,35 @@ mod tests {
 
         assert_eq!(
             format_dictation_polish_user_message(&[], "今天下午开会"),
-            "今天下午开会"
+            "<input>\n今天下午开会\n</input>"
         );
         let msg = format_dictation_polish_user_message(
             &["ShionType <= 时音输入法".to_string(), "DeepSeek".to_string()],
             "测试一下",
         );
-        assert_eq!(msg, "<glossary>\nShionType\nDeepSeek\n</glossary>\n测试一下");
+        assert_eq!(
+            msg,
+            "<glossary>\nShionType\nDeepSeek\n</glossary>\n<input>\n测试一下\n</input>"
+        );
+
+        let all_hw = vec![
+            "ChatGPT".to_string(),
+            "Claude <= 克劳德".to_string(),
+            "DeepSeek".to_string(),
+            "Cursor".to_string(),
+        ];
+        assert!(select_relevant_hotwords("看看能不能在 macOS 上面跑 Metal 加速", &all_hw, 16).is_empty());
+        assert_eq!(
+            select_relevant_hotwords("我们试试克劳德和deep seek模型", &all_hw, 16),
+            vec!["Claude".to_string(), "DeepSeek".to_string()]
+        );
+
+        let short_no_split = "今天讨论版本上线，先把识别做好，然后补充测试并按时发布。";
+        assert_eq!(split_long_dictation_into_chunks(short_no_split, 130).len(), 1);
+        let long_text = "今天下午我们主要讨论整个语音识别链路的准确性问题。我觉得最关键的是要确保短句前两个字绝对不能再被静音切割截断了，尤其是刚按住快捷键就开始说话的那几百毫秒声音。接着我们还需要看一看大模型本地整理的时候，为什么偶尔会把末尾最后一句吞掉或者自己续写一些根本没有说过的话。另外一部分是检查长语音分段精度，以及中英文混杂场景下如何减少误判和漏识别，让整套离线体验更加稳定自然。";
+        let chunks = split_long_dictation_into_chunks(long_text, 100);
+        assert!(chunks.len() >= 2);
+        let list_no_split = "今天开会讲几个事，第一点要确保短句前两个字绝对不能再被静音切割截断了，第二点我们需要看一看大模型本地整理的时候为什么偶尔会把末尾最后一句吞掉，第三点是检查长语音分段精度以及中英文混杂场景下如何减少误判和漏识别，最后大家再分别确认发布节奏。";
+        assert_eq!(split_long_dictation_into_chunks(list_no_split, 100).len(), 1);
     }
 }

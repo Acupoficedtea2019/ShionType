@@ -561,9 +561,9 @@ pub fn segment_mic_turns(samples: &[f32], vad_path: Option<&str>) -> Vec<RawSpea
         let mut vad_cfg = VadModelConfig::default();
         vad_cfg.silero_vad = SileroVadModelConfig {
             model: Some(vp.to_string()),
-            threshold: 0.45,
+            threshold: 0.30,
             min_silence_duration: 0.55,
-            min_speech_duration: 0.25,
+            min_speech_duration: 0.18,
             window_size: VAD_WINDOW_SAMPLES as i32,
             max_speech_duration: 18.0,
         };
@@ -655,14 +655,33 @@ pub fn transcribe_merged_turns(
 ) -> Vec<MeetingUtterance> {
     let total = turns.len().max(1);
     let mut out = Vec::new();
+    const TURN_PAD_SAMPLES: usize = 3_200; // 200ms margin on each side prevents consonant onset clipping
     for (idx, turn) in turns.iter().enumerate() {
-        let src = if turn.speaker_id.starts_with("remote_") {
+        let is_remote = turn.speaker_id.starts_with("remote_");
+        let src = if is_remote {
             sys_samples.unwrap_or(mic_samples)
         } else {
             mic_samples
         };
-        let start_idx = ((turn.start_sec * SAMPLE_RATE_16K as f64).floor() as usize).min(src.len());
-        let end_idx = ((turn.end_sec * SAMPLE_RATE_16K as f64).ceil() as usize).min(src.len());
+        let prev_end_idx = turns[..idx]
+            .iter()
+            .rev()
+            .find(|t| t.speaker_id.starts_with("remote_") == is_remote)
+            .map(|t| ((t.end_sec * SAMPLE_RATE_16K as f64).ceil() as usize).min(src.len()))
+            .unwrap_or(0);
+        let next_start_idx = turns[idx + 1..]
+            .iter()
+            .find(|t| t.speaker_id.starts_with("remote_") == is_remote)
+            .map(|t| ((t.start_sec * SAMPLE_RATE_16K as f64).floor() as usize).min(src.len()))
+            .unwrap_or(src.len());
+
+        let raw_start = ((turn.start_sec * SAMPLE_RATE_16K as f64).floor() as usize).min(src.len());
+        let raw_end = ((turn.end_sec * SAMPLE_RATE_16K as f64).ceil() as usize).min(src.len());
+        let start_idx = raw_start.saturating_sub(TURN_PAD_SAMPLES).max(prev_end_idx);
+        let end_idx = raw_end
+            .saturating_add(TURN_PAD_SAMPLES)
+            .min(next_start_idx)
+            .min(src.len());
         if end_idx > start_idx + 800 {
             let text = asr_engine.transcribe_segment_16k(&src[start_idx..end_idx]);
             let clean = text.trim();

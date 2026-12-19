@@ -112,6 +112,44 @@ pub fn qwen3_asr_spec(variant: &str) -> Option<Qwen3AsrModelSpec> {
     }
 }
 
+pub const QWEN3_ASR_06B_GGUF_FILES: &[Qwen3AsrFileSpec] = &[
+    Qwen3AsrFileSpec { rel_path: "Qwen3-ASR-0.6B-Q8_0.gguf", modelscope_path: "", size_mb: 767.5 },
+    Qwen3AsrFileSpec { rel_path: "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf", modelscope_path: "", size_mb: 204.5 },
+];
+
+pub const QWEN3_ASR_17B_GGUF_FILES: &[Qwen3AsrFileSpec] = &[
+    Qwen3AsrFileSpec { rel_path: "Qwen3-ASR-1.7B-Q8_0.gguf", modelscope_path: "", size_mb: 2064.7 },
+    Qwen3AsrFileSpec { rel_path: "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf", modelscope_path: "", size_mb: 339.2 },
+];
+
+pub fn qwen3_asr_gguf_spec(variant: &str) -> Option<Qwen3AsrModelSpec> {
+    match variant.trim().to_ascii_lowercase().as_str() {
+        "0.6b" | "06b" | "qwen3_asr_06b" => Some(Qwen3AsrModelSpec {
+            variant: "0.6b",
+            dir_name: "qwen3-asr-0.6b-gguf",
+            display_name: "Qwen3-ASR 0.6B (GGUF GPU/Metal)",
+            modelscope_repo: "",
+            hf_repo: "ggml-org/Qwen3-ASR-0.6B-GGUF",
+            total_mb: 972.0,
+            max_total_len: 2048,
+            max_new_tokens: 768,
+            files: QWEN3_ASR_06B_GGUF_FILES,
+        }),
+        "1.7b" | "17b" | "qwen3_asr_17b" => Some(Qwen3AsrModelSpec {
+            variant: "1.7b",
+            dir_name: "qwen3-asr-1.7b-gguf",
+            display_name: "Qwen3-ASR 1.7B (GGUF GPU/Metal)",
+            modelscope_repo: "",
+            hf_repo: "ggml-org/Qwen3-ASR-1.7B-GGUF",
+            total_mb: 2403.9,
+            max_total_len: 2048,
+            max_new_tokens: 768,
+            files: QWEN3_ASR_17B_GGUF_FILES,
+        }),
+        _ => None,
+    }
+}
+
 pub fn whisper_binary_name() -> &'static str {
     #[cfg(target_os = "windows")]
     {

@@ -43,3 +43,8 @@ ShionType-*-src.zip
 /releases/*.exe
 /releases/*.dmg
 /releases/*.zip
+
+# Benchmarks raw audio & local caches
+/benchmarks/cache/
+/benchmarks/dataset/audio/
+/benchmarks/results/*.wav

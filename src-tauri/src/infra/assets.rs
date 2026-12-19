@@ -192,10 +192,12 @@ pub fn build_qwen3_file_urls(
     spec: &Qwen3AsrModelSpec,
     fspec: &Qwen3AsrFileSpec,
 ) -> Vec<String> {
-    let ms_url = format!(
-        "https://www.modelscope.cn/models/{}/resolve/master/{}",
-        spec.modelscope_repo, fspec.modelscope_path
-    );
+    let ms_url = (!spec.modelscope_repo.is_empty() && !fspec.modelscope_path.is_empty()).then(|| {
+        format!(
+            "https://www.modelscope.cn/models/{}/resolve/master/{}",
+            spec.modelscope_repo, fspec.modelscope_path
+        )
+    });
     let hf_mirror_url = format!(
         "https://hf-mirror.com/{}/resolve/main/{}",
         spec.hf_repo, fspec.rel_path
@@ -205,19 +207,43 @@ pub fn build_qwen3_file_urls(
         spec.hf_repo, fspec.rel_path
     );
     match mirror {
-        DownloadMirror::CnMirror => vec![ms_url, hf_mirror_url, hf_official_url],
-        DownloadMirror::GithubOfficial => vec![hf_official_url, ms_url, hf_mirror_url],
+        DownloadMirror::CnMirror => {
+            let mut out = Vec::new();
+            if let Some(ms) = ms_url {
+                out.push(ms);
+            }
+            out.push(hf_mirror_url);
+            out.push(hf_official_url);
+            out
+        }
+        DownloadMirror::GithubOfficial => {
+            let mut out = vec![hf_official_url];
+            if let Some(ms) = ms_url {
+                out.push(ms);
+            }
+            out.push(hf_mirror_url);
+            out
+        }
         DownloadMirror::Custom => {
             let trimmed = custom_base.trim().trim_end_matches('/');
             if trimmed.is_empty() {
-                vec![ms_url, hf_mirror_url, hf_official_url]
+                let mut out = Vec::new();
+                if let Some(ms) = ms_url {
+                    out.push(ms);
+                }
+                out.push(hf_mirror_url);
+                out.push(hf_official_url);
+                out
             } else {
-                vec![
-                    format!("{trimmed}/{}", fspec.rel_path),
-                    format!("{trimmed}/{}", fspec.modelscope_path),
-                    ms_url,
-                    hf_official_url,
-                ]
+                let mut out = vec![format!("{trimmed}/{}", fspec.rel_path)];
+                if !fspec.modelscope_path.is_empty() {
+                    out.push(format!("{trimmed}/{}", fspec.modelscope_path));
+                }
+                if let Some(ms) = ms_url {
+                    out.push(ms);
+                }
+                out.push(hf_official_url);
+                out
             }
         }
         DownloadMirror::LocalOffline => Vec::new(),

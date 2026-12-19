@@ -410,6 +410,7 @@ fn strip_redundant_clause_fillers(text: &str) -> String {
         ("就就是", "就是"),
         ("这这个", "这个"),
         ("那那个", "那个"),
+        ("呢那个", "那个"),
         ("然然后", "然后"),
         ("因因为", "因为"),
         ("所所以", "所以"),
@@ -422,9 +423,21 @@ fn strip_redundant_clause_fillers(text: &str) -> String {
         s = s.replace(bad, good);
     }
 
+    for (hesitation, repl) in [
+        ("那个呃", ""),
+        ("这个呃", ""),
+        ("呢个呃", ""),
+        ("嗯那个", ""),
+        ("呃那个", ""),
+        ("嗯这个", ""),
+        ("呃这个", ""),
+    ] {
+        s = s.replace(hesitation, repl);
+    }
+
     for word in [
         "目前", "这里", "那里", "多少", "什么", "大概", "可能", "应该", "已经", "然后", "但是",
-        "如果", "就是", "这个", "那个", "现在", "或者", "其实", "并且", "以及",
+        "如果", "就是", "这个", "那个", "呢个", "现在", "或者", "其实", "并且", "以及",
     ] {
         loop {
             let mut changed = false;
@@ -544,7 +557,7 @@ fn strip_redundant_clause_fillers(text: &str) -> String {
 
         if at_clause_start {
             let mut matched_bytes = 0_usize;
-            for filler in ["就是说", "怎么说呢", "然后呢", "嗯", "啊", "哦", "哎"] {
+            for filler in ["就是说", "怎么说呢", "然后呢", "嗯哼", "嗯", "啊", "哦", "哎", "诶"] {
                 if let Some(after) = rest.strip_prefix(filler) {
                     let first_after = after.chars().next();
                     if first_after.is_none()
@@ -826,6 +839,8 @@ fn tidy_chinese_punctuation(input: &str) -> String {
     for (bad, good) in [
         ("，，", "，"),
         ("、、", "、"),
+        ("。。", "。"),
+        ("《》", ""),
         ("。，", "。"),
         ("，。", "。"),
         ("？，", "？"),
@@ -840,7 +855,7 @@ fn tidy_chinese_punctuation(input: &str) -> String {
             s = s.replace(bad, good);
         }
     }
-    s.trim_start_matches(['，', ',', '、'])
+    s.trim_start_matches(['，', ',', '、', '。', '；', ';'])
         .trim()
         .to_string()
 }
@@ -929,7 +944,85 @@ pub fn sanitize_asr_raw_output(raw: &str) -> String {
         return String::new();
     }
 
-    collapse_repetition_loops(trimmed).trim().to_string()
+    let collapsed = collapse_repetition_loops(trimmed).trim().to_string();
+    strip_leaked_asr_glossary_dump(&collapsed)
+        .replace("《》", "")
+        .trim()
+        .to_string()
+}
+
+fn strip_leaked_asr_glossary_dump(text: &str) -> String {
+    const LEGACY_TERMS: &[&str] = &[
+        "chatgpt",
+        "claude",
+        "kimi",
+        "deepseek",
+        "openai",
+        "anthropic",
+        "gemini",
+        "cursor",
+        "github",
+        "markdown",
+        "qwen",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let total_hits = LEGACY_TERMS.iter().filter(|t| lower.contains(**t)).count();
+    if total_hits < 5 {
+        return text.to_string();
+    }
+
+    let mut kept_clauses = Vec::new();
+    let mut start = 0usize;
+    let mut removed_any = false;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '。' | '！' | '？' | '\n') {
+            let end = idx + ch.len_utf8();
+            let clause = &text[start..end];
+            if is_glossary_dump_clause(clause, LEGACY_TERMS) {
+                removed_any = true;
+            } else {
+                kept_clauses.push(clause);
+            }
+            start = end;
+        }
+    }
+    if start < text.len() {
+        let clause = &text[start..];
+        if is_glossary_dump_clause(clause, LEGACY_TERMS) {
+            removed_any = true;
+        } else {
+            kept_clauses.push(clause);
+        }
+    }
+
+    if removed_any {
+        kept_clauses.concat().trim().to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+fn is_glossary_dump_clause(clause: &str, legacy_terms: &[&str]) -> bool {
+    let mut lower = clause.to_ascii_lowercase();
+    let mut hits = 0usize;
+    for &term in legacy_terms {
+        if lower.contains(term) {
+            hits += 1;
+            lower = lower.replace(term, " ");
+        }
+    }
+    if hits < 5 {
+        return false;
+    }
+    let residual_content = lower
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || ('\u{3400}'..='\u{9FFF}').contains(c)
+                || ('\u{F900}'..='\u{FAFF}').contains(c)
+        })
+        .count();
+    residual_content <= 14
 }
 
 fn match_asr_scaffold_tag(rest: &str) -> Option<usize> {
@@ -1098,7 +1191,7 @@ fn is_cjk_tail_stopword(ch: char) -> bool {
     )
 }
 
-/// Detects empty, severely shrunken, or tail-truncated dictation outputs relative to the
+/// Detects empty, severely shrunken, or head/tail-truncated dictation outputs relative to the
 /// deterministic cleaned ASR transcript.
 pub fn is_dictation_output_truncated(raw_effective: &str, polished: &str) -> bool {
     let baseline = deterministic_clean_dictation(raw_effective);
@@ -1110,31 +1203,74 @@ pub fn is_dictation_output_truncated(raw_effective: &str, polished: &str) -> boo
         return true;
     }
     let out_units = count_content_units(polished);
-    if base_units >= 28 && out_units.saturating_mul(100) < base_units.saturating_mul(48) {
+    if base_units >= 16 && out_units.saturating_mul(100) < base_units.saturating_mul(72) {
         return true;
     }
-    if base_units >= 36 && base_units.saturating_sub(out_units) >= 24 {
-        let base_cjk: Vec<char> = baseline
+
+    let base_cjk: Vec<char> = baseline
+        .chars()
+        .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c) && !is_cjk_tail_stopword(c))
+        .collect();
+    if base_cjk.len() >= 14 {
+        let out_cjk: Vec<char> = polished
             .chars()
             .filter(|&c| ('\u{4E00}'..='\u{9FFF}').contains(&c) && !is_cjk_tail_stopword(c))
             .collect();
-        if base_cjk.len() >= 20 {
-            let tail_probe = &base_cjk[base_cjk.len() - 14..];
-            let out_tail_chars: Vec<char> = polished
-                .chars()
-                .rev()
-                .take(40)
-                .collect();
-            let hits = tail_probe
-                .iter()
-                .filter(|c| out_tail_chars.contains(c))
-                .count();
-            if hits < 3 {
-                return true;
+        let probe_len = (base_cjk.len() / 4).clamp(5, 8);
+        let min_hits = (probe_len / 2).max(2);
+        let window_cap = (probe_len * 4).max(20);
+
+        let tail_probe = &base_cjk[base_cjk.len() - probe_len..];
+        let out_tail: Vec<char> = out_cjk.iter().copied().rev().take(window_cap).collect();
+        if tail_probe.iter().filter(|c| out_tail.contains(c)).count() < min_hits {
+            return true;
+        }
+
+        let head_probe = &base_cjk[..probe_len];
+        let out_head: Vec<char> = out_cjk.iter().copied().take(window_cap).collect();
+        if head_probe.iter().filter(|c| out_head.contains(c)).count() < min_hits {
+            return true;
+        }
+    } else if base_cjk.is_empty() {
+        let base_words = extract_distinct_ascii_words(&baseline, 3);
+        let pol_words_seq = extract_ordered_ascii_words(polished, 3);
+        if base_words.len() >= 10 {
+            let base_seq = extract_ordered_ascii_words(&baseline, 3);
+            if base_seq.len() >= 10 && !pol_words_seq.is_empty() {
+                let head_probe = &base_seq[..4];
+                let out_head = &pol_words_seq[..pol_words_seq.len().min(12)];
+                if head_probe.iter().filter(|w| out_head.contains(w)).count() < 2 {
+                    return true;
+                }
+                let tail_probe = &base_seq[base_seq.len() - 4..];
+                let out_tail_start = pol_words_seq.len().saturating_sub(12);
+                let out_tail = &pol_words_seq[out_tail_start..];
+                if tail_probe.iter().filter(|w| out_tail.contains(w)).count() < 2 {
+                    return true;
+                }
             }
         }
     }
     false
+}
+
+fn extract_ordered_ascii_words(text: &str, min_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let w = std::mem::take(&mut cur);
+            if w.len() >= min_len && !matches!(w.as_str(), "unk" | "sil") {
+                out.push(w);
+            }
+        }
+    }
+    if !cur.is_empty() && cur.len() >= min_len && !matches!(cur.as_str(), "unk" | "sil") {
+        out.push(cur);
+    }
+    out
 }
 
 /// Deterministic lightweight dictation cleanup used as a safe fallback when LLM polishing fails.
@@ -1185,6 +1321,472 @@ pub fn deterministic_clean_dictation(raw: &str) -> String {
         }
     }
     post_clean_dictation_output(s.trim())
+}
+
+fn is_faithfulness_filler_char(ch: char) -> bool {
+    matches!(ch, '呃' | '额' | '嗯' | '啊' | '哦' | '哎' | '诶' | '嘛' | '哈' | '呢')
+}
+
+fn tokenize_for_faithfulness(input: &str, normalize_list_cues: bool) -> (Vec<String>, bool) {
+    let mut cleaned = strip_redundant_clause_fillers(input);
+    for phrase in ["就是说", "然后呢", "怎么说呢", "那个", "这个", "呢个"] {
+        cleaned = cleaned.replace(phrase, " ");
+    }
+    if normalize_list_cues {
+        for (cue, rep) in [
+            ("第一点", " 1 "),
+            ("第1点", " 1 "),
+            ("第二点", " 2 "),
+            ("第2点", " 2 "),
+            ("第三点", " 3 "),
+            ("第3点", " 3 "),
+            ("第四点", " 4 "),
+            ("第4点", " 4 "),
+            ("第一", " 1 "),
+            ("第二", " 2 "),
+            ("第三", " 3 "),
+            ("第四", " 4 "),
+            ("一、", " 1 "),
+            ("二、", " 2 "),
+            ("三、", " 3 "),
+            ("四、", " 4 "),
+        ] {
+            cleaned = cleaned.replace(cue, rep);
+        }
+    }
+    let mut tokens = Vec::new();
+    let mut ascii_buf = String::new();
+    let mut has_cjk = false;
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '%' {
+            ascii_buf.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if !ascii_buf.is_empty() {
+            let tok = std::mem::take(&mut ascii_buf);
+            if !matches!(tok.as_str(), "um" | "uh") {
+                tokens.push(tok);
+            }
+        }
+        if ('\u{3400}'..='\u{9FFF}').contains(&ch) || ('\u{F900}'..='\u{FAFF}').contains(&ch) {
+            has_cjk = true;
+            if !is_faithfulness_filler_char(ch) {
+                tokens.push(ch.to_string());
+            }
+        }
+    }
+    if !ascii_buf.is_empty() && !matches!(ascii_buf.as_str(), "um" | "uh") {
+        tokens.push(ascii_buf);
+    }
+    (tokens, has_cjk)
+}
+
+fn lcs_len<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut curr = vec![0usize; b.len() + 1];
+    for item_a in a {
+        for (j, item_b) in b.iter().enumerate() {
+            curr[j + 1] = if item_a == item_b {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+        curr.fill(0);
+    }
+    prev[b.len()]
+}
+
+fn extract_distinct_ascii_words(text: &str, min_len: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphabetic() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let w = std::mem::take(&mut cur);
+            if w.len() >= min_len && !matches!(w.as_str(), "unk" | "sil") && !out.contains(&w) {
+                out.push(w);
+            }
+        }
+    }
+    if !cur.is_empty()
+        && cur.len() >= min_len
+        && !matches!(cur.as_str(), "unk" | "sil")
+        && !out.contains(&cur)
+    {
+        out.push(cur);
+    }
+    out
+}
+
+fn has_unauthorized_list_format(raw_effective: &str, polished: &str) -> bool {
+    let list_lines = polished
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("• ")
+                || t.starts_with("1. ")
+                || t.starts_with("2. ")
+                || t.starts_with("3. ")
+                || t.starts_with("4. ")
+                || t.starts_with("5. ")
+                || t.starts_with("1、")
+                || t.starts_with("2、")
+                || t.starts_with("3、")
+        })
+        .count();
+    if list_lines < 2 {
+        return false;
+    }
+    let raw_lower = raw_effective.to_ascii_lowercase();
+    let has_first = ["第一", "首先", "一、", "1.", "first"]
+        .iter()
+        .any(|c| raw_lower.contains(c));
+    let has_next = ["第二", "第三", "第四", "其次", "最后", "二、", "三、", "2.", "3.", "second", "third"]
+        .iter()
+        .any(|c| raw_lower.contains(c));
+    !(has_first && has_next)
+}
+
+fn has_hallucinated_year_or_time(raw_effective: &str, baseline: &str, polished: &str) -> bool {
+    let chars: Vec<char> = polished.chars().collect();
+    let raw_lower = raw_effective.to_ascii_lowercase();
+
+    // 1. Check 4-digit years 19xx / 20xx
+    let mut i = 0;
+    while i + 4 <= chars.len() {
+        if chars[i].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 3].is_ascii_digit()
+        {
+            let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_digit = i + 4 < chars.len() && chars[i + 4].is_ascii_digit();
+            if !prev_digit && !next_digit {
+                let yr: String = chars[i..i + 4].iter().collect();
+                if (yr.starts_with("19") || yr.starts_with("20")) && !baseline.contains(&yr) {
+                    if yr.starts_with("20")
+                        && !raw_lower.contains("twenty")
+                        && !raw_lower.contains("two thousand")
+                        && !raw_effective.contains("二零")
+                        && !raw_effective.contains("二〇")
+                    {
+                        return true;
+                    }
+                    if yr.starts_with("19")
+                        && !raw_lower.contains("nineteen")
+                        && !raw_effective.contains("一九")
+                    {
+                        return true;
+                    }
+                }
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Check HH:MM hallucinated minutes
+    let mut k = 0;
+    while k < chars.len() {
+        if chars[k].is_ascii_digit() {
+            let mut end_h = k;
+            while end_h < chars.len() && chars[end_h].is_ascii_digit() {
+                end_h += 1;
+            }
+            let h_len = end_h - k;
+            if (h_len == 1 || h_len == 2)
+                && end_h + 2 < chars.len()
+                && chars[end_h] == ':'
+                && chars[end_h + 1].is_ascii_digit()
+                && chars[end_h + 2].is_ascii_digit()
+                && !chars.get(end_h + 3).is_some_and(|c| c.is_ascii_digit())
+                && !(k > 0 && chars[k - 1].is_ascii_digit())
+            {
+                let mm: String = chars[end_h + 1..end_h + 3].iter().collect();
+                if mm != "00" && mm != "30" && !baseline.contains(&mm) {
+                    let has_num_cue = raw_effective.chars().any(|c| {
+                        matches!(
+                            c,
+                            '十' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '零'
+                        )
+                    }) || [
+                        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "twenty",
+                        "thirty", "forty", "fifty", "one", "two", "three", "four", "five",
+                        "six", "seven", "eight", "nine",
+                    ]
+                    .iter()
+                    .any(|w| raw_lower.contains(w));
+                    if !has_num_cue {
+                        return true;
+                    }
+                }
+            }
+            k = end_h;
+            continue;
+        }
+        k += 1;
+    }
+
+    false
+}
+
+fn collect_authorized_hotword_targets(raw_effective: &str, allowed_hotwords: &[String]) -> Vec<String> {
+    let raw_lower = raw_effective.to_ascii_lowercase();
+    let mut authorized = Vec::new();
+    for entry in allowed_hotwords {
+        let Some((canon, aliases)) = crate::hotwords::parse_hotword_entry(entry) else {
+            continue;
+        };
+        let canon_lower = canon.to_ascii_lowercase();
+        let mentioned = (!canon_lower.is_empty() && raw_lower.contains(&canon_lower))
+            || aliases
+                .iter()
+                .any(|a| !a.trim().is_empty() && raw_lower.contains(&a.trim().to_ascii_lowercase()))
+            || extract_distinct_ascii_words(&canon, 4).iter().any(|cw| {
+                raw_lower
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|rw| rw.len() >= 3 && (cw.starts_with(rw) || rw.starts_with(&cw[..4])))
+            });
+        if mentioned {
+            for w in extract_distinct_ascii_words(&canon, 2) {
+                if !authorized.contains(&w) {
+                    authorized.push(w);
+                }
+            }
+        }
+    }
+    authorized
+}
+
+/// Detects unfaithful LLM dictation rewrites (unauthorized lists, dropped/translated English terms,
+/// hallucinated years/times, glossary leaks, unseen fabrication, or high-drift paraphrasing) so
+/// `FactGuardVerifyStage` can restore faithful deterministic cleanup instead of degrading accuracy.
+pub fn detect_unfaithful_dictation_polish(
+    raw_effective: &str,
+    polished: &str,
+    allowed_hotwords: &[String],
+) -> Option<&'static str> {
+    if raw_effective.trim().is_empty() || polished.trim().is_empty() {
+        return None;
+    }
+
+    if has_unauthorized_list_format(raw_effective, polished) {
+        return Some("unauthorized_list");
+    }
+
+    let baseline = deterministic_clean_dictation(raw_effective);
+    let polished_lower = polished.to_ascii_lowercase();
+    let polished_has_cjk = polished
+        .chars()
+        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let auth_hw_ascii = collect_authorized_hotword_targets(raw_effective, allowed_hotwords);
+
+    let base_ascii_all = extract_distinct_ascii_words(&baseline, 3);
+    let pol_ascii_check = extract_distinct_ascii_words(polished, 3);
+    let mut unmentioned_ascii_count = 0_usize;
+    for pw in &pol_ascii_check {
+        let is_short_non_acronym = pw.len() < 4 && !polished.contains(&pw.to_ascii_uppercase());
+        if is_short_non_acronym
+            || matches!(
+                pw.as_str(),
+                "and" | "the" | "for" | "with" | "that" | "this" | "from" | "cannot" | "will" | "have" | "been"
+            )
+        {
+            continue;
+        }
+        let matches_base = base_ascii_all.iter().any(|bw| {
+            bw == pw
+                || (bw.len() >= 4 && pw.len() >= 4 && bw[..4] == pw[..4])
+                || (bw.len() >= 4 && bw.starts_with(pw.as_str()))
+        });
+        let matches_auth_hw = auth_hw_ascii.iter().any(|hw| hw == pw);
+        if !matches_base && !matches_auth_hw {
+            unmentioned_ascii_count += 1;
+        }
+    }
+    if unmentioned_ascii_count >= 2 {
+        return Some("hallucinated_glossary_leak");
+    }
+
+    if polished_has_cjk {
+        let base_has_cjk = baseline
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        if !base_has_cjk {
+            return Some("spontaneous_translation");
+        }
+        let eng_words = extract_distinct_ascii_words(&baseline, 3);
+        if !eng_words.is_empty() && eng_words.len() <= 24 {
+            let mut hw_targets = auth_hw_ascii.clone();
+            for rule in allowed_hotwords {
+                let target = rule.split("<=").next().unwrap_or(rule).trim();
+                for w in extract_distinct_ascii_words(target, 2) {
+                    if !hw_targets.contains(&w) {
+                        hw_targets.push(w);
+                    }
+                }
+            }
+            let kept = eng_words
+                .iter()
+                .filter(|w| {
+                    polished_lower.contains(w.as_str())
+                        || (w.len() >= 5 && polished_lower.contains(&w[..4]))
+                        || hw_targets.iter().any(|hw| polished_lower.contains(hw.as_str()))
+                })
+                .count();
+            let ok = if eng_words.len() <= 4 {
+                kept == eng_words.len()
+            } else {
+                kept * 100 >= eng_words.len() * 80
+            };
+            if !ok {
+                return Some("english_word_dropped");
+            }
+        }
+    }
+
+    if raw_effective.contains("不都") && polished.contains('不') && !polished.contains("不都") {
+        return Some("rhetorical_polarity_flip");
+    }
+
+    if has_hallucinated_year_or_time(raw_effective, &baseline, polished) {
+        return Some("hallucinated_year_or_time");
+    }
+
+    let has_list = polished
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with("- ")
+                || t.starts_with("* ")
+                || t.starts_with("• ")
+                || t.starts_with("1. ")
+                || t.starts_with("2. ")
+                || t.starts_with("3. ")
+                || t.starts_with("4. ")
+                || t.starts_with("5. ")
+                || t.starts_with("1、")
+                || t.starts_with("2、")
+                || t.starts_with("3、")
+        })
+        .count()
+        >= 2;
+    let (base_toks, has_cjk) = tokenize_for_faithfulness(&baseline, has_list);
+    let (pol_toks, _) = tokenize_for_faithfulness(polished, has_list);
+    if base_toks.len() >= 6 && !pol_toks.is_empty() {
+        if pol_toks.len() > base_toks.len() + 5 && pol_toks.len() * 100 > base_toks.len() * 114 {
+            return Some("hallucinated_expansion");
+        }
+
+        let mut cjk_unseen_run = 0_usize;
+        let mut ascii_unseen_run = 0_usize;
+        for tok in &pol_toks {
+            let is_cjk_tok = tok.chars().count() == 1
+                && tok
+                    .chars()
+                    .next()
+                    .is_some_and(|c| ('\u{3400}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
+            if is_cjk_tok {
+                ascii_unseen_run = 0;
+                if base_toks.contains(tok) {
+                    cjk_unseen_run = 0;
+                } else {
+                    cjk_unseen_run += 1;
+                    if cjk_unseen_run >= 5 {
+                        return Some("hallucinated_fabrication");
+                    }
+                }
+            } else if tok.len() >= 3 && tok.chars().all(|c| c.is_ascii_alphabetic()) {
+                cjk_unseen_run = 0;
+                let stop = matches!(
+                    tok.as_str(),
+                    "and" | "the" | "for" | "with" | "that" | "this" | "from" | "are" | "was" | "were"
+                        | "have" | "has" | "will" | "can" | "not"
+                );
+                let matched_base = stop
+                    || base_toks.iter().any(|bt| {
+                        bt == tok || (bt.len() >= 4 && tok.len() >= 4 && bt[..4] == tok[..4])
+                    })
+                    || auth_hw_ascii.iter().any(|hw| hw == tok);
+                if matched_base {
+                    ascii_unseen_run = 0;
+                } else {
+                    ascii_unseen_run += 1;
+                    if ascii_unseen_run >= 4 {
+                        return Some("hallucinated_fabrication");
+                    }
+                }
+            } else {
+                cjk_unseen_run = 0;
+                ascii_unseen_run = 0;
+            }
+        }
+    }
+
+    if base_toks.len() >= 10 && !pol_toks.is_empty() {
+        if has_cjk {
+            let hw_credit = if unmentioned_ascii_count <= 1 {
+                let mut hw_extra_pool = Vec::new();
+                for w in &auth_hw_ascii {
+                    hw_extra_pool.push(w.clone());
+                }
+                pol_toks
+                    .iter()
+                    .filter(|t| hw_extra_pool.contains(t) && !base_toks.contains(t))
+                    .count()
+                    .min(4)
+            } else {
+                0
+            };
+            let eff_pol_len = pol_toks.len().saturating_sub(hw_credit).max(1);
+            let lcs = lcs_len(&base_toks, &pol_toks);
+            let recall = lcs as f64 / base_toks.len() as f64;
+            let precision = lcs as f64 / eff_pol_len as f64;
+            let (min_r, min_p) = if base_toks.len() <= 18 {
+                (0.85, 0.78)
+            } else if base_toks.len() >= 45 {
+                (0.78, 0.79)
+            } else {
+                (0.75, 0.77)
+            };
+            if recall < min_r || precision < min_p {
+                return Some("excessive_content_drift");
+            }
+        } else {
+            let base_chars: Vec<char> = baseline
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let pol_chars: Vec<char> = polished
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if base_chars.len() >= 30 {
+                if pol_chars.is_empty() {
+                    return Some("spontaneous_translation");
+                }
+                let clcs = lcs_len(&base_chars, &pol_chars);
+                let recall = clcs as f64 / base_chars.len() as f64;
+                let precision = clcs as f64 / pol_chars.len() as f64;
+                if recall < 0.78 || precision < 0.78 {
+                    return Some("excessive_content_drift");
+                }
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -1358,5 +1960,147 @@ mod tests {
             long_speech,
             "今天我们在公司开会讨论了新版本的上线计划：\n1. 先把语音识别的稳定性修好。\n2. 补充自动化测试覆盖边界情况。\n3. 大家分头检查模块日志并准时发布。"
         ));
+    }
+
+    #[test]
+    fn faithfulness_guard_catches_hallucinations_translations_and_lists_while_allowing_clean_edits() {
+        // S03 paraphrase hallucination
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "学学家们可以得出结论暗物质对其他暗物质的影响方式与普通物质相同",
+                "天文学家们可以得出结论：暗物质与其他暗物质之间的相互作用方式与普通物质相同。",
+                &[]
+            ),
+            Some("excessive_content_drift")
+        );
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "科学家们可以得出结论暗物质对其他暗物质的影响方式与普通物质相同",
+                "科学家们可以得出结论，暗物质对其他暗物质的影响方式与普通物质相同。",
+                &[]
+            ),
+            None
+        );
+
+        // Unauthorized list vs explicit enumerated list
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "今天把各位都叫过来啊主要咱讨论一下小区环境包括居住安全和业主意见",
+                "今天把各位都叫过来，讨论以下问题：\n1. 小区整体环境。\n2. 居住安全。",
+                &[]
+            ),
+            Some("unauthorized_list")
+        );
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "第一点先把语音修好，第二点补充测试并准时发布。",
+                "1. 先把语音修好。\n2. 补充测试并准时发布。",
+                &[]
+            ),
+            None
+        );
+
+        // S05 English code-switch translated to Chinese
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "我的 PARENTS 我的妈妈是 CHEMISTRY 老师我的爸爸是 HISTORY 老师",
+                "我对我的父母：我妈妈是化学老师，我爸爸是历史老师。",
+                &[]
+            ),
+            Some("english_word_dropped")
+        );
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "我的 PARENTS 我的妈妈是 CHEMISTRY 老师我的爸爸是 HISTORY 老师",
+                "我的 parents，我妈妈是 Chemistry 老师，我爸爸是 History 老师。",
+                &[]
+            ),
+            None
+        );
+
+        // M07 hallucinated year / time
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "IT WAS ELVEN O'CLOCK DECEMBER SIXTETH NI九ENINTY ONE",
+                "It was 10:06 on December 9th, 2023.",
+                &[]
+            ),
+            Some("hallucinated_year_or_time")
+        );
+
+        // Spontaneous English->Chinese translation on pure English dictation
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "WE ALSO FELT LUCKY TO WITNESS THE TRANSFORMATION OF THE WHOLE COUNTRY",
+                "我们也很幸运地见证了整个国家的转型。",
+                &[]
+            ),
+            Some("spontaneous_translation")
+        );
+
+        // Short-sentence rhetorical polarity flip
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "嗯运动啊男生一般不都喜欢运动",
+                "男生一般不喜欢运动。",
+                &[]
+            ),
+            Some("rhetorical_polarity_flip")
+        );
+
+        // Live glossary-leak & fabrication hallucination case
+        assert!(
+            detect_unfaithful_dictation_polish(
+                "看看能不能在 macOS 上面跑 Metal 加速？或者在 PC 端的 GPU 上跑。",
+                "首先：\n1. 可以看看 ASR 模型能不能在 Mac OS 上跑。\n2. 或者看看 DMG 文件夹里有什么内容？\n3. 还有 ChatGPT、Claude、Kimi、DeepSeek、OpenAI、Anthropic、Gemini、Cursor、GitHub、Markdown、Qwen 等这些术语，可以再查一下",
+                &[
+                    "ChatGPT".to_string(),
+                    "Claude".to_string(),
+                    "DeepSeek".to_string(),
+                ]
+            )
+            .is_some()
+        );
+
+        // M02 tail-sentence drop must trigger truncation guard
+        assert!(is_dictation_output_truncated(
+            "有些人认为他是对的，但也有很多人持相反意见；他们认为太阳系是围绕着地球运转的，太阳也是。甚至其他恒星也是。",
+            "有些人认为他是对的，但也有很多人持反对意见。\n他们认为太阳系是围绕着地球运转的，太阳也是。"
+        ));
+
+        // M07 trailing English continuation fabrication must trigger faithfulness guard
+        assert!(
+            detect_unfaithful_dictation_polish(
+                "I'm going to talk about how AI and mankind can coexist. But first, we have to rethink about our human values. I knew that if in one hour.",
+                "I'm going to talk about how AI and mankind can coexist. But first, we have to rethink about our human values. I knew that if I can get to the airport on time, I'll be able to catch the flight.",
+                &[]
+            )
+            .is_some()
+        );
+
+        // Clean homophone + Arabic numeral + filler strip must still pass cleanly
+        assert_eq!(
+            detect_unfaithful_dictation_polish(
+                "呃我们在二零二六年测试一下加南地区的数据",
+                "我们在2026年测试一下迦南地区的数据。",
+                &[]
+            ),
+            None
+        );
+
+        // Raw ASR glossary dump sanitization
+        assert_eq!(
+            sanitize_asr_raw_output(
+                "ChatGPT、Claude、Kimi、DeepSeek、OpenAI、Anthropic、Gemini、Cursor、GitHub、Markdown、Qwen。看看能不能在 macOS 上跑 Metal。"
+            ),
+            "看看能不能在 macOS 上跑 Metal。"
+        );
+
+        // Leading/duplicate sentence-end punctuation and empty book-title quotes
+        assert_eq!(
+            post_clean_dictation_output("。桥下垂直净空15米。。"),
+            "桥下垂直净空15米。"
+        );
+        assert_eq!(sanitize_asr_raw_output("《》桥下"), "桥下");
     }
 }
