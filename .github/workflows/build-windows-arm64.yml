@@ -7,7 +7,7 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows-arm64:
@@ -81,3 +81,12 @@ jobs:
             src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*.exe
             src-tauri/target/aarch64-pc-windows-msvc/release/shion-type.exe
           if-no-files-found: error
+
+      - name: Attach Windows ARM64 installer to GitHub Release (Draft)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/*-setup.exe

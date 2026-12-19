@@ -1,0 +1,116 @@
+name: Publish Release from Actions Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach artifacts to (e.g. v0.9.7)"
+        required: true
+        default: "v0.9.7"
+        type: string
+      draft:
+        description: "Save as Draft release so you can review notes before publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: publish-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect latest platform installers from Actions artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          VERSION="${TAG#v}"
+          TAG_SHA="$(gh api "repos/${REPO}/commits/${TAG}" --jq '.sha' 2>/dev/null || true)"
+          echo "Target tag: ${TAG} (version=${VERSION}, sha=${TAG_SHA:-unknown})"
+
+          rm -rf work release-staging
+          mkdir -p work release-staging
+
+          collect_platform() {
+            local label="$1"
+            local workflow_file="$2"
+            local artifact_name="$3"
+            local file_glob="$4"
+            local out_dir="work/${label}"
+
+            local runs_json
+            runs_json="$(gh run list -R "${REPO}" --workflow "${workflow_file}" --status success --limit 20 --json databaseId,headBranch,headSha,createdAt 2>/dev/null || echo '[]')"
+
+            local run_id
+            run_id="$(echo "${runs_json}" | jq -r --arg tag "${TAG}" --arg sha "${TAG_SHA}" '
+              ([.[] | select(.headBranch == $tag or ($sha != "" and .headSha == $sha))][0] // .[0]) | .databaseId // empty
+            ')"
+
+            if [ -z "${run_id}" ]; then
+              echo "::warning::No successful run found for ${workflow_file}; skipping ${label}."
+              echo "| ${label} | Missing | No successful workflow run found |" >> "${GITHUB_STEP_SUMMARY}"
+              return 0
+            fi
+
+            echo "==> Downloading ${artifact_name} from ${workflow_file} run ${run_id}..."
+            mkdir -p "${out_dir}"
+            if ! gh run download "${run_id}" -R "${REPO}" -n "${artifact_name}" -D "${out_dir}"; then
+              echo "::warning::Artifact ${artifact_name} not found in run ${run_id}; skipping ${label}."
+              echo "| ${label} | Missing | Artifact ${artifact_name} unavailable in run ${run_id} |" >> "${GITHUB_STEP_SUMMARY}"
+              return 0
+            fi
+
+            local matched
+            matched="$(find "${out_dir}" -type f -name "${file_glob}" | sort | grep "_${VERSION}_" | head -n 1 || true)"
+            if [ -z "${matched}" ]; then
+              echo "::warning::No installer matching ${file_glob} for version ${VERSION} in run ${run_id} (avoiding stale version attachment)."
+              echo "| ${label} | Skipped | Run ${run_id} did not contain version ${VERSION} (${file_glob}) |" >> "${GITHUB_STEP_SUMMARY}"
+              return 0
+            fi
+
+            local fname
+            fname="$(basename "${matched}")"
+            cp -f "${matched}" "release-staging/${fname}"
+            local size_h
+            size_h="$(du -h "release-staging/${fname}" | cut -f1)"
+            echo "    Collected ${fname} (${size_h}) from run ${run_id}"
+            echo "| ${label} | Attached | \`${fname}\` (${size_h}, run #${run_id}) |" >> "${GITHUB_STEP_SUMMARY}"
+          }
+
+          {
+            echo "### Release Asset Transfer Summary (${TAG})"
+            echo "| Platform | Status | Detail |"
+            echo "| --- | --- | --- |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          collect_platform "Windows-x64" "build-windows-x64.yml" "ShionType-Windows-x64-Setup" "*-setup.exe"
+          collect_platform "Windows-ARM64" "build-windows-arm64.yml" "ShionType-Windows-ARM64-Setup" "*-setup.exe"
+          collect_platform "macOS-AppleSilicon" "build-macos-dmg.yml" "ShionType-macOS-AppleSilicon-DMG" "*.dmg"
+
+          echo "==> Staged files for ${TAG}:"
+          ls -lh release-staging/
+
+          if [ -z "$(ls -A release-staging)" ]; then
+            echo "::error::No matching v${VERSION} installers were found across any platform workflow. Make sure at least one build workflow has succeeded for ${TAG}."
+            exit 1
+          fi
+
+      - name: Upload installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ShionType ${{ inputs.tag }}
+          draft: ${{ inputs.draft }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-staging/*
