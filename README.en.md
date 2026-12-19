@@ -1,198 +1,224 @@
+<a id="top"></a>
+
 <p align="center">
-  <img src="./src-tauri/icons/128x128.png" width="88" height="88" alt="ShionType App Icon">
+  <img src="./src-tauri/icons/128x128.png" width="88" height="88" alt="ShionType">
 </p>
 
 <h1 align="center">ShionType</h1>
 
-<p align="center">
-  <a href="./README.md">简体中文</a> | <strong>English</strong>
-</p>
+<p align="center"><strong>Hold a key, speak, and release to type at the cursor.</strong></p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.9.7-2563EB?style=flat-square" alt="Version v0.9.7">
+  <img src="https://img.shields.io/badge/Version-v0.9.7-2563EB?style=flat-square" alt="v0.9.7">
   <img src="https://img.shields.io/badge/Windows-x64%20%2F%20ARM64-0EA5E9?style=flat-square" alt="Windows x64 / ARM64">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-475569?style=flat-square" alt="macOS Apple Silicon">
-  <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT"></a>
 </p>
 
-<p align="center"><strong>Speech has far higher bandwidth than typing.</strong></p>
-
 <p align="center">
-  <a href="#core-positioning">Core Positioning</a> ·
-  <a href="#real-world-scenarios">Real-World Scenarios</a> ·
-  <a href="#architecture--end-to-end-workflow">Architecture &amp; Workflow</a> ·
-  <a href="#cross-platform-support--downloads">Cross-Platform &amp; Downloads</a>
+  <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-## Core Positioning
+<p align="center">
+  <a href="#start">Get started</a> ·
+  <a href="#shortcuts">Shortcuts</a> ·
+  <a href="#workflows">Workflows</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="#bench">Benchmarks</a> ·
+  <a href="#dev">Development</a>
+</p>
 
-ShionType is a voice input method powered by ASR models combined with local and cloud LLMs, and also a **personal work review tool** built for daily productivity and reflection.
+ShionType is a local-first dictation app for Windows and macOS. Dictate a request in your code editor, reply in another language, or turn a meeting into a transcript and notes. **The voice pack alone is enough for offline typing. No API key required.**
 
-Requirements dictated while coding, quick updates, fleeting thoughts, and meeting discussions usually vanish once spoken. ShionType captures what you say into any active window while preserving every thread in **History**—whether you choose an **offline local LLM** or a **cloud LLM**, it transcribes daily speech into clean prose, **organizes completed tasks by project along a daily timeline**, and continuously learns your vocabulary and style from every correction.
+> **Try a change request with Chinese ⇄ English Translation enabled**
+>
+> “登录页密码输错以后不要清空邮箱，验证码还是要重新发。”
+>
+> **Example English output**
+>
+> On the login page, if the password is wrong, don't clear the email address. Send a new verification code.
 
----
+**New in v0.9.7** — Chinese ⇄ English translation, echo cancellation for media playback, and a setup guide that recommends models for your computer. Supported dictation modes can start cleaning up longer passages while you speak. The overlay shows a live draft, and the desktop layout now adapts to high-DPI displays.
 
-## Real-World Scenarios
+<a id="start"></a>
 
-### 1. History Timeline & Daily Work Review
+## Get started
 
-When writing daily standups, weekly summaries, or checking what moved forward across multiple projects, you no longer need to dig through scattered chat logs. During idle moments, ShionType silently organizes each day's spoken entries onto an interactive timeline.
+### 1. Pick your installer
+
+Look for your platform on [Releases](https://github.com/Acupoficedtea2019/ShionType/releases). If a build is unavailable, check the [GitHub Actions artifacts](https://github.com/Acupoficedtea2019/ShionType/actions) or [build from source](#dev).
+
+| Computer | Installer | First launch |
+| --- | --- | --- |
+| Windows on Intel or AMD | x64 `.exe` | Run the installer and allow desktop apps to use your microphone. |
+| Windows on ARM, including Snapdragon | ARM64 `.exe` | Use the native ARM64 installer and check the hardware options in the setup guide. |
+| macOS 12+ on Apple silicon | `.dmg` | Drag ShionType into Applications. Check Microphone, Accessibility, and Input Monitoring permissions when prompted. |
+
+### 2. Decide what runs on your computer
+
+Open **Model Engine → Capability Guide**. Speech recognition turns audio into text. An optional language model handles cleanup, translation, and summaries. Download the components once, then use the local models offline.
+
+| Goal | Choose | What runs |
+| --- | --- | --- |
+| Try dictation or use a lightweight laptop | Install 227 MB Voice Pack | Paraformer transcribes speech locally and returns the text directly. |
+| Transcribe and clean up text offline | Install Offline Starter | Paraformer provides the draft, Qwen3-ASR 0.6B refines it, and Qwen3 1.7B cleans it up. |
+| Recognize speech locally and use a cloud model for writing | Install the voice pack, then configure a cloud API | Choose a provider and model, supply your key, and review the data-sharing settings. |
+
+The guide highlights a suitable option for your hardware. If it recommends the full offline setup, you can still choose **Start with 227 MB voice pack only**. The size refers to the basic voice pack alone.
+
+<details>
+<summary>When should I try a different model?</summary>
+
+- **Specialized vocabulary or mixed Chinese and English.** Compare Qwen3-ASR 0.6B and 1.7B on phrases you use often. Other recognition options include SenseVoice-Small and Whisper Large v3 Turbo.
+- **Everyday cleanup.** Start with Qwen3-1.7B-Dictation-Polish. For longer meeting summaries or more extensive rewrites, try Qwen3.5-4B or 9B if you have enough memory.
+- **Hardware acceleration.** Depending on the model and device, the guide may offer CPU, CUDA, Vulkan, Metal, or GenieX on supported Snapdragon X hardware.
+- **Cloud processing.** ShionType supports DeepSeek, OpenAI, and Anthropic APIs. The app estimates costs from token usage. Your provider determines the final bill.
+
+</details>
+
+### 3. Dictate your first sentence
+
+Place the cursor in a blank document. Hold <kbd>Right Alt</kbd> on Windows or <kbd>Right Option</kbd> on Mac, speak, and release.
+
+If no text appears, open **Settings → Manual Voice Input & Mic Test**. Click **Start Voice Input**, speak, then click **Stop & Transcribe**. If this works, check your shortcut and make sure the intended text field has focus. If the microphone meter stays flat, select a microphone under **Voice Input** and check system permissions.
+
+<a id="shortcuts"></a>
+
+## Default shortcuts
+
+| Action | Keys | How to use |
+| --- | --- | --- |
+| Push to talk | `Right Alt` | Hold to record and release to finish. |
+| Continuous dictation | `Ctrl + Shift + Space` | Press once to start. Press again or hit `Enter` to finish. |
+| In-person meeting | `Alt + 1` | Start or stop microphone recording. |
+| Online meeting | `Alt + 2` | Start or stop separate microphone and system audio tracks. |
+| Pause a meeting | `Alt + 3` | Pause or resume recording. |
+
+Use `Option` for `Alt` on Mac. To change bindings, expand **Hotkeys** under **Voice Input → Voice Dictation**.
+
+<a id="workflows"></a>
+
+## Everyday workflows
+
+### Dictate a coding task or reply in another language
+
+- **Keep both languages.** Leave Chinese ⇄ English Translation off when mixing Chinese with English code terms. Add project names, library names, or aliases under **Glossary & Snippets**. For example, `Claude <= 克劳德, 可劳德` maps two common phonetic spellings to Claude.
+- **Translate as you dictate.** Enable a local or cloud language model, then turn on **Voice Input → Chinese ⇄ English Translation**. Speak Chinese for English output, or English for Simplified Chinese. For a single request, enable voice commands and try “明天下午三点开会同步进度，把这句话转换成英文” to translate a meeting reminder.
+- **Choose where drafts appear.** In **Settings**, choose **Orb Draft Bubble** to preview text in the overlay. With in-dialog streaming, the source text may appear in the destination first. If a model is unavailable, the original wording may remain. Check the translation before sending.
+- **Dictate while media plays.** Background Media Echo Cancellation is on by default. When system audio is available as a reference, ShionType tries to suppress speaker playback picked up by the microphone. Dual-track meeting recording keeps system audio separate.
 
 <p align="center">
-  <img src="./docs/screenshots/en/timeline-review.png" width="840" alt="ShionType History Timeline and Daily Work Review UI">
+  <img src="./src/assets/shion/poses/02-listen.png" width="78" alt="Shion listening">
+  <img src="./src/assets/shion/poses/15-vibe-code.png" width="78" alt="Shion transcribing">
+  <img src="./src/assets/shion/poses/10-think.png" width="78" alt="Shion processing text">
+  <img src="./src/assets/shion/poses/12-success.png" width="78" alt="Shion indicating completion">
   <br>
-  <sub>History Summary · Timeline Review (v0.9.6)</sub>
+  <sub>Click Shion on the Voice Input page to see how many times you’ve dictated today. A compact waveform overlay is also available in Settings.</sub>
 </p>
 
-**What You're Looking At:**
-- **Dual-Scope Isolation Header**: Switch cleanly between **Local Logs** and **Cloud Logs** at the top left. The status badge confirms that offline local records remain strictly on-device and invisible to cloud APIs.
-- **Interactive Horizontal Timeline**: Each date node summarizes total entries and active projects; hover over any date to preview keywords, click a node or scroll the mouse wheel to jump across days.
-- **Timestamp-Anchored Project Cards**: Every summarized action below is tied to its exact spoken `[HH:MM:SS]` timestamp (`11:18:04`, `15:06:30`), preventing fabricated progress and supporting one-click Markdown export.
+### Spend less time fixing names and repeated phrases
 
----
+Open **History Summary → Personal Memory** to review correction rules, frequent terms, and app preferences. With automatic learning enabled, edits in your history can create suggested rules. You can also accept or dismiss corrections captured from other text fields. Eligible suggestions left unreviewed may take effect the next day.
 
-### 2. Personal Memory & Autonomous Learning
+- Under **Glossary & Snippets**, map a trigger such as `daily report` to `[Daily report {{date}}]`. To reuse a team vocabulary list, import a Markdown or TXT file following the [glossary template](./docs/glossary-template.md).
+- Enable **Smart Math Evaluation** to calculate expressions such as `10+21=` locally.
+- Use **System Prompts** to customize the style of text cleanup or the format of meeting minutes.
 
-Tired of repeatedly fixing the same project codename, technical term, or punctuation preference after dictation? Edit an entry directly in History once, and ShionType turns your edits into persistent rules while adapting tone automatically per application and project.
+### Find a remark after a meeting or review the day
+
+Go to **Voice Input → Meeting Notes** and choose microphone or dual-track recording. Windows supports system audio capture. On Mac, configure BlackHole 2ch for dual-track capture. Speaker identification may require additional model downloads. Get participants’ consent before recording.
+
+After a meeting, review the transcript, click a speaker name to rename their turns throughout, and use a language model to produce minutes. Export the result as Markdown. For day-to-day dictation, open **History Summary → Timeline Review** to browse by project, trace an item back to the original entry by timestamp, or export the day’s records.
 
 <p align="center">
-  <img src="./docs/screenshots/en/personal-memory.png" width="840" alt="ShionType Personal Memory and Autonomous Learning UI">
+  <a href="./docs/screenshots/en/personal-memory.png"><img src="./docs/screenshots/en/personal-memory.png" width="48%" alt="Personal Memory with corrections and frequent terms"></a>
+  <a href="./docs/screenshots/en/timeline-review.png"><img src="./docs/screenshots/en/timeline-review.png" width="48%" alt="Timeline Review grouped by project"></a>
   <br>
-  <sub>History Summary · Personal Memory (v0.9.6)</sub>
+  <sub>Personal Memory and Timeline Review. Click to enlarge. These screenshots show v0.9.6. Some controls have moved.</sub>
 </p>
 
-**What You're Looking At:**
-- **Edit-Once Correction Rules**: Fixing `shine type` to `ShionType` or `fact guard` to `FactGuard` automatically learns a scoped replacement rule—complete with occurrence count and app hint—applied on future dictations.
-- **Zero-Manual High-Frequency Terms**: Recurring domain terms and project names across days are automatically extracted and synced to ASR hotwords, tucked neatly into a collapsed pill by default so the workspace stays calm.
-- **Per-App & Project Profiles**: Automatically keeps technical identifiers and code formatting intact inside **Cursor**, while adopting a relaxed, period-free conversational cadence in chat apps like **Slack**.
+More screenshots · [Voice Input](./docs/screenshots/en/voice-input.png) · [Model Engine](./docs/screenshots/en/dual-engine.png) · [Meeting Notes](./docs/screenshots/en/meeting-minutes.png) · [Overlay](./docs/screenshots/en/appearance-overlay.png)
 
----
+<a id="privacy"></a>
 
-### 3. Instant Dictation & Fact Guard Protection
+## Data and privacy
 
-When dictating technical notes, prices, schedules, or refactoring instructions into an IDE or browser, the worst frustration is when ASR heard you accurately—only for an LLM polish step to silently alter a number, flip a negation, or corrupt a filename.
+| Mode | What happens to your data |
+| --- | --- |
+| Local recognition and cleanup | Dictation and cleanup can run offline once local models are installed. Model downloads and optional features such as weather lookups use the network. |
+| Cloud processing | Speech recognition still runs on your computer. Cleanup, translation, cloud-mode history summaries, and meeting minutes send the relevant text and context to your provider. Sharing your local glossary is opt-in. |
+| History and meetings | Local-mode and cloud-mode records are stored separately on your computer. Enable the privacy lock to encrypt history and meeting archives. The six-character PIN must include letters and digits. |
 
-<p align="center">
-  <img src="./docs/screenshots/en/voice-input.png" width="840" alt="ShionType Voice Input Hotkeys and Dictation Settings UI">
-  <br>
-  <sub>Voice Input · Global Hotkeys &amp; Fact Guard (v0.9.6)</sub>
-</p>
+**Keep your PIN safe.** If you forget the PIN, you cannot recover your encrypted records. Resetting the vault clears history and meeting data. Protect exported Markdown files separately because they contain readable text.
 
-**What You're Looking At:**
-- **Multi-Mode Global Hotkeys**: The overview highlights your active shortcuts—hold a single key like `RightAlt` for quick replies, or toggle hands-free dictation (`Ctrl + Shift + Space`) for unlimited long-form thinking, all customizable via native OS hooks.
-- **Fact Guard Deterministic Verification**: Independently locks and verifies **amounts, percentages, decimals, dates, times, quantities, negations/constraints, filenames, and code symbols**—while respecting spoken self-corrections (`"Wednesday—wait, move it to next Friday"`).
-- **Sub-Second Streaming & Fast-Path Rules**: Streaming Paraformer previews appear immediately as you speak, followed by Pass-2 decoding and LLM polishing; voice snippets and spoken math bypass LLM inference completely.
+<a id="bench"></a>
 
----
+## Recognition benchmarks
 
-### 4. Local Offline & Cloud Dual Engines
+One local CUDA run used Paraformer and Qwen3-ASR 1.7B GGUF, with Qwen3-1.7B-Dictation-Polish Q6_K for cleanup. The test covered **32 clips totaling 34.1 minutes** across Mandarin, mixed Chinese and English, English talks, and group meetings.
 
-Switch seamlessly between complete offline privacy for sensitive work and cloud-scale language models when speed or long-context synthesis matters—without mixing history scopes or risking credential leaks.
+| Metric | Result | Interpretation |
+| --- | ---: | --- |
+| Mean recognition accuracy | 88.82% | Each clip counts equally. |
+| Token-weighted recognition accuracy | 82.73% | Longer reference transcripts carry more weight. |
+| Tail recall | 93.23% | Measures how much of the reference ending appears near the end of the transcript. |
+| Mean real-time factor | 0.112× | Average of recognition time divided by clip duration, excluding cleanup and insertion into an app. |
 
-<p align="center">
-  <img src="./docs/screenshots/en/dual-engine.png" width="840" alt="ShionType Local Offline ASR and Dual LLM Engine Configuration UI">
-  <br>
-  <sub>Model Engine · Local Offline &amp; Cloud Dual Engines (v0.9.6)</sub>
-</p>
+<details>
+<summary>Breakdown, method, and limitations</summary>
 
-**What You're Looking At:**
-- **Step 1 · In-Process Speech Recognition**: `sherpa-onnx` runs directly inside the Rust process with Silero VAD + `Qwen3-ASR`, `SenseVoice`, or `Whisper`, supporting one-click downloads and dynamic hotword biasing.
-- **Step 2 · Local Sidecar vs. Cloud APIs**: Run `Qwen3.5` (2B / 4B / 9B) locally via `llama-server` (CUDA / Apple Silicon Metal / Vulkan) or Snapdragon GenieX NPU, or connect DeepSeek / OpenAI / Anthropic endpoints with API keys encrypted via OS credential vaults (DPAPI / macOS Keychain + AES-GCM fallback).
-- **Explicit Privacy Guardrails**: Enabling Cloud mode presents clear scope isolation guarantees, keeping local custom hotwords off cloud requests unless explicitly authorized.
+| Corpus | Clips | Token-weighted recognition accuracy |
+| --- | ---: | ---: |
+| FLEURS · Mandarin | 8 | 98.67% |
+| WeNet · Chinese speech and lectures | 6 | 97.47% |
+| TED · English talks | 5 | 90.63% |
+| ASCEND · Mixed Chinese and English | 5 | 80.33% |
+| AISHELL-4 · Group meetings | 8 | 77.53% |
 
----
+ShionType-Bench generated this local report on 2026-12-19 at 19:54. Clips up to 180 seconds used two-pass dictation. Longer clips were split by voice activity. Scoring normalizes selected number formats and counts substitutions, insertions, and deletions over Chinese characters and English words. The eight meeting clips came from just two sessions. The benchmark tool and audio are separate from this repository. File processing does not measure the wait between releasing a shortcut and seeing the final text.
 
-### 5. Multi-Speaker Meeting Notes & Encrypted Audio
+After cleanup, mean accuracy was **86.76%** against references with fillers removed. This comparison can penalize useful rewrites and cannot fully measure meaning. Fact Guard checks details such as numbers, negations, and identifiers during standard cleanup. Verify important amounts, conditions, and names against the source.
 
-Capture offline team discussions or online calls with automatic speaker diarization, batch speaker renaming, structured Markdown minutes, and encrypted on-disk audio storage.
+</details>
 
-<p align="center">
-  <img src="./docs/screenshots/en/meeting-minutes.png" width="840" alt="ShionType Multi-Speaker Meeting Minutes UI">
-  <br>
-  <sub>Meetings · Speaker Diarization &amp; Structured Minutes (v0.9.6)</sub>
-</p>
+<a id="dev"></a>
 
-**What You're Looking At:**
-- **Offline Mic & Dual-Track Online Capture**: Launch single-mic room capture (`Alt+1`) or system-loopback online meeting capture (`Alt+2`), strictly separated into **Local** and **Cloud** scopes.
-- **One-Click Batch Speaker Renaming**: Click any detected speaker pill (such as `Speaker 1`) to rename every turn spoken by that participant across the entire transcript and summary.
-- **Streaming `.shionwav` Audio Encryption**: When the 6-character Privacy Vault lock is enabled, both new recordings and legacy WAV files migrate seamlessly into encrypted `.shionwav` archives.
+## Run from source and contribute
 
----
+The app uses Tauri 2, Rust, React 19, and TypeScript. Set up Node.js 20, stable Rust, and the Tauri build tools for your platform. Follow the matching workflow below to obtain the sherpa-onnx 2.0.4 static library for your architecture. Set `SHERPA_ONNX_LIB_DIR` to the extracted `lib` directory.
 
-### 6. Light Desktop Companion & Live Captions
+[Windows x64](./.github/workflows/build-windows-x64.yml) · [Windows ARM64](./.github/workflows/build-windows-arm64.yml) · [macOS Apple silicon](./.github/workflows/build-macos-dmg.yml)
 
-Stay focused inside your editor or browser without alt-tabbing back to the main window—ShionType floats a non-activating companion bar near your cursor that shows live audio responsiveness without stealing focus.
+Install dependencies and start the desktop app from the repository root.
 
-<p align="center">
-  <img src="./docs/screenshots/en/appearance-overlay.png" width="840" alt="ShionType Appearance Settings and Live Companion Overlay Preview">
-  <br>
-  <sub>Appearance · Expressive Shion Mascot &amp; Live-Caption Bubble (v0.9.6)</sub>
-</p>
+```sh
+npm ci
+npm run tauri dev
+```
 
-**What You're Looking At:**
-- **Two Switchable Overlay Styles**: Choose between the animated **Shion** companion and a minimal ice-blue live-caption pill, with interactive state previews (`Listening`, `Recording`, `Polishing`, `Done`, `Privacy`) right inside Appearance.
-- **Live Text + Responsive Waveform**: Real-time recognized words update live alongside high-contrast audio wave bars instead of static placeholder labels.
-- **Clipboard-Safe Insertion**: Short bursts type smoothly at the cursor while multi-line structured text uses clipboard-preserving paste that restores your previous clipboard automatically.
+Before submitting a change, run `npm run build` for the frontend and `cargo test --release --manifest-path src-tauri/Cargo.toml` for Rust tests. The Windows x64 [packaging script](./scripts/build-windows-x64.ps1) stops processes named `shion-type` and `llama-server`. Use the commands above for routine development.
 
-<p align="center">
-  <img src="./src/assets/shion/poses/02-listen.png" width="64" alt="Listening">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./src/assets/shion/poses/15-vibe-code.png" width="64" alt="Dictating">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./src/assets/shion/poses/10-think.png" width="64" alt="Reviewing">&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="./src/assets/shion/poses/12-success.png" width="64" alt="Completed">
-  <br>
-  <sub>Shion companion states: Listening · Dictating · Reviewing · Completed</sub>
-</p>
+| Area | Entry points |
+| --- | --- |
+| Audio input and echo cancellation | [Capture](./src-tauri/src/infra/audio_capture.rs) · [Echo cancellation](./src-tauri/src/infra/aec.rs) |
+| Drafts, final transcription, and insertion | [Recognition](./src-tauri/src/asr.rs) · [Dictation](./src-tauri/src/services/dictation.rs) |
+| Cleanup, translation, and fact checks | [Text pipeline](./src-tauri/src/pipeline/mod.rs) · [Model calls](./src-tauri/src/llm.rs) · [Fact Guard](./src-tauri/src/fact_guard.rs) |
+| Personal memory and meetings | [Learning](./src-tauri/src/personal_memory.rs) · [Meeting processing](./src-tauri/src/services/meeting_svc.rs) |
+| Desktop UI and model installation | [Features](./src/features/) · [Setup guide](./src/features/engine/ModelCapabilityHub.tsx) · [Hardware detection](./src-tauri/src/installer.rs) |
 
----
+For recognition issues, include your OS, app version, models, input mode, and a redacted example with the expected wording, raw transcript, and final text. For latency issues, distinguish first and subsequent runs, and specify whether you measured file processing or the time from releasing the key to text appearing. Omit API keys and private recordings.
 
-## Architecture & End-to-End Workflow
+[Architecture notes](./docs/ARCHITECTURE.md) · [Architecture diagram](./docs/diagrams/architecture-en.svg) · [Dictation flow](./docs/diagrams/workflow-en.svg) · [Product spec](./docs/PRD.md)
 
-Built on **Tauri v2 (Rust backend + React 19 / TypeScript frontend)**, ShionType embeds low-latency audio capture and ASR directly in Rust, isolates local LLM execution in a Sidecar process, and pairs a preemptive background worker with Fact Guard to deliver speed, accuracy, and strict privacy boundaries.
+## Credits and license
 
-### System Architecture
+Thanks to the authors and maintainers of these projects, models, and typefaces.
 
-<p align="center">
-  <img src="./docs/diagrams/architecture-en.svg" width="100%" alt="ShionType System Architecture">
-</p>
+- [OpenTypeless](https://github.com/tover0314-w/opentypeless), [Handy](https://github.com/cjpais/Handy), [Tauri](https://github.com/tauri-apps/tauri), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), [llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [whisper.cpp](https://github.com/ggml-org/whisper.cpp), [GenieX](https://github.com/qualcomm/GenieX), [BlackHole](https://github.com/ExistentialAudio/BlackHole), [Nunito](https://github.com/googlefonts/nunito), [Resource Han Rounded CN](https://github.com/CyanoHao/Resource-Han-Rounded)
+- [Qwen3](https://github.com/QwenLM/Qwen3), [Qwen3.5](https://huggingface.co/unsloth), [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR), [Qwen3-1.7B-Dictation-Polish](https://huggingface.co/liangyue36/qwen3-1.7b-dictation-polish-GGUF)
+- [Paraformer](https://github.com/modelscope/FunASR), [SenseVoice](https://github.com/FunAudioLLM/SenseVoice), [Whisper-Large-v3-Turbo](https://github.com/openai/whisper), [Silero VAD](https://github.com/snakers4/silero-vad), [pyannote](https://github.com/pyannote/pyannote-audio), [3D-Speaker](https://github.com/modelscope/3D-Speaker)
 
-### End-to-End Core Workflow
+ShionType source code is available under the [MIT License](./LICENSE). Third-party models, runtimes, and fonts retain their own licenses.
 
-<p align="center">
-  <img src="./docs/diagrams/workflow-en.svg" width="100%" alt="ShionType End-to-End Core Workflow">
-</p>
-
-### Key Architectural Highlights
-
-| Architectural Choice | Why It Matters |
-| :--- | :--- |
-| **In-Process ASR + Sidecar LLM Isolation** | `sherpa-onnx` consumes 16kHz PCM frames with zero IPC serialization overhead, while `llama-server` / GenieX NPU runs isolated so reloads or GPU faults never crash the app or lose drafts. |
-| **Two-Stage ASR + Fact Guard** | Streaming Paraformer drives instant previews while you speak, followed by high-accuracy Pass-2 decoding; `FactGuard` verifies numbers, dates, negations, code identifiers, and spoken self-edits after polishing. |
-| **Self-Learning Memory Loop** | Direct edits in History immediately capture correction rules, cross-day terms promote into ASR hotwords automatically, and writing styles adapt per foreground app and active focus project. |
-| **Foreground-First Preemptive Review** | Background timeline summarization runs strictly when idle, yields immediately on any voice/meeting trigger, repairs malformed LLM JSON deterministically, and verifies every quoted timestamp. |
-| **Scope Isolation & Vault Encryption** | Local (`logs/local`) and cloud (`logs/cloud`) scopes stay physically separated; API keys use DPAPI / macOS Keychain + AES-GCM, and an optional 6-character PIN encrypts `.shionlog` transcripts and `.shionwav` audio. |
-
----
-
-## Cross-Platform Support & Downloads
-
-Download installers from [Releases](https://github.com/Acupoficedtea2019/ShionType/releases) (or check build artifacts in [GitHub Actions](https://github.com/Acupoficedtea2019/ShionType/actions)). Full feature parity is maintained across all three targets:
-
-| Platform | Acceleration & Runtime Highlights | Packaging |
-| :--- | :--- | :--- |
-| [Windows 10 / 11 x64](./scripts/build-windows-x64.ps1) | NVIDIA CUDA, Vulkan, and CPU inference; Win32 low-level hotkey hooks & non-activating overlay | NSIS `.exe` Installer |
-| [macOS 12+ · Apple Silicon](./scripts/build-macos-dmg.sh) | Native Apple Silicon Metal acceleration; `CGEventTap` combo hotkeys & Accessibility caret anchoring | `.dmg` (strict deep-signed) |
-| [Windows 11 ARM64](./scripts/build-windows-arm64.ps1) | OpenCL, Vulkan, CPU, and Snapdragon X series GenieX NPU acceleration | Native ARM64 `.exe` Installer |
-
-> **First-Launch Note for macOS Community Builds**: Automated open-source builds use strict deep Ad-hoc signing (without paid Apple Developer notarization). After dragging `ShionType.app` into **Applications**, if macOS Gatekeeper reports the app as damaged or unverified, run this command once in Terminal:
-> ```bash
-> xattr -cr /Applications/ShionType.app
-> ```
-
----
-
-<p align="center">
-  <a href="./.github/workflows/">CI Workflows</a> ·
-  <a href="./docs/ARCHITECTURE.md">Architecture</a> ·
-  <a href="./docs/PRD.md">PRD</a> ·
-  <a href="./LICENSE">MIT License</a> © 2026 Acupoficedtea
-</p>
+<p align="center"><a href="#top">Back to top</a></p>
