@@ -52,6 +52,20 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SHION_BUILD_TIME");
     println!("cargo:rerun-if-env-changed=SHION_SIGNING_MODE");
     println!("cargo:rerun-if-changed=../.git/HEAD");
+    if let Ok(head_content) = std::fs::read_to_string("../.git/HEAD") {
+        if let Some(ref_path) = head_content.trim().strip_prefix("ref:") {
+            let ref_path = ref_path.trim();
+            if !ref_path.is_empty() {
+                let full_ref = format!("../.git/{ref_path}");
+                if std::path::Path::new(&full_ref).exists() {
+                    println!("cargo:rerun-if-changed={full_ref}");
+                }
+            }
+        }
+    }
+    if std::path::Path::new("../.git/packed-refs").exists() {
+        println!("cargo:rerun-if-changed=../.git/packed-refs");
+    }
 
     let git_sha = resolve_git_sha();
     let build_time = std::env::var("SHION_BUILD_TIME")
