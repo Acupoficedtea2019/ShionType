@@ -7,6 +7,12 @@ use crate::domain::{
     PolishTemplate, PunctuationStyle, RecordScope, TriggerMode, WorkerFinish,
 };
 use crate::llm::PolishResult;
+use crate::pipeline::live_polish::{
+    compose_live_overlay_preview, extract_reclean_boundary, has_cross_chunk_self_correction,
+    run_live_polish_loop, trailing_chars, LivePolishChunkResult, LivePolishState,
+    OnChunkPolished,
+};
+pub(crate) use crate::pipeline::live_polish::stitch_polished_chunks;
 use crate::pipeline::{PipelineMode, PipelineOutcome, TextPipeline, UtteranceCtx};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use super::meeting_svc::MeetingHotkeyIntent;
@@ -26,6 +32,8 @@ const CONTEXT_SKIP_RAW_CHARS: usize = 45;
 struct LiveUtteranceProgress {
     live_draft: String,
     pipelined_segments: Vec<String>,
+    live_polished_prefix: String,
+    live_polished_seg_count: usize,
     uncommitted_toggle_draft: String,
     toggle_seg_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     toggle_force_drain_tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -64,20 +72,11 @@ fn compute_asr_join_timeout_secs(asr_mode: AsrEngineMode, duration_ms: u64) -> u
     }
 }
 
-struct PrePolishState {
-    consumed_seg_count: usize,
-    polished_chunks: Vec<String>,
-    total_llm_ms: u64,
-    model_used: String,
-    had_fallback: bool,
-    diag_notes: Vec<String>,
-}
-
 struct HoldWorkerOutcome {
     worker: WorkerFinish,
     pass2_segments: Vec<String>,
     pass2_from_pipelined: bool,
-    pre_polish_handle: Option<tauri::async_runtime::JoinHandle<PrePolishState>>,
+    pre_polish_handle: Option<tauri::async_runtime::JoinHandle<LivePolishState>>,
 }
 
 impl HoldWorkerOutcome {
@@ -602,7 +601,7 @@ impl DictationService {
                         )
                     })
                     .ok();
-                let stop_pre_polish = Arc::new(AtomicBool::new(false));
+                let release_signaled = Arc::new(AtomicBool::new(false));
                 let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none() {
                     let (raw_tx, mut raw_rx) =
                         tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
@@ -613,9 +612,38 @@ impl DictationService {
                         let (ptx, prx) =
                             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
                         let cfg = pre_polish_cfg.expect("checked is_some");
+                        let app_for_preview = app_clone.clone();
+                        let progress_for_preview = Arc::clone(&progress_for_worker);
+                        let token_for_preview = token_for_asr.clone();
+                        let on_chunk_polished: OnChunkPolished =
+                            Arc::new(move |joined_prefix, consumed_count| {
+                                let preview = if let Ok(mut g) = progress_for_preview.lock() {
+                                    g.live_polished_prefix = joined_prefix;
+                                    g.live_polished_seg_count = consumed_count;
+                                    compose_live_overlay_preview(
+                                        &g.live_polished_prefix,
+                                        g.live_polished_seg_count,
+                                        &g.pipelined_segments,
+                                        &g.live_draft,
+                                    )
+                                } else {
+                                    String::new()
+                                };
+                                if !preview.is_empty() && !token_for_preview.is_cancelled() {
+                                    let st = app_for_preview.state::<super::AppState>();
+                                    st.dictation
+                                        .operations
+                                        .update_if_active(&token_for_preview, || {
+                                            let _ = st.bus.write_runtime(|rt| {
+                                                rt.partial_text = preview;
+                                            });
+                                            st.bus.emit_snapshot(&app_for_preview);
+                                        });
+                                }
+                            });
                         let handle = spawn_hold_pre_polish_task(
                             token_for_asr.clone(),
-                            Arc::clone(&stop_pre_polish),
+                            Arc::clone(&release_signaled),
                             prx,
                             cfg.0,
                             cfg.1,
@@ -625,6 +653,7 @@ impl DictationService {
                             (!cfg.5.is_empty()).then_some(cfg.5),
                             initial_app_context.clone(),
                             cfg.6,
+                            Some(on_chunk_polished),
                         );
                         (Some(ptx), Some(handle))
                     } else {
@@ -687,23 +716,33 @@ impl DictationService {
                             }
                         }
 
-                        if let Ok(mut g) = progress_for_worker.lock() {
+                        let overlay_preview = if let Ok(mut g) = progress_for_worker.lock() {
                             g.live_draft = draft.clone();
                             g.typed_in_dialog = typed_in_dialog.clone();
-                        }
+                            compose_live_overlay_preview(
+                                &g.live_polished_prefix,
+                                g.live_polished_seg_count,
+                                &g.pipelined_segments,
+                                &g.live_draft,
+                            )
+                        } else {
+                            draft
+                        };
 
                         let st = app_clone.state::<super::AppState>();
                         st.dictation.operations.update_if_active(&token_for_asr, || {
                             let _ = st.bus.write_runtime(|rt| {
-                                rt.partial_text = draft;
+                                rt.partial_text = overlay_preview;
                             });
                             st.bus.emit_snapshot(&app_clone);
                         });
                     }
                 }
 
-                stop_pre_polish.store(true, Ordering::Release);
                 let cancelled = token_for_asr.is_cancelled();
+                if !cancelled {
+                    release_signaled.store(true, Ordering::Release);
+                }
                 let pass2 = if cancelled {
                     session.cancel();
                     asr::QuickPass2Finish::default()
@@ -711,16 +750,28 @@ impl DictationService {
                     session.finish_pass2_with_segments()
                 };
                 if !cancelled && !token_for_asr.is_cancelled() {
-                    if !pass2.full_text.is_empty() {
-                        if let Ok(mut g) = progress_for_worker.lock() {
+                    let final_preview = if let Ok(mut g) = progress_for_worker.lock() {
+                        if !pass2.full_text.is_empty() {
                             g.live_draft = pass2.full_text.clone();
                         }
-                    }
+                        if pass2.from_pipelined_vad && g.live_polished_seg_count > 0 {
+                            compose_live_overlay_preview(
+                                &g.live_polished_prefix,
+                                g.live_polished_seg_count,
+                                &pass2.segments,
+                                &g.live_draft,
+                            )
+                        } else {
+                            pass2.full_text.clone()
+                        }
+                    } else {
+                        pass2.full_text.clone()
+                    };
                     let st = app_clone.state::<super::AppState>();
                     st.dictation.operations.update_if_active(&token_for_asr, || {
                         let _ = st.bus.write_runtime(|rt| {
-                            if !pass2.full_text.is_empty() {
-                                rt.partial_text = pass2.full_text.clone();
+                            if !final_preview.is_empty() {
+                                rt.partial_text = final_preview;
                             }
                         });
                         st.bus.emit_snapshot(&app_clone);
@@ -1205,13 +1256,18 @@ impl DictationService {
                 }
 
                 let pre_state = if let Some(h) = pre_polish_handle {
-                    run_cancellable(
-                        token_for_async.cancel_receiver(),
-                        tokio::time::timeout(Duration::from_secs(12), h),
-                    )
-                    .await
-                    .and_then(Result::ok)
-                    .and_then(Result::ok)
+                    if !outcome.pass2_from_pipelined {
+                        h.abort();
+                        None
+                    } else {
+                        run_cancellable(
+                            token_for_async.cancel_receiver(),
+                            tokio::time::timeout(Duration::from_secs(12), h),
+                        )
+                        .await
+                        .and_then(Result::ok)
+                        .and_then(Result::ok)
+                    }
                 } else {
                     None
                 };
@@ -2196,8 +2252,8 @@ async fn deliver_text_to_target(
 #[allow(clippy::too_many_arguments)]
 fn spawn_hold_pre_polish_task(
     token: VoiceOperationToken,
-    stop_flag: Arc<AtomicBool>,
-    mut rx: tokio::sync::mpsc::UnboundedReceiver<(usize, String)>,
+    release_signaled: Arc<AtomicBool>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<(usize, String)>,
     endpoint: llm::LlmEndpoint,
     system_prompts: crate::domain::SystemPromptConfig,
     hotwords: Vec<String>,
@@ -2206,122 +2262,64 @@ fn spawn_hold_pre_polish_task(
     initial_prev_ctx: Option<String>,
     app_context: Option<String>,
     memory_snapshot: crate::personal_memory::PersonalMemoryStore,
-) -> tauri::async_runtime::JoinHandle<PrePolishState> {
-    tauri::async_runtime::spawn(async move {
-        let mut state = PrePolishState {
-            consumed_seg_count: 0,
-            polished_chunks: Vec::new(),
-            total_llm_ms: 0,
-            model_used: String::new(),
-            had_fallback: false,
-            diag_notes: Vec::new(),
-        };
-        let mut pending: Vec<(usize, String)> = Vec::new();
-
-        while !token.is_cancelled() && !stop_flag.load(Ordering::Acquire) {
-            let Some(msg) = run_cancellable(token.cancel_receiver(), rx.recv()).await else {
-                break;
-            };
-            let Some((idx, seg_text)) = msg else {
-                break;
-            };
-            if stop_flag.load(Ordering::Acquire) || token.is_cancelled() {
-                break;
-            }
-            if !seg_text.trim().is_empty() {
-                pending.push((idx, seg_text));
-            }
-            let pending_chars: usize = pending.iter().map(|(_, s)| s.chars().count()).sum();
-            let ready = pending_chars >= 32 || (pending.len() >= 2 && pending_chars >= 24);
-            if !ready || stop_flag.load(Ordering::Acquire) {
-                continue;
-            }
-
-            let last_idx = pending.last().map(|(i, _)| *i).unwrap_or(idx);
-            let batch_raw = pending
-                .iter()
-                .map(|(_, s)| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
-            pending.clear();
-            if batch_raw.is_empty() {
-                state.consumed_seg_count = last_idx + 1;
-                continue;
-            }
-
-            let batch_has_content = !crate::domain::deterministic_clean_dictation(&batch_raw).is_empty();
-            let chunk_prev_ctx = state
-                .polished_chunks
-                .last()
-                .map(|s| trailing_chars(s, 80))
-                .or_else(|| initial_prev_ctx.clone());
-            let mut ctx = UtteranceCtx::new(
-                PipelineMode::QuickDictation,
-                batch_raw,
-                endpoint.clone(),
-                system_prompts.clone(),
-                hotwords.clone(),
-                Vec::new(),
-                punctuation_style,
-                configured_template,
-                false,
-                false,
-                false,
-                None,
-                chunk_prev_ctx,
-                app_context.clone(),
-                memory_snapshot.clone(),
-            );
-            let Some(outcome) =
-                run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut ctx)).await
-            else {
-                break;
-            };
-            match outcome {
-                PipelineOutcome::EmptyOrFiller => {
-                    if batch_has_content {
-                        state.had_fallback = true;
-                        break;
-                    }
-                    state.consumed_seg_count = last_idx + 1;
-                }
-                PipelineOutcome::Completed {
-                    cleaned_text,
-                    duration_ms,
-                    model_used,
-                    local_fallback_notice,
-                    diag_notes,
-                    ..
-                } => {
-                    state.diag_notes.extend(diag_notes);
-                    if local_fallback_notice.is_some()
-                        || (cleaned_text.trim().is_empty() && batch_has_content)
-                    {
-                        state.had_fallback = true;
-                        break;
-                    }
-                    state.consumed_seg_count = last_idx + 1;
-                    if !cleaned_text.trim().is_empty() {
-                        state.polished_chunks.push(cleaned_text);
-                    }
-                    state.total_llm_ms = state.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
-                    if state.model_used.is_empty() {
-                        state.model_used = model_used;
-                    }
-                }
-                PipelineOutcome::Failed { error, diag_notes, .. } => {
-                    state.diag_notes.extend(diag_notes);
-                    state
-                        .diag_notes
-                        .push(format!("[dictation] pre_polish chunk failed: {error}"));
-                    state.had_fallback = true;
-                    break;
+    on_chunk_polished: Option<OnChunkPolished>,
+) -> tauri::async_runtime::JoinHandle<LivePolishState> {
+    tauri::async_runtime::spawn(run_live_polish_loop(
+        token,
+        release_signaled,
+        rx,
+        punctuation_style,
+        initial_prev_ctx,
+        on_chunk_polished,
+        move |batch_raw, chunk_prev_ctx| {
+            let endpoint = endpoint.clone();
+            let system_prompts = system_prompts.clone();
+            let hotwords = hotwords.clone();
+            let app_context = app_context.clone();
+            let memory_snapshot = memory_snapshot.clone();
+            async move {
+                let mut ctx = UtteranceCtx::new(
+                    PipelineMode::QuickDictation,
+                    batch_raw,
+                    endpoint,
+                    system_prompts,
+                    hotwords,
+                    Vec::new(),
+                    punctuation_style,
+                    configured_template,
+                    false,
+                    false,
+                    false,
+                    None,
+                    chunk_prev_ctx,
+                    app_context,
+                    memory_snapshot,
+                );
+                match TextPipeline::run(&mut ctx).await {
+                    PipelineOutcome::EmptyOrFiller => LivePolishChunkResult::EmptyOrFiller {
+                        diag_notes: ctx.diag_notes,
+                    },
+                    PipelineOutcome::Completed {
+                        cleaned_text,
+                        duration_ms,
+                        model_used,
+                        local_fallback_notice,
+                        diag_notes,
+                        ..
+                    } => LivePolishChunkResult::Completed {
+                        cleaned_text,
+                        duration_ms: duration_ms.unwrap_or(0),
+                        model_used,
+                        local_fallback_notice,
+                        diag_notes,
+                    },
+                    PipelineOutcome::Failed {
+                        error, diag_notes, ..
+                    } => LivePolishChunkResult::Failed { error, diag_notes },
                 }
             }
-        }
-        state
-    })
+        },
+    ))
 }
 
 async fn try_commit_pre_polished_hold(
@@ -2329,24 +2327,36 @@ async fn try_commit_pre_polished_hold(
     finish: &WorkerFinish,
     pass2_segments: &[String],
     pass2_from_pipelined: bool,
-    mut pre: PrePolishState,
+    mut pre: LivePolishState,
     inline_override: bool,
     token: &VoiceOperationToken,
 ) -> bool {
     if pre.had_fallback
         || pre.consumed_seg_count == 0
         || !pass2_from_pipelined
-        || pre.consumed_seg_count > pass2_segments.len()
+        || !pre.matches_pass2_prefix(pass2_segments)
         || token.is_cancelled()
     {
         return false;
     }
 
     let raw_trimmed = finish.final_raw_text.trim().to_string();
-    if raw_trimmed.is_empty()
-        || llm::is_pure_filler(&raw_trimmed)
-        || crate::fact_guard::has_self_correction_marker(&raw_trimmed)
-    {
+    if raw_trimmed.is_empty() || llm::is_pure_filler(&raw_trimmed) {
+        return false;
+    }
+
+    let tail_raw = if pre.consumed_seg_count < pass2_segments.len() {
+        pass2_segments[pre.consumed_seg_count..]
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        String::new()
+    };
+
+    if has_cross_chunk_self_correction(pass2_segments, pre.consumed_seg_count, &tail_raw) {
         return false;
     }
 
@@ -2415,81 +2425,76 @@ async fn try_commit_pre_polished_hold(
     let commit_started = Instant::now();
 
     let mut local_fallback_notice: Option<String> = None;
-    if pre.consumed_seg_count < pass2_segments.len() {
-        let tail_raw = pass2_segments[pre.consumed_seg_count..]
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !tail_raw.is_empty() && !llm::is_pure_filler(&tail_raw) {
-            let tail_prev_ctx = pre.polished_chunks.last().map(|s| trailing_chars(s, 80));
-            let mut tail_ctx = UtteranceCtx::new(
-                PipelineMode::QuickDictation,
-                tail_raw.clone(),
-                endpoint,
-                system_prompts,
-                hotwords,
-                Vec::new(),
-                punctuation_style,
-                configured_template,
-                false,
-                false,
-                false,
-                None,
-                tail_prev_ctx,
-                finish.initial_app_context.clone(),
-                mem_store_snap,
-            );
-            let Some(tail_out) =
-                run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut tail_ctx)).await
-            else {
-                return true;
-            };
-            match tail_out {
-                PipelineOutcome::EmptyOrFiller => {
-                    let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
+    if !tail_raw.is_empty() && !llm::is_pure_filler(&tail_raw) {
+        let (merged_tail_raw, popped_chars) =
+            extract_reclean_boundary(&mut pre.polished_chunks, &tail_raw);
+        pre.reclean_chars = pre.reclean_chars.saturating_add(popped_chars);
+        let tail_prev_ctx = pre.polished_chunks.last().map(|s| trailing_chars(s, 80));
+        let mut tail_ctx = UtteranceCtx::new(
+            PipelineMode::QuickDictation,
+            merged_tail_raw.clone(),
+            endpoint,
+            system_prompts,
+            hotwords,
+            Vec::new(),
+            punctuation_style,
+            configured_template,
+            false,
+            false,
+            false,
+            None,
+            tail_prev_ctx,
+            finish.initial_app_context.clone(),
+            mem_store_snap,
+        );
+        let Some(tail_out) =
+            run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut tail_ctx)).await
+        else {
+            return true;
+        };
+        match tail_out {
+            PipelineOutcome::EmptyOrFiller => {
+                let tail_det = crate::domain::deterministic_clean_dictation(&merged_tail_raw);
+                if !tail_det.is_empty() {
+                    pre.polished_chunks.push(tail_det);
+                }
+            }
+            PipelineOutcome::Completed {
+                cleaned_text,
+                duration_ms,
+                model_used,
+                local_fallback_notice: notice,
+                diag_notes,
+                ..
+            } => {
+                pre.diag_notes.extend(diag_notes);
+                if !cleaned_text.trim().is_empty() {
+                    pre.polished_chunks.push(cleaned_text);
+                } else {
+                    let tail_det = crate::domain::deterministic_clean_dictation(&merged_tail_raw);
                     if !tail_det.is_empty() {
                         pre.polished_chunks.push(tail_det);
                     }
                 }
-                PipelineOutcome::Completed {
-                    cleaned_text,
-                    duration_ms,
-                    model_used,
-                    local_fallback_notice: notice,
-                    diag_notes,
-                    ..
-                } => {
-                    pre.diag_notes.extend(diag_notes);
-                    if !cleaned_text.trim().is_empty() {
-                        pre.polished_chunks.push(cleaned_text);
-                    } else {
-                        let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
-                        if !tail_det.is_empty() {
-                            pre.polished_chunks.push(tail_det);
-                        }
-                    }
-                    pre.total_llm_ms = pre.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
-                    if pre.model_used.is_empty() {
-                        pre.model_used = model_used;
-                    }
-                    if notice.is_some() {
-                        local_fallback_notice = notice;
-                    }
+                pre.total_llm_ms = pre.total_llm_ms.saturating_add(duration_ms.unwrap_or(0));
+                if pre.model_used.is_empty() {
+                    pre.model_used = model_used;
                 }
-                PipelineOutcome::Failed { error, .. } => {
-                    if is_cloud_ep {
-                        return false;
-                    }
-                    pre.diag_notes
-                        .push(format!("[dictation] pre_polish tail failed: {error}"));
-                    let tail_det = crate::domain::deterministic_clean_dictation(&tail_raw);
-                    if !tail_det.is_empty() {
-                        pre.polished_chunks.push(tail_det);
-                    }
-                    local_fallback_notice = Some(crate::domain::summarize_user_error(&error));
+                if notice.is_some() {
+                    local_fallback_notice = notice;
                 }
+            }
+            PipelineOutcome::Failed { error, .. } => {
+                if is_cloud_ep {
+                    return false;
+                }
+                pre.diag_notes
+                    .push(format!("[dictation] pre_polish tail failed: {error}"));
+                let tail_det = crate::domain::deterministic_clean_dictation(&merged_tail_raw);
+                if !tail_det.is_empty() {
+                    pre.polished_chunks.push(tail_det);
+                }
+                local_fallback_notice = Some(crate::domain::summarize_user_error(&error));
             }
         }
     }
@@ -2536,9 +2541,11 @@ async fn try_commit_pre_polished_hold(
     }
 
     state.bus.append_diag(&format!(
-        "[dictation] pre_polish_stitch ok: pre_segs={} total_segs={} total_ms={} llm_ms={}",
+        "[dictation] pre_polish_stitch ok: pre_segs={} total_segs={} adopted={} reclean_chars={} total_ms={} llm_ms={}",
         pre.consumed_seg_count,
         pass2_segments.len(),
+        pre.adopted_in_flight,
+        pre.reclean_chars,
         commit_started.elapsed().as_millis(),
         pre.total_llm_ms,
     ));
@@ -2611,53 +2618,6 @@ async fn try_commit_pre_polished_hold(
     true
 }
 
-fn starts_with_list_item(s: &str) -> bool {
-    let trimmed = s.trim_start();
-    let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digit_len > 0 {
-        let rest = &trimmed[trimmed
-            .char_indices()
-            .nth(digit_len)
-            .map(|(i, _)| i)
-            .unwrap_or(trimmed.len())..];
-        if rest.starts_with(". ") || rest.starts_with("、") {
-            return true;
-        }
-    }
-    trimmed.starts_with("- ") || trimmed.starts_with("* ")
-}
-
-pub(crate) fn stitch_polished_chunks(chunks: &[String], style: PunctuationStyle) -> String {
-    let mut out = String::new();
-    for raw_chunk in chunks {
-        let seg = raw_chunk.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        if out.is_empty() {
-            out.push_str(seg);
-            continue;
-        }
-        let prev_is_list = out.lines().last().is_some_and(starts_with_list_item);
-        let cur_is_list = starts_with_list_item(seg);
-        if prev_is_list || cur_is_list || seg.contains('\n') {
-            out.push('\n');
-        } else if out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
-            && seg.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            out.push(' ');
-        }
-        out.push_str(seg);
-    }
-
-    let deduped = crate::domain::collapse_repetition_loops(&out);
-    match style {
-        PunctuationStyle::CasualNoPeriod => llm::strip_trailing_period(&deduped),
-        PunctuationStyle::RawNoPunct => llm::strip_all_punctuation(&deduped),
-        PunctuationStyle::Smart | PunctuationStyle::CleanOnly => deduped,
-    }
-}
-
 fn join_utterance(committed: &[String], partial: &str) -> String {
     let mut combined = committed.join("");
     if !partial.is_empty() {
@@ -2676,14 +2636,6 @@ fn join_utterance(committed: &[String], partial: &str) -> String {
         combined.push_str(partial);
     }
     combined
-}
-
-fn trailing_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        return text.to_string();
-    }
-    text.chars().skip(count - max_chars).collect()
 }
 
 #[cfg(test)]
