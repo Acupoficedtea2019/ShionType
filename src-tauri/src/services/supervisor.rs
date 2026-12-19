@@ -49,6 +49,7 @@ impl EngineSupervisor {
     pub fn shutdown_all(&self) {
         self.llm_server.stop();
         self.whisper_server.stop();
+        self.invalidate_asr();
     }
 
     pub fn stop_llm_sidecar(&self) {

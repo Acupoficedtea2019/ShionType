@@ -573,8 +573,9 @@ impl MeetingService {
                     format!("正在用 {} 分段整理会议纪要...", endpoint.model),
                 );
 
+            let is_local_endpoint = !endpoint.is_cloud;
             let app_sum = app_clone.clone();
-            let summary_markdown = meeting::generate_meeting_summary_with_fallback(
+            let (summary_markdown, summary_stats) = meeting::generate_meeting_summary_with_stats(
                 &endpoint,
                 &custom_meeting_prompt,
                 &llm_hotwords,
@@ -583,6 +584,15 @@ impl MeetingService {
                 &transcript_record.utterances,
                 |done, total| {
                     let ratio = done as f64 / total.max(1) as f64;
+                    let detail = if is_local_endpoint {
+                        if done == total && total > 1 {
+                            "正在生成顶部会议总览与待办清单...".to_string()
+                        } else {
+                            format!("正在高保真分段整理第 {done}/{total} 段...")
+                        }
+                    } else {
+                        format!("正在汇总第 {done}/{total} 段纪要...")
+                    };
                     app_sum
                         .state::<super::AppState>()
                         .bus
@@ -590,11 +600,23 @@ impl MeetingService {
                             &app_sum,
                             MeetingStatus::Summarizing,
                             82.0 + ratio * 12.0,
-                            format!("正在汇总第 {done}/{total} 段纪要..."),
+                            detail,
                         );
                 },
             )
             .await;
+            app_clone.state::<super::AppState>().bus.append_diag(&format!(
+                "[meeting] summary_done trigger=finish pipeline={} model={} utterances={} raw_chars={} chunks={} fallbacks={} overview_fallback={} out_chars={} elapsed_ms={}",
+                summary_stats.pipeline,
+                endpoint.model,
+                transcript_record.utterances.len(),
+                summary_stats.raw_chars,
+                summary_stats.chunk_count,
+                summary_stats.fallback_chunks,
+                summary_stats.overview_fallback,
+                summary_stats.out_chars,
+                summary_stats.elapsed_ms,
+            ));
 
             app_clone
                 .state::<super::AppState>()
@@ -1030,7 +1052,7 @@ impl MeetingService {
             Ok((ep, rt.config.system_prompts.meeting_minutes.clone(), llm_hw))
         })??;
 
-        rec.summary_markdown = meeting::generate_meeting_summary_with_fallback(
+        let (summary_md, summary_stats) = meeting::generate_meeting_summary_with_stats(
             &endpoint,
             &custom_meeting_prompt,
             &hotwords,
@@ -1040,6 +1062,19 @@ impl MeetingService {
             |_, _| {},
         )
         .await;
+        bus.append_diag(&format!(
+            "[meeting] summary_done trigger=resummarize pipeline={} model={} utterances={} raw_chars={} chunks={} fallbacks={} overview_fallback={} out_chars={} elapsed_ms={}",
+            summary_stats.pipeline,
+            endpoint.model,
+            rec.utterances.len(),
+            summary_stats.raw_chars,
+            summary_stats.chunk_count,
+            summary_stats.fallback_chunks,
+            summary_stats.overview_fallback,
+            summary_stats.out_chars,
+            summary_stats.elapsed_ms,
+        ));
+        rec.summary_markdown = summary_md;
         let transcript_preview = build_meeting_transcript_preview(&rec.utterances);
         if let Ok(ai_title) = llm::generate_meeting_title_via_endpoint(
             &endpoint,

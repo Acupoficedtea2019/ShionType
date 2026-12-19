@@ -776,7 +776,580 @@ pub fn count_distinct_speakers(utterances: &[MeetingUtterance]) -> usize {
         .len()
 }
 
-pub async fn generate_meeting_summary_with_fallback<F>(
+#[derive(Debug, Clone)]
+pub struct MeetingMicroChunk {
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub context_prefix: Option<String>,
+    pub utterances: Vec<MeetingUtterance>,
+    pub raw_transcript: String,
+    pub raw_plain_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalStitchedSection {
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub title: String,
+    pub body: String,
+    pub todos: Vec<String>,
+    pub used_fallback: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MeetingSummaryStats {
+    pub pipeline: &'static str,
+    pub chunk_count: usize,
+    pub fallback_chunks: usize,
+    pub overview_fallback: bool,
+    pub raw_chars: usize,
+    pub out_chars: usize,
+    pub elapsed_ms: u64,
+}
+
+pub fn local_micro_chunk_budget(model_name: &str) -> (usize, f64) {
+    let lower = model_name.trim().to_ascii_lowercase();
+    if llm::is_dictation_polish_specialized_model(model_name)
+        || lower.contains("1.7b")
+        || lower.contains("2b")
+        || lower.contains("0.8b")
+        || lower.contains("1.5b")
+    {
+        (420, 90.0)
+    } else {
+        (650, 120.0)
+    }
+}
+
+fn split_text_by_sentence_budget(text: &str, max_chars: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_chars.max(80);
+    let total_chars = trimmed.chars().count();
+    if total_chars <= cap {
+        return vec![trimmed.to_string()];
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    while start < chars.len() {
+        let hard_end = (start + cap).min(chars.len());
+        if hard_end == chars.len() {
+            let s: String = chars[start..hard_end].iter().collect();
+            let t = s.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
+            break;
+        }
+        let min_break = start + (cap / 3).max(16);
+        let mut split_at = None;
+        for idx in (min_break..hard_end).rev() {
+            if matches!(chars[idx], '。' | '！' | '？' | '.' | '!' | '?' | '\n') {
+                split_at = Some(idx + 1);
+                break;
+            }
+        }
+        if split_at.is_none() {
+            for idx in (min_break..hard_end).rev() {
+                if matches!(chars[idx], '，' | ',' | '；' | ';' | ' ') {
+                    split_at = Some(idx + 1);
+                    break;
+                }
+            }
+        }
+        let end = split_at.unwrap_or(hard_end);
+        let s: String = chars[start..end].iter().collect();
+        let t = s.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
+        }
+        start = end;
+    }
+    parts
+}
+
+fn split_oversized_utterance(u: &MeetingUtterance, max_chars: usize) -> Vec<MeetingUtterance> {
+    let pieces = split_text_by_sentence_budget(&u.text, max_chars);
+    if pieces.len() <= 1 {
+        return vec![u.clone()];
+    }
+    let total_chars = pieces
+        .iter()
+        .map(|p| p.chars().count())
+        .sum::<usize>()
+        .max(1);
+    let dur = (u.end_sec - u.start_sec).max(0.0);
+    let mut consumed = 0usize;
+    pieces
+        .into_iter()
+        .map(|p| {
+            let len = p.chars().count();
+            let s_sec = u.start_sec + dur * (consumed as f64 / total_chars as f64);
+            consumed += len;
+            let e_sec = u.start_sec + dur * (consumed as f64 / total_chars as f64);
+            MeetingUtterance {
+                id: u.id,
+                start_sec: s_sec,
+                end_sec: e_sec.max(s_sec),
+                speaker_id: u.speaker_id.clone(),
+                speaker_label: u.speaker_label.clone(),
+                text: p,
+            }
+        })
+        .collect()
+}
+
+fn chunk_plain_chars(utts: &[MeetingUtterance]) -> usize {
+    utts.iter().map(|u| u.text.trim().chars().count()).sum()
+}
+
+fn trailing_chars_str(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().skip(count - max_chars).collect()
+}
+
+pub fn chunk_meeting_utterances_micro(
+    utterances: &[MeetingUtterance],
+    max_chars: usize,
+    max_duration_sec: f64,
+) -> Vec<MeetingMicroChunk> {
+    let cap = max_chars.max(160);
+    let dur_cap = max_duration_sec.max(15.0);
+    let mut expanded: Vec<MeetingUtterance> = Vec::new();
+    for u in utterances {
+        let t = u.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let cleaned_u = MeetingUtterance {
+            text: t.to_string(),
+            ..u.clone()
+        };
+        expanded.extend(split_oversized_utterance(&cleaned_u, cap));
+    }
+    if expanded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut groups: Vec<Vec<MeetingUtterance>> = Vec::new();
+    let mut cur: Vec<MeetingUtterance> = Vec::new();
+    let mut cur_chars = 0usize;
+    let mut cur_start = 0.0f64;
+
+    for u in expanded {
+        let u_chars = u.text.chars().count();
+        let exceeds_chars = !cur.is_empty() && cur_chars + u_chars > cap;
+        let exceeds_dur =
+            !cur.is_empty() && cur_chars >= 120 && (u.end_sec - cur_start) > dur_cap;
+        if exceeds_chars || exceeds_dur {
+            groups.push(cur);
+            cur = Vec::new();
+            cur_chars = 0;
+        }
+        if cur.is_empty() {
+            cur_start = u.start_sec;
+        }
+        cur_chars += u_chars;
+        cur.push(u);
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+
+    // Merge tiny trailing orphan chunk if it fits reasonably into the previous chunk.
+    if groups.len() >= 2 {
+        let last_chars = chunk_plain_chars(groups.last().unwrap());
+        let prev_chars = chunk_plain_chars(&groups[groups.len() - 2]);
+        if last_chars < 100 && prev_chars + last_chars <= cap + 160 {
+            let tail = groups.pop().unwrap();
+            groups.last_mut().unwrap().extend(tail);
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len());
+    let mut prev_tail: Option<String> = None;
+    for (idx, utts) in groups.into_iter().enumerate() {
+        let start_sec = utts.first().map(|u| u.start_sec).unwrap_or(0.0);
+        let end_sec = utts.last().map(|u| u.end_sec).unwrap_or(start_sec);
+        let raw_transcript = utts
+            .iter()
+            .map(|u| {
+                format!(
+                    "[{}] [{}] {}",
+                    format_timestamp_sec(u.start_sec),
+                    u.speaker_label,
+                    u.text.trim()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let raw_plain_text = utts
+            .iter()
+            .map(|u| u.text.trim())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let next_tail = utts.last().map(|u| {
+            format!("[{}] {}", u.speaker_label, trailing_chars_str(&u.text, 90))
+        });
+        out.push(MeetingMicroChunk {
+            index: idx + 1,
+            start_sec,
+            end_sec,
+            context_prefix: prev_tail.take(),
+            utterances: utts,
+            raw_transcript,
+            raw_plain_text,
+        });
+        prev_tail = next_tail;
+    }
+    out
+}
+
+pub fn group_utterances_by_speaker(utterances: &[MeetingUtterance]) -> Vec<(String, String)> {
+    let mut grouped: Vec<(String, String)> = Vec::new();
+    for u in utterances {
+        let text = u.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if let Some((last_label, last_text)) = grouped.last_mut() {
+            if *last_label == u.speaker_label {
+                if !last_text.ends_with(['。', '！', '？', '.', '!', '?', '，', ',']) {
+                    last_text.push('，');
+                }
+                last_text.push_str(text);
+                continue;
+            }
+        }
+        grouped.push((u.speaker_label.clone(), text.to_string()));
+    }
+    grouped
+}
+
+fn render_deterministic_cleaned_chunk_body(utterances: &[MeetingUtterance]) -> String {
+    let grouped = group_utterances_by_speaker(utterances);
+    grouped
+        .into_iter()
+        .filter_map(|(speaker, text)| {
+            let cleaned = crate::domain::deterministic_clean_dictation(&text);
+            let t = cleaned.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(format!("- **[{speaker}]** {t}"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn strip_speaker_and_bullet_prefix(line: &str) -> &str {
+    let mut s = line
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '·' | ' ' | '\t'))
+        .trim();
+    if let Some(rest) = s.strip_prefix("**[") {
+        if let Some(end) = rest.find("]**") {
+            s = rest[end + 3..].trim();
+        }
+    } else if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            s = rest[end + 1..].trim();
+        }
+    }
+    s.trim_start_matches(['：', ':', ' ']).trim()
+}
+
+fn derive_fallback_chunk_title(body: &str, chunk_index: usize) -> String {
+    let first_line = body
+        .lines()
+        .map(strip_speaker_and_bullet_prefix)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if first_line.is_empty() {
+        return format!("第 {chunk_index} 时段讨论");
+    }
+    let clause = first_line
+        .split(['。', '！', '？', '；', ';', '\n'])
+        .next()
+        .unwrap_or(first_line)
+        .trim();
+    let trimmed = clause
+        .trim_matches(|c: char| matches!(c, '，' | ',' | '。' | '.' | '"' | '\'' | '“' | '”'))
+        .trim();
+    if trimmed.is_empty() {
+        return format!("第 {chunk_index} 时段讨论");
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 16 {
+        trimmed.to_string()
+    } else {
+        chars.into_iter().take(16).collect::<String>().trim().to_string()
+    }
+}
+
+pub fn validate_local_chunk_fidelity(raw_plain_text: &str, body: &str) -> bool {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let collapsed = crate::domain::collapse_repetition_loops(trimmed);
+    let orig_len = trimmed.chars().count().max(1);
+    let collapsed_len = collapsed.chars().count();
+    if orig_len >= 40 && collapsed_len * 100 < orig_len * 65 {
+        return false;
+    }
+
+    let body_no_tags = trimmed
+        .lines()
+        .map(strip_speaker_and_bullet_prefix)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let raw_units = crate::domain::count_content_units(raw_plain_text);
+    let out_units = crate::domain::count_content_units(&body_no_tags);
+    if out_units == 0 {
+        return false;
+    }
+    if raw_units >= 40 && out_units * 100 < raw_units * 42 {
+        return false;
+    }
+    if (15..40).contains(&raw_units) && out_units < 8 {
+        return false;
+    }
+    true
+}
+
+fn normalize_todo_for_dedup(item: &str) -> String {
+    crate::domain::strip_all_punctuation(item)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+pub fn clean_and_dedup_todos(sections: &[LocalStitchedSection]) -> Vec<String> {
+    let mut accepted: Vec<String> = Vec::new();
+    let mut norm_keys: Vec<String> = Vec::new();
+
+    for sec in sections {
+        let mut per_sec = 0usize;
+        for raw in &sec.todos {
+            if per_sec >= 4 || accepted.len() >= 30 {
+                break;
+            }
+            let mut item = raw.trim();
+            for prefix in ["- [ ]", "- [x]", "- [X]", "* [ ]", "[ ]"] {
+                if let Some(rest) = item.strip_prefix(prefix) {
+                    item = rest.trim();
+                    break;
+                }
+            }
+            item = item
+                .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | '·' | ' ' | '\t'))
+                .trim();
+            let bytes = item.as_bytes();
+            let mut digit_end = 0;
+            while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+                digit_end += 1;
+            }
+            if digit_end > 0 {
+                let rest = &item[digit_end..];
+                if let Some(after) = rest
+                    .strip_prefix('.')
+                    .or_else(|| rest.strip_prefix('、'))
+                    .or_else(|| rest.strip_prefix(')'))
+                    .or_else(|| rest.strip_prefix('）'))
+                {
+                    item = after.trim();
+                }
+            }
+            let lower = item
+                .trim_matches(|c: char| matches!(c, '。' | '.' | '！' | '!' | '，' | ','))
+                .trim()
+                .to_ascii_lowercase();
+            if lower.chars().count() < 3
+                || matches!(
+                    lower.as_str(),
+                    "无" | "暂无" | "没有" | "无明确待办" | "暂无明确待办" | "无待办" | "暂无待办" | "none" | "n/a"
+                )
+            {
+                continue;
+            }
+
+            let key = normalize_todo_for_dedup(item);
+            if key.is_empty() {
+                continue;
+            }
+            let is_dup = norm_keys.iter().any(|existing| {
+                if existing == &key {
+                    return true;
+                }
+                let a = existing.chars().count();
+                let b = key.chars().count();
+                let (min_len, max_len) = (a.min(b), a.max(b));
+                if min_len >= 6 && max_len * 100 <= min_len * 120 {
+                    return existing.contains(&key) || key.contains(existing);
+                }
+                false
+            });
+            if is_dup {
+                continue;
+            }
+            norm_keys.push(key);
+            accepted.push(item.to_string());
+            per_sec += 1;
+        }
+    }
+    accepted
+}
+
+pub fn build_local_overview_digest(
+    sections: &[LocalStitchedSection],
+    max_total_chars: usize,
+) -> String {
+    if sections.is_empty() {
+        return String::new();
+    }
+    let per_excerpt = (max_total_chars / sections.len().max(1)).clamp(24, 110);
+    sections
+        .iter()
+        .map(|sec| {
+            let plain_body = sec
+                .body
+                .lines()
+                .map(strip_speaker_and_bullet_prefix)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let excerpt: String = plain_body.chars().take(per_excerpt).collect();
+            format!(
+                "[{} - {}] {}：{}",
+                format_timestamp_sec(sec.start_sec),
+                format_timestamp_sec(sec.end_sec),
+                sec.title,
+                excerpt.trim()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn build_deterministic_overview(sections: &[LocalStitchedSection]) -> String {
+    if sections.is_empty() {
+        return "- 暂无有效发言。".to_string();
+    }
+    let n = sections.len();
+    let indices: Vec<usize> = if n <= 10 {
+        (0..n).collect()
+    } else {
+        (0..10)
+            .map(|i| (i * (n - 1)) / 9)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    indices
+        .into_iter()
+        .map(|idx| {
+            let sec = &sections[idx];
+            format!(
+                "- [{} - {}] {}",
+                format_timestamp_sec(sec.start_sec),
+                format_timestamp_sec(sec.end_sec),
+                sec.title
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn assemble_local_high_fidelity_minutes(
+    overview_bullets: &str,
+    deduped_todos: &[String],
+    sections: &[LocalStitchedSection],
+) -> String {
+    let mut out = String::new();
+    out.push_str("## 会议概览\n");
+    let ov = overview_bullets.trim();
+    if ov.is_empty() {
+        out.push_str("- 暂无有效概览。");
+    } else {
+        out.push_str(ov);
+    }
+
+    out.push_str("\n\n## 决议与待办事项\n");
+    if deduped_todos.is_empty() {
+        out.push_str("- 暂无明确待办");
+    } else {
+        for todo in deduped_todos {
+            out.push_str(&format!("- [ ] {todo}\n"));
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
+    }
+
+    out.push_str("\n\n## 分时段详版整理\n");
+    for sec in sections {
+        out.push_str(&format!(
+            "\n### {}. [{} - {}] {}\n{}\n",
+            sec.index,
+            format_timestamp_sec(sec.start_sec),
+            format_timestamp_sec(sec.end_sec),
+            sec.title,
+            sec.body.trim()
+        ));
+    }
+    out.trim().to_string()
+}
+
+async fn rescue_speaker_blocks_body(
+    endpoint: &llm::LlmEndpoint,
+    hotwords: &[String],
+    prev_context: Option<&str>,
+    utterances: &[MeetingUtterance],
+) -> String {
+    let grouped = group_utterances_by_speaker(utterances);
+    let mut lines = Vec::with_capacity(grouped.len());
+    let mut rolling_prev = prev_context.map(ToString::to_string);
+    for (speaker, raw_text) in grouped {
+        let polished = match llm::polish_meeting_speaker_block_via_endpoint(
+            endpoint,
+            hotwords,
+            rolling_prev.as_deref(),
+            &raw_text,
+        )
+        .await
+        {
+            Ok((text, _)) if !text.trim().is_empty() => text.trim().to_string(),
+            _ => crate::domain::deterministic_clean_dictation(&raw_text)
+                .trim()
+                .to_string(),
+        };
+        if !polished.is_empty() {
+            let tail = trailing_chars_str(&polished, 60);
+            rolling_prev = Some(format!("[{speaker}] {tail}"));
+            lines.push(format!("- **[{speaker}]** {polished}"));
+        }
+    }
+    if lines.is_empty() {
+        render_deterministic_cleaned_chunk_body(utterances)
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub async fn generate_meeting_summary_with_stats<F>(
     endpoint: &llm::LlmEndpoint,
     custom_meeting_prompt: &str,
     hotwords: &[String],
@@ -784,92 +1357,381 @@ pub async fn generate_meeting_summary_with_fallback<F>(
     mode: MeetingMode,
     utterances: &[MeetingUtterance],
     mut on_chunk_progress: F,
-) -> String
+) -> (String, MeetingSummaryStats)
 where
     F: FnMut(usize, usize),
 {
+    let started = Instant::now();
+    let raw_chars: usize = utterances
+        .iter()
+        .map(|u| u.text.trim().chars().count())
+        .sum();
     if utterances.is_empty() {
-        return "## 会议概览\n未检测到有效语音片段。\n\n## 核心议题与各方观点\n暂无有效发言。\n\n## 决议与待办事项\n暂无明确待办。".to_string();
+        let empty = "## 会议概览\n未检测到有效语音片段。\n\n## 核心议题与各方观点\n暂无有效发言。\n\n## 决议与待办事项\n暂无明确待办。".to_string();
+        let stats = MeetingSummaryStats {
+            pipeline: if endpoint.is_cloud {
+                "cloud_standard"
+            } else {
+                "local_empty"
+            },
+            out_chars: empty.chars().count(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            ..Default::default()
+        };
+        return (empty, stats);
     }
 
     let mode_label = match mode {
         MeetingMode::OfflineMic => "线下会议室（单麦声纹分离）",
         MeetingMode::OnlineDual => "线上会议（双轨内录 + 声纹分离）",
     };
-    let chunks = chunk_meeting_utterances(utterances, 2400);
-    if chunks.len() <= 1 {
-        on_chunk_progress(1, 1);
-        let single_text = chunks.into_iter().next().unwrap_or_default();
-        return match llm::synthesize_meeting_minutes_via_endpoint(
-            endpoint,
-            hotwords,
-            title,
-            mode_label,
-            &single_text,
-            true,
-            custom_meeting_prompt,
-        )
-        .await
-        {
-            Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
-            Ok(_) => "大模型返回空纪要，请查看下方完整逐字稿或点击「重新生成纪要」。".to_string(),
-            Err(e) => {
-                let short_err = crate::domain::summarize_user_error(&e);
-                format!(
-                    "> {short_err}，已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+
+    if endpoint.is_cloud {
+        let chunks = chunk_meeting_utterances(utterances, 2400);
+        let chunk_count = chunks.len().max(1);
+        let md = if chunks.len() <= 1 {
+            on_chunk_progress(1, 1);
+            let single_text = chunks.into_iter().next().unwrap_or_default();
+            match llm::synthesize_meeting_minutes_via_endpoint(
+                endpoint,
+                hotwords,
+                title,
+                mode_label,
+                &single_text,
+                true,
+                custom_meeting_prompt,
+            )
+            .await
+            {
+                Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
+                Ok(_) => "大模型返回空纪要，请查看下方完整逐字稿或点击「重新生成纪要」。".to_string(),
+                Err(e) => {
+                    let short_err = crate::domain::summarize_user_error(&e);
+                    format!(
+                        "> {short_err}，已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                    )
+                }
+            }
+        } else {
+            let mut partials = Vec::with_capacity(chunks.len());
+            let total = chunks.len();
+            let mut early_err: Option<String> = None;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                on_chunk_progress(idx + 1, total);
+                match llm::summarize_meeting_chunk_via_endpoint(
+                    endpoint,
+                    hotwords,
+                    idx + 1,
+                    total,
+                    chunk,
+                    custom_meeting_prompt,
                 )
+                .await
+                {
+                    Ok(part) if !part.trim().is_empty() => {
+                        partials.push(format!("### 第 {} 段要点\n{}", idx + 1, part.trim()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let short_err = crate::domain::summarize_user_error(&e);
+                        early_err = Some(format!(
+                            "> 分块提炼失败（{short_err}），已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(msg) = early_err {
+                msg
+            } else {
+                let combined_partials = partials.join("\n\n");
+                match llm::synthesize_meeting_minutes_via_endpoint(
+                    endpoint,
+                    hotwords,
+                    title,
+                    mode_label,
+                    &combined_partials,
+                    false,
+                    custom_meeting_prompt,
+                )
+                .await
+                {
+                    Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
+                    Ok(_) => combined_partials,
+                    Err(e) => {
+                        let short_err = crate::domain::summarize_user_error(&e);
+                        format!(
+                            "> 分段要点已生成，但最终汇总失败（{short_err}）。\n\n{combined_partials}"
+                        )
+                    }
+                }
             }
         };
+        let stats = MeetingSummaryStats {
+            pipeline: "cloud_standard",
+            chunk_count,
+            fallback_chunks: 0,
+            overview_fallback: false,
+            raw_chars,
+            out_chars: md.chars().count(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+        return (md, stats);
     }
 
-    let mut partials = Vec::with_capacity(chunks.len());
-    let total = chunks.len();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        on_chunk_progress(idx + 1, total);
-        match llm::summarize_meeting_chunk_via_endpoint(
-            endpoint,
-            hotwords,
-            idx + 1,
-            total,
-            chunk,
-            custom_meeting_prompt,
-        )
-        .await
-        {
-            Ok(part) if !part.trim().is_empty() => {
-                partials.push(format!("### 第 {} 段要点\n{}", idx + 1, part.trim()));
+    // Local model path (1.7B / 2B / 4B / 9B / any local GGUF):
+    // Micro-chunk high-fidelity polishing + lossless chronological stitching + lightweight top overview.
+    let (max_chars, max_duration_sec) = local_micro_chunk_budget(&endpoint.model);
+    let micro_chunks = chunk_meeting_utterances_micro(utterances, max_chars, max_duration_sec);
+    let total_chunks = micro_chunks.len();
+    let total_steps = total_chunks + 1;
+    let use_specialized = llm::is_dictation_polish_specialized_model(&endpoint.model);
+    let pipeline = if use_specialized {
+        "local_micro_stitch_specialized"
+    } else {
+        "local_micro_stitch_general"
+    };
+
+    let mut sections: Vec<LocalStitchedSection> = Vec::with_capacity(total_chunks);
+    let mut fallback_chunks = 0usize;
+
+    for (idx, chunk) in micro_chunks.iter().enumerate() {
+        on_chunk_progress(idx + 1, total_steps);
+        let time_range = format!(
+            "{} - {}",
+            format_timestamp_sec(chunk.start_sec),
+            format_timestamp_sec(chunk.end_sec)
+        );
+
+        let sec = if use_specialized {
+            let grouped = group_utterances_by_speaker(&chunk.utterances);
+            let mut body_lines = Vec::with_capacity(grouped.len());
+            let mut rolling_prev = chunk.context_prefix.clone();
+            let mut chunk_used_fallback = false;
+            let mut produced_any_block = false;
+            for (speaker, raw_text) in grouped {
+                match llm::polish_meeting_speaker_block_via_endpoint(
+                    endpoint,
+                    hotwords,
+                    rolling_prev.as_deref(),
+                    &raw_text,
+                )
+                .await
+                {
+                    Ok((polished, fb)) => {
+                        produced_any_block = true;
+                        chunk_used_fallback |= fb;
+                        let line_text = if polished.trim().is_empty() {
+                            chunk_used_fallback = true;
+                            crate::domain::deterministic_clean_dictation(&raw_text)
+                        } else {
+                            polished
+                        };
+                        let trimmed_text = line_text.trim();
+                        if !trimmed_text.is_empty() {
+                            rolling_prev = Some(format!(
+                                "[{speaker}] {}",
+                                trailing_chars_str(trimmed_text, 60)
+                            ));
+                            body_lines.push(format!("- **[{speaker}]** {trimmed_text}"));
+                        }
+                    }
+                    Err(e) => {
+                        if idx == 0 && !produced_any_block {
+                            let short_err = crate::domain::summarize_user_error(&e);
+                            let msg = format!(
+                                "> {short_err}，已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                            );
+                            let stats = MeetingSummaryStats {
+                                pipeline,
+                                chunk_count: total_chunks,
+                                fallback_chunks,
+                                overview_fallback: true,
+                                raw_chars,
+                                out_chars: msg.chars().count(),
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            };
+                            return (msg, stats);
+                        }
+                        chunk_used_fallback = true;
+                        let safe = crate::domain::deterministic_clean_dictation(&raw_text);
+                        let trimmed_safe = safe.trim();
+                        if !trimmed_safe.is_empty() {
+                            body_lines.push(format!("- **[{speaker}]** {trimmed_safe}"));
+                        }
+                    }
+                }
             }
-            Ok(_) => {}
-            Err(e) => {
-                let short_err = crate::domain::summarize_user_error(&e);
-                return format!(
-                    "> 分块提炼失败（{short_err}），已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
-                );
+            let body = if body_lines.is_empty() {
+                render_deterministic_cleaned_chunk_body(&chunk.utterances)
+            } else {
+                body_lines.join("\n")
+            };
+            let meta = llm::extract_local_chunk_metadata_via_endpoint(endpoint, &body)
+                .await
+                .ok();
+            let title_text = meta
+                .as_ref()
+                .and_then(|m| m.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| derive_fallback_chunk_title(&body, chunk.index));
+            let todos = meta.map(|m| m.todos).unwrap_or_default();
+            LocalStitchedSection {
+                index: chunk.index,
+                start_sec: chunk.start_sec,
+                end_sec: chunk.end_sec,
+                title: title_text,
+                body,
+                todos,
+                used_fallback: chunk_used_fallback,
             }
+        } else {
+            match llm::polish_local_meeting_micro_chunk_via_endpoint(
+                endpoint,
+                hotwords,
+                chunk.index,
+                total_chunks,
+                &time_range,
+                chunk.context_prefix.as_deref(),
+                &chunk.raw_transcript,
+                custom_meeting_prompt,
+            )
+            .await
+            {
+                Ok(res) if validate_local_chunk_fidelity(&chunk.raw_plain_text, &res.body) => {
+                    let sec_title = if res.title.trim().is_empty() {
+                        derive_fallback_chunk_title(&res.body, chunk.index)
+                    } else {
+                        res.title
+                    };
+                    LocalStitchedSection {
+                        index: chunk.index,
+                        start_sec: chunk.start_sec,
+                        end_sec: chunk.end_sec,
+                        title: sec_title,
+                        body: res.body,
+                        todos: res.todos,
+                        used_fallback: false,
+                    }
+                }
+                Ok(res) => {
+                    let rescued_body = rescue_speaker_blocks_body(
+                        endpoint,
+                        hotwords,
+                        chunk.context_prefix.as_deref(),
+                        &chunk.utterances,
+                    )
+                    .await;
+                    let sec_title = if res.title.trim().is_empty() {
+                        derive_fallback_chunk_title(&rescued_body, chunk.index)
+                    } else {
+                        res.title
+                    };
+                    LocalStitchedSection {
+                        index: chunk.index,
+                        start_sec: chunk.start_sec,
+                        end_sec: chunk.end_sec,
+                        title: sec_title,
+                        body: rescued_body,
+                        todos: res.todos,
+                        used_fallback: true,
+                    }
+                }
+                Err(e) => {
+                    if idx == 0 {
+                        let short_err = crate::domain::summarize_user_error(&e);
+                        let msg = format!(
+                            "> {short_err}，已完整保留带声纹逐字稿；模型就绪后可点击「重新生成纪要」。"
+                        );
+                        let stats = MeetingSummaryStats {
+                            pipeline,
+                            chunk_count: total_chunks,
+                            fallback_chunks,
+                            overview_fallback: true,
+                            raw_chars,
+                            out_chars: msg.chars().count(),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        };
+                        return (msg, stats);
+                    }
+                    let rescued_body = rescue_speaker_blocks_body(
+                        endpoint,
+                        hotwords,
+                        chunk.context_prefix.as_deref(),
+                        &chunk.utterances,
+                    )
+                    .await;
+                    LocalStitchedSection {
+                        index: chunk.index,
+                        start_sec: chunk.start_sec,
+                        end_sec: chunk.end_sec,
+                        title: derive_fallback_chunk_title(&rescued_body, chunk.index),
+                        body: rescued_body,
+                        todos: Vec::new(),
+                        used_fallback: true,
+                    }
+                }
+            }
+        };
+
+        if sec.used_fallback {
+            fallback_chunks += 1;
         }
+        sections.push(sec);
     }
 
-    let combined_partials = partials.join("\n\n");
-    match llm::synthesize_meeting_minutes_via_endpoint(
+    on_chunk_progress(total_steps, total_steps);
+    let deduped_todos = clean_and_dedup_todos(&sections);
+    let digest = build_local_overview_digest(&sections, 1200);
+    let (overview_bullets, overview_fallback) = match llm::synthesize_local_meeting_overview_via_endpoint(
         endpoint,
-        hotwords,
         title,
         mode_label,
-        &combined_partials,
-        false,
+        &digest,
         custom_meeting_prompt,
     )
     .await
     {
-        Ok(md) if !md.trim().is_empty() => md.trim().to_string(),
-        Ok(_) => combined_partials,
-        Err(e) => {
-            let short_err = crate::domain::summarize_user_error(&e);
-            format!(
-                "> 分段要点已生成，但最终汇总失败（{short_err}）。\n\n{combined_partials}"
-            )
-        }
-    }
+        Ok(Some(bullets)) => (bullets, false),
+        _ => (build_deterministic_overview(&sections), true),
+    };
+    let markdown = assemble_local_high_fidelity_minutes(&overview_bullets, &deduped_todos, &sections);
+    let stats = MeetingSummaryStats {
+        pipeline,
+        chunk_count: total_chunks,
+        fallback_chunks,
+        overview_fallback,
+        raw_chars,
+        out_chars: markdown.chars().count(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    };
+    (markdown, stats)
+}
+
+#[allow(dead_code)]
+pub async fn generate_meeting_summary_with_fallback<F>(
+    endpoint: &llm::LlmEndpoint,
+    custom_meeting_prompt: &str,
+    hotwords: &[String],
+    title: &str,
+    mode: MeetingMode,
+    utterances: &[MeetingUtterance],
+    on_chunk_progress: F,
+) -> String
+where
+    F: FnMut(usize, usize),
+{
+    generate_meeting_summary_with_stats(
+        endpoint,
+        custom_meeting_prompt,
+        hotwords,
+        title,
+        mode,
+        utterances,
+        on_chunk_progress,
+    )
+    .await
+    .0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1773,5 +2635,368 @@ mod tests {
         assert_eq!(loaded_draft.duration_sec, 120);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_synthetic_five_min_meeting() -> Vec<MeetingUtterance> {
+        let topics = [
+            ("me", "我", "嗯今天我们复盘一下这个本地语音输入法的性能优化进展，目前延迟已经从 3.2 秒压到了 0.4 秒左右，主要靠边说边整理和 KV 缓存复用。"),
+            ("remote_0", "参会人 1", "对，而且那个长会议总结以前只有一两段，用户反馈丢了非常多细节，所以我们决定改成分时段高保真整理再无损拼合。"),
+            ("me", "我", "具体来说第一点是切成 400 到 650 字的小段，第二点是每段保留上一段结尾的语境，第三点是给每段加防删减字数守护栏。"),
+            ("remote_0", "参会人 1", "关于数字转换和口水词清理，这个 1.7B 的听写微调模型在短段上其实特别稳，我们不用替换它，只要扬长避短就行。"),
+            ("me", "我", "同意，不过 4B 和 9B 这些本地通用模型也要统一走微块高保真管线，避免中间失忆把关键结论漏掉。"),
+            ("remote_0", "参会人 1", "另外云端模型像 DeepSeek 上下文足够长，切换到云端模型的时候保持原有云端纪要链路不变就可以了。"),
+            ("me", "我", "待办方面，我负责今天完成后端管道重构并补充单元测试，参会人 1 下周二前用真实的 5 分钟和 30 分钟会议录音做回归验证。"),
+            ("remote_0", "参会人 1", "好，那压测门槛我们定为信息保留率不低于 42%，并且顶部概览必须覆盖前中后三个阶段，不能只总结最后一段。"),
+            ("me", "我", "还有一个细节，遇到重复循环或者模型异常输出时，自动回退到确定性清洗稿，这样用户至少不会丢任何一句话。"),
+            ("remote_0", "参会人 1", "行，那今天先按这个方案落地，周五下午 3 点我们再对一遍打包和用户体验数据，有问题随时在群里同步。"),
+            ("me", "我", "补充一下成本和显存限制，macOS Metal 环境默认上下文控制在 4096，Windows CUDA 保持 8192，完全够微块管线高速运行。"),
+            ("remote_0", "参会人 1", "没问题，另外会议日志里只记录耗时、分段数、回退次数和字符数，严禁写入用户的会议原文内容，确保隐私安全。"),
+        ];
+        let mut out = Vec::new();
+        let mut id = 1usize;
+        let mut t = 0.0f64;
+        for round in 0..2 {
+            for (spk_id, spk_label, text) in &topics {
+                let extra = if round == 1 {
+                    "补充核对第二轮细节确认无遗漏，相关指标均以最终实测日志为准。"
+                } else {
+                    ""
+                };
+                out.push(MeetingUtterance {
+                    id,
+                    start_sec: t,
+                    end_sec: t + 12.0,
+                    speaker_id: (*spk_id).to_string(),
+                    speaker_label: (*spk_label).to_string(),
+                    text: format!("{text}{extra}"),
+                });
+                id += 1;
+                t += 12.5;
+            }
+        }
+        out
+    }
+
+    async fn spawn_mock_openai_server<F>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String) -> String + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::with_capacity(4096);
+                    let mut tmp = [0u8; 2048];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let content_length: usize = header_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = &buf[header_end..buf.len().min(header_end + content_length)];
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(body).unwrap_or_default();
+                    let sys = parsed["messages"][0]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let usr = parsed["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let reply_content = handler(sys, usr);
+                    let resp_json = serde_json::json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": reply_content }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[test]
+    fn micro_chunker_fidelity_guard_todos_and_digest_behave_accurately() {
+        let utts = make_synthetic_five_min_meeting();
+        let small_chunks = chunk_meeting_utterances_micro(&utts, 420, 90.0);
+        let mid_chunks = chunk_meeting_utterances_micro(&utts, 650, 120.0);
+        assert!(small_chunks.len() >= 4, "expected >=4 chunks at 420 chars, got {}", small_chunks.len());
+        assert!(mid_chunks.len() >= 3, "expected >=3 chunks at 650 chars, got {}", mid_chunks.len());
+        assert!(small_chunks[0].context_prefix.is_none());
+        let prev = small_chunks[1].context_prefix.as_deref().unwrap();
+        assert!(prev.chars().count() <= 110);
+
+        // Oversized single utterance split with interpolated timestamps.
+        let giant = vec![MeetingUtterance {
+            id: 1,
+            start_sec: 10.0,
+            end_sec: 110.0,
+            speaker_id: "me".into(),
+            speaker_label: "我".into(),
+            text: "这一段讨论性能优化和缓存命中率提升的具体数据指标。".repeat(28),
+        }];
+        let giant_chunks = chunk_meeting_utterances_micro(&giant, 420, 90.0);
+        assert!(giant_chunks.len() >= 2);
+        assert!(giant_chunks[1].start_sec > giant_chunks[0].start_sec);
+
+        // Fidelity guard rejects over-compressed summary even with speaker tags, rejects repetition loops, accepts faithful cleanup.
+        let raw = "今天我们讨论了本地模型性能优化进展，目前延迟已经从3.2秒降到了0.4秒左右，而且长会议总结需要改成分时段高保真整理避免漏掉关键数字、结论和待办事项，另外4B和9B模型也要走相同管线确保一致体验。";
+        let collapsed = "- **[我]** 讨论了性能优化。";
+        assert!(!validate_local_chunk_fidelity(raw, collapsed));
+        let loop_body = "- **[我]** 今天讨论性能优化今天讨论性能优化今天讨论性能优化今天讨论性能优化今天讨论性能优化今天讨论性能优化。";
+        assert!(!validate_local_chunk_fidelity(raw, loop_body));
+        let faithful = "- **[我]** 今天讨论本地模型性能优化，延迟从 3.2 秒降到 0.4 秒；长会议总结改成分时段高保真整理以保留数字、结论与待办，4B 和 9B 模型统一走该管线。";
+        assert!(validate_local_chunk_fidelity(raw, faithful));
+
+        // Todo deduplication filters placeholders and near-duplicates.
+        let sec = |idx, todos: Vec<&str>| LocalStitchedSection {
+            index: idx,
+            start_sec: (idx * 60) as f64,
+            end_sec: ((idx + 1) * 60) as f64,
+            title: format!("议题 {idx}"),
+            body: format!("讨论核心技术方案与验证细节 {idx}"),
+            todos: todos.into_iter().map(String::from).collect(),
+            used_fallback: false,
+        };
+        let deduped = clean_and_dedup_todos(&[
+            sec(1, vec!["- [ ] 下周二完成压测验证", "暂无明确待办", "无"]),
+            sec(2, vec!["1. 下周二完成压测验证。", "周五前补齐单元测试"]),
+        ]);
+        assert_eq!(deduped, vec!["下周二完成压测验证", "周五前补齐单元测试"]);
+
+        // Balanced overview digest includes start, middle, and end within 1200 chars across 20 chunks.
+        let many: Vec<LocalStitchedSection> = (1..=20).map(|i| sec(i, vec![])).collect();
+        let digest = build_local_overview_digest(&many, 1200);
+        assert!(digest.contains("议题 1："));
+        assert!(digest.contains("议题 10："));
+        assert!(digest.contains("议题 20："));
+        assert!(digest.chars().count() <= 1300);
+    }
+
+    #[tokio::test]
+    async fn local_specialized_dictation_model_uses_micro_stitch_pipeline() {
+        let (base_url, server) = spawn_mock_openai_server(|sys, usr| {
+            if sys == llm::DEFAULT_LOCAL_MEETING_METADATA_PROMPT {
+                return "主题：分段整理与性能复盘\n待办：下周二完成压测验证；周五下午 3 点核对日志".to_string();
+            }
+            if sys == llm::DEFAULT_LOCAL_MEETING_OVERVIEW_PROMPT {
+                return "- 复盘本地输入法延迟从 3.2 秒压至 0.4 秒。\n- 明确本地模型统一改用分时段高保真整理管线。\n- 安排下周二压测与周五下午 3 点复核。".to_string();
+            }
+            if sys.contains("最小改动的语音听写清理器") {
+                if let Some(after) = usr.split("<input>").nth(1) {
+                    let inner = after.split("</input>").next().unwrap_or("").trim();
+                    return inner.replace('嗯', "").replace("那个", "");
+                }
+            }
+            "未预期请求".to_string()
+        })
+        .await;
+
+        let endpoint = llm::LlmEndpoint {
+            is_cloud: false,
+            provider_label: "本地引擎".into(),
+            api_format: crate::domain::CloudApiFormat::Openai,
+            base_url,
+            model: "Qwen3-1.7B-Dictation-Polish".into(),
+            api_key: None,
+            fallback_local: None,
+        };
+        let utts = make_synthetic_five_min_meeting();
+        let (md, stats) = generate_meeting_summary_with_stats(
+            &endpoint,
+            "",
+            &[],
+            "5 分钟复盘",
+            MeetingMode::OnlineDual,
+            &utts,
+            |_, _| {},
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(stats.pipeline, "local_micro_stitch_specialized");
+        assert!(stats.chunk_count >= 4);
+        assert!(!stats.overview_fallback);
+        assert!(md.contains("## 会议概览"));
+        assert!(md.contains("## 决议与待办事项"));
+        assert!(md.contains("## 分时段详版整理"));
+        assert!(md.contains("- [ ] 下周二完成压测验证"));
+        assert!(stats.out_chars * 100 >= stats.raw_chars * 80);
+    }
+
+    #[tokio::test]
+    async fn local_general_4b_model_catches_collapsed_chunk_and_rescues_details() {
+        let (base_url, server) = spawn_mock_openai_server(|sys, usr| {
+            if sys == llm::DEFAULT_LOCAL_MEETING_OVERVIEW_PROMPT {
+                return "- 覆盖前中后各段讨论。\n- 保留第 2 段完整细节。".to_string();
+            }
+            if sys.contains("本地会议分时段高保真整理助手") {
+                if usr.contains("第 2/") {
+                    return "主题：第二段要点\n整理内容：\n- [我] 讨论了方案。\n待办：\n- [ ] 完成压测".to_string();
+                }
+                let body = usr
+                    .split("<transcript>")
+                    .nth(1)
+                    .and_then(|s| s.split("</transcript>").next())
+                    .unwrap_or("")
+                    .lines()
+                    .map(|l| format!("- {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return format!("主题：高保真时段记录\n整理内容：\n{body}\n待办：\n- [ ] 无");
+            }
+            if let Some(after) = usr.split("<input>").nth(1) {
+                return after.split("</input>").next().unwrap_or("").trim().to_string();
+            }
+            "ok".to_string()
+        })
+        .await;
+
+        let endpoint = llm::LlmEndpoint {
+            is_cloud: false,
+            provider_label: "本地引擎".into(),
+            api_format: crate::domain::CloudApiFormat::Openai,
+            base_url,
+            model: "Qwen3.5-4B".into(),
+            api_key: None,
+            fallback_local: None,
+        };
+        let utts = make_synthetic_five_min_meeting();
+        let (md, stats) = generate_meeting_summary_with_stats(
+            &endpoint,
+            "",
+            &[],
+            "4B 测试会",
+            MeetingMode::OfflineMic,
+            &utts,
+            |_, _| {},
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(stats.pipeline, "local_micro_stitch_general");
+        assert!(stats.chunk_count >= 3);
+        assert_eq!(stats.fallback_chunks, 1);
+        assert!(!stats.overview_fallback);
+        assert!(md.contains("完成压测"));
+        assert!(md.contains("DeepSeek"));
+        assert!(stats.out_chars * 100 >= stats.raw_chars * 75);
+    }
+
+    #[tokio::test]
+    async fn cloud_endpoint_keeps_existing_standard_pipeline_untouched() {
+        let (base_url, server) = spawn_mock_openai_server(|sys, _usr| {
+            if sys == llm::DEFAULT_MEETING_MINUTES_PROMPT {
+                return "## 会议概览\n云端单次合成结果。\n\n## 核心议题与各方观点\n保留云端流程。\n\n## 决议与待办事项\n- [ ] 暂无明确待办".to_string();
+            }
+            "unexpected".to_string()
+        })
+        .await;
+
+        let endpoint = llm::LlmEndpoint {
+            is_cloud: true,
+            provider_label: "DeepSeek".into(),
+            api_format: crate::domain::CloudApiFormat::Openai,
+            base_url,
+            model: "deepseek-chat".into(),
+            api_key: Some("test-key".into()),
+            fallback_local: None,
+        };
+        let utts = make_synthetic_five_min_meeting();
+        let (md, stats) = generate_meeting_summary_with_stats(
+            &endpoint,
+            "",
+            &[],
+            "云端测试会",
+            MeetingMode::OnlineDual,
+            &utts,
+            |_, _| {},
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(stats.pipeline, "cloud_standard");
+        assert_eq!(stats.chunk_count, 1);
+        assert_eq!(stats.fallback_chunks, 0);
+        assert!(md.contains("云端单次合成结果"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live local llama-server at http://127.0.0.1:18080/v1"]
+    async fn live_smoke_check_local_18080_five_min_meeting() {
+        let endpoint = llm::LlmEndpoint {
+            is_cloud: false,
+            provider_label: "本地引擎".into(),
+            api_format: crate::domain::CloudApiFormat::Openai,
+            base_url: "http://127.0.0.1:18080/v1".into(),
+            model: "Qwen3-1.7B-Dictation-Polish".into(),
+            api_key: None,
+            fallback_local: None,
+        };
+        let utts = make_synthetic_five_min_meeting();
+        let (md, stats) = generate_meeting_summary_with_stats(
+            &endpoint,
+            "",
+            &["ShionType".into(), "DeepSeek".into()],
+            "5 分钟合成复盘会议",
+            MeetingMode::OnlineDual,
+            &utts,
+            |done, total| eprintln!("[progress] {done}/{total}"),
+        )
+        .await;
+        println!(
+            "STATS pipeline={} chunks={} fallbacks={} overview_fallback={} raw_chars={} out_chars={} elapsed_ms={}",
+            stats.pipeline,
+            stats.chunk_count,
+            stats.fallback_chunks,
+            stats.overview_fallback,
+            stats.raw_chars,
+            stats.out_chars,
+            stats.elapsed_ms,
+        );
+        println!("--- OUTPUT ---\n{md}\n--- END ---");
     }
 }

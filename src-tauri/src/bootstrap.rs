@@ -203,6 +203,9 @@ pub fn setup_app(
                     &watchdog_dir,
                     "WebView2 UI did not signal ready within 6s; relaunching with --software-webview",
                 );
+                let st = watchdog_app.state::<AppState>();
+                st.meeting.shutdown_recorder();
+                st.engines.shutdown_all();
                 if let Ok(exe) = std::env::current_exe() {
                     use std::os::windows::process::CommandExt;
                     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

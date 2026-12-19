@@ -8,6 +8,107 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct IoCounters {
+        counters: [u64; 6],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub(super) fn create_kill_on_close_job() -> Option<*mut c_void> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        }
+    }
+
+    pub(super) fn assign_child_to_job(job: *mut c_void, child: &Child) -> bool {
+        unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) != 0 }
+    }
+
+    pub(super) fn assign_child_to_global_job(child: &Child) {
+        static SIDECAR_JOB: OnceLock<Option<usize>> = OnceLock::new();
+        let job_ptr = SIDECAR_JOB
+            .get_or_init(|| create_kill_on_close_job().map(|p| p as usize))
+            .map(|addr| addr as *mut c_void);
+        let Some(job) = job_ptr else {
+            return;
+        };
+        if !assign_child_to_job(job, child) {
+            eprintln!("[sidecar] warning: AssignProcessToJobObject returned 0");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn close_job_handle(job: *mut c_void) {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+    }
+}
+
 pub fn parse_port_from_url(base_url: &str, default_port: u16) -> u16 {
     let trimmed = base_url.trim().trim_end_matches('/');
     if let Some(after_scheme) = trimmed.split("://").nth(1) {
@@ -109,6 +210,9 @@ impl SidecarProcess {
                     spec.binary.display()
                 )
             })?;
+
+            #[cfg(target_os = "windows")]
+            win_job::assign_child_to_global_job(&child);
 
             if !spec.startup_grace.is_zero() {
                 std::thread::sleep(spec.startup_grace);
@@ -333,5 +437,47 @@ mod tests {
             .wait_until_healthy(2, Duration::from_millis(1), || async { false })
             .await;
         assert_eq!(timed_out, SidecarWaitOutcome::TimedOut);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_job_object_kills_child_on_close() {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let job = win_job::create_kill_on_close_job().expect("job created");
+        let mut child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 15 127.0.0.1 > nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn child");
+
+        let assigned = win_job::assign_child_to_job(job, &child);
+        if !assigned {
+            let _ = child.kill();
+            let _ = child.wait();
+            win_job::close_job_handle(job);
+            panic!("AssignProcessToJobObject returned 0");
+        }
+        assert!(matches!(child.try_wait(), Ok(None)));
+
+        win_job::close_job_handle(job);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let exited = loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child survived job handle close");
+        }
     }
 }
