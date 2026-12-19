@@ -79,6 +79,7 @@ export const ipc = {
   reportFrontendError: (message: string) =>
     invoke<void>("report_frontend_error", { message }),
   minimizeMainWindow: () => invoke<void>("minimize_main_window"),
+  toggleMaximizeMainWindow: () => invoke<boolean>("toggle_maximize_main_window"),
   hideMainWindow: () => invoke<void>("hide_main_window"),
   toggleOverlay: () => invoke<void>("toggle_overlay"),
   hideOverlay: () => invoke<void>("hide_overlay"),

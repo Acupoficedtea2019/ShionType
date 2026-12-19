@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v0.9.6-2563EB?style=flat-square" alt="Version v0.9.6">
+  <img src="https://img.shields.io/badge/Version-v0.9.7-2563EB?style=flat-square" alt="Version v0.9.7">
   <img src="https://img.shields.io/badge/Windows-x64%20%2F%20ARM64-0EA5E9?style=flat-square" alt="Windows x64 / ARM64">
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon-475569?style=flat-square" alt="macOS Apple Silicon">
   <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License">

@@ -13,6 +13,7 @@ impl AudioRecorder {
     pub fn start(
         app: AppHandle,
         preferred_mic: Option<String>,
+        echo_cancel: bool,
         chunk_tx: Option<Sender<Vec<f32>>>,
     ) -> Result<Self, String> {
         let app_poll = app.clone();
@@ -20,6 +21,7 @@ impl AudioRecorder {
         let capture = AudioCapture::spawn(
             CaptureSource::Microphone {
                 preferred: preferred_mic,
+                echo_cancel,
             },
             Duration::from_millis(16),
             Duration::from_secs(6),

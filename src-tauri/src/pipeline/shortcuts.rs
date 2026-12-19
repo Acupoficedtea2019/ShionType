@@ -108,6 +108,14 @@ impl TextStage for DynamicCmdAndCalcStage {
                 extensions::try_parse_voice_transform_command(&ctx.pre_corrected)
                     .or_else(|| extensions::try_parse_voice_transform_command(&ctx.raw_trimmed));
         }
+
+        if ctx.voice_transform_cmd.is_none() && ctx.bidirectional_translate_enabled {
+            ctx.voice_transform_cmd = Some(extensions::VoiceTransformCommand {
+                kind: extensions::VoiceTransformKind::BidirectionalZhEn,
+                payload: ctx.pre_corrected.clone(),
+                label: "中英互译".to_string(),
+            });
+        }
         StageFlow::Continue
     }
 }

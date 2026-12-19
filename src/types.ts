@@ -173,6 +173,8 @@ export interface AppConfig {
   asr_omni_model?: string;
   auto_start_on_login?: boolean;
   hotkey_wake_daemon_enabled?: boolean;
+  echo_cancellation_enabled?: boolean;
+  bidirectional_translate_enabled?: boolean;
   selected_mic: string | null;
 }
 
@@ -207,6 +209,7 @@ export interface AppSnapshot {
   whisper_server_running?: boolean;
   whisper_ready?: boolean;
   today_log_path: string;
+  today_utterance_count?: number;
   context_preview: string;
   weather_preview: string | null;
   setup_required: boolean;
@@ -373,6 +376,13 @@ export interface SystemHardwareInfo {
   recommended_tier: LlmTier;
   recommended_backend: LlmBackend;
   system_audio?: SystemAudioCaptureStatus;
+  hardware_tier?: "legacy_cloud_recommended" | "lightweight_cpu" | "capable_local";
+  best_gpu_name?: string | null;
+  best_gpu_vram_gb?: number;
+  recommended_starter_mode?: "paraformer_only" | "local_06b_17b";
+  recommended_asr_mode?: AsrEngineMode;
+  legacy_hw_warning?: boolean;
+  max_recommended_llm_tier?: LlmTier;
 }
 
 export interface SetupRequest {
@@ -384,6 +394,9 @@ export interface SetupRequest {
   engine_source?: EngineSource;
   cloud_api?: CloudApiConfig;
   install_virtual_audio?: boolean;
+  asr_only?: boolean;
+  include_qwen3_asr_06b?: boolean;
+  paraformer_only_asr?: boolean;
 }
 
 export type SetupStepStatus = "pending" | "active" | "done" | "error";

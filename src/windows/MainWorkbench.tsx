@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AppIcon, SHION_AVATAR } from "../components/AppIcon";
 import { PinVaultModal } from "../components/PinVaultModal";
 import { CloudConsentModal, NavIcon, type NavTab } from "../components/WorkbenchControls";
@@ -67,6 +67,128 @@ function WorkbenchShell() {
     { id: "prompts", label: wt.nav.prompts },
   ];
 
+  const navTrackRef = useRef<HTMLDivElement | null>(null);
+  const navBtnRefs = useRef<Partial<Record<NavTab, HTMLButtonElement | null>>>({});
+  const pillInitializedRef = useRef<boolean>(false);
+  const prevPillYRef = useRef<number | null>(null);
+  const prevTabRef = useRef<NavTab>(tab);
+  const morphTimerRef = useRef<number | null>(null);
+  const morphRafRef = useRef<number | null>(null);
+  const readyRafRef = useRef<number | null>(null);
+
+  const [pillState, setPillState] = useState<{
+    y: number;
+    h: number;
+    visible: boolean;
+    ready: boolean;
+  }>({ y: 0, h: 40, visible: false, ready: false });
+  const [pillMorphing, setPillMorphing] = useState<boolean>(false);
+  const pillMorphingRef = useRef<boolean>(false);
+  pillMorphingRef.current = pillMorphing;
+
+  const triggerLiquidMorph = useCallback(() => {
+    if (morphTimerRef.current !== null) {
+      window.clearTimeout(morphTimerRef.current);
+      morphTimerRef.current = null;
+    }
+    if (morphRafRef.current !== null) {
+      window.cancelAnimationFrame(morphRafRef.current);
+      morphRafRef.current = null;
+    }
+
+    const startMorph = () => {
+      setPillMorphing(true);
+      morphTimerRef.current = window.setTimeout(() => {
+        setPillMorphing(false);
+        morphTimerRef.current = null;
+      }, 340);
+    };
+
+    if (pillMorphingRef.current) {
+      setPillMorphing(false);
+      morphRafRef.current = window.requestAnimationFrame(() => {
+        morphRafRef.current = null;
+        startMorph();
+      });
+    } else {
+      startMorph();
+    }
+  }, []);
+
+  const measureLiquidPill = useCallback(
+    (targetTab: NavTab, allowMorph: boolean) => {
+      const btn = navBtnRefs.current[targetTab];
+      if (!btn) {
+        setPillState((prev) => ({
+          ...prev,
+          visible: false,
+          ready: pillInitializedRef.current,
+        }));
+        prevPillYRef.current = null;
+        return;
+      }
+
+      const nextY = btn.offsetTop;
+      const nextH = btn.offsetHeight;
+      const prevY = prevPillYRef.current;
+      const isFirst = !pillInitializedRef.current;
+
+      setPillState((prev) => ({
+        y: nextY,
+        h: nextH,
+        visible: true,
+        ready: isFirst ? false : prev.ready || true,
+      }));
+
+      if (isFirst) {
+        pillInitializedRef.current = true;
+        if (readyRafRef.current !== null) {
+          window.cancelAnimationFrame(readyRafRef.current);
+        }
+        readyRafRef.current = window.requestAnimationFrame(() => {
+          readyRafRef.current = null;
+          setPillState((prev) => (prev.ready ? prev : { ...prev, ready: true }));
+        });
+      } else if (allowMorph && prevY !== null && Math.abs(prevY - nextY) > 1) {
+        triggerLiquidMorph();
+      }
+
+      prevPillYRef.current = nextY;
+    },
+    [triggerLiquidMorph],
+  );
+
+  useLayoutEffect(() => {
+    const tabChanged = prevTabRef.current !== tab;
+    prevTabRef.current = tab;
+    measureLiquidPill(tab, tabChanged);
+  }, [tab, measureLiquidPill]);
+
+  useEffect(() => {
+    const track = navTrackRef.current;
+    if (!track || typeof ResizeObserver === "undefined") return;
+
+    const ro = new ResizeObserver(() => {
+      measureLiquidPill(prevTabRef.current, false);
+    });
+    ro.observe(track);
+    Object.values(navBtnRefs.current).forEach((el) => {
+      if (el) ro.observe(el);
+    });
+
+    return () => {
+      ro.disconnect();
+    };
+  }, [measureLiquidPill, wt.nav]);
+
+  useEffect(() => {
+    return () => {
+      if (morphTimerRef.current !== null) window.clearTimeout(morphTimerRef.current);
+      if (morphRafRef.current !== null) window.cancelAnimationFrame(morphRafRef.current);
+      if (readyRafRef.current !== null) window.cancelAnimationFrame(readyRafRef.current);
+    };
+  }, []);
+
   return (
     <div className="wx-shell" ref={shellRef}>
       <aside className="wx-sidebar">
@@ -83,29 +205,46 @@ function WorkbenchShell() {
         </div>
 
         <nav className="wx-nav">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`wx-nav-item ${tab === item.id ? "active" : ""}`}
-              onClick={() => navigateToTab(item.id)}
+          <div className="wx-nav-track" ref={navTrackRef}>
+            <div
+              className={`wx-liquid-pill${pillState.ready ? "" : " is-instant"}${
+                pillState.visible ? "" : " is-hidden"
+              }${pillMorphing ? " is-morphing" : ""}`}
+              style={{
+                transform: `translate3d(0, ${pillState.y}px, 0)`,
+                height: `${pillState.h}px`,
+              }}
+              aria-hidden="true"
             >
-              <NavIcon tab={item.id} />
-              <span className="wx-nav-label">{item.label}</span>
-              {item.id === "voice" && (isMeetingRecording || isMeetingProcessing) && (
-                <span className={`wx-status-dot ${isMeetingRecording ? "err" : "warn"}`} />
-              )}
-              {item.id === "engine" && tab !== "engine" && (
-                <span className={`wx-status-dot ${engineDotClass}`} />
-              )}
-            </button>
-          ))}
+              <span className="wx-liquid-pill-glass" />
+            </div>
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  navBtnRefs.current[item.id] = el;
+                }}
+                type="button"
+                className={`wx-nav-item ${tab === item.id ? "active" : ""}`}
+                onClick={() => navigateToTab(item.id)}
+              >
+                <NavIcon tab={item.id} />
+                <span className="wx-nav-label">{item.label}</span>
+                {item.id === "voice" && (isMeetingRecording || isMeetingProcessing) && (
+                  <span className={`wx-status-dot ${isMeetingRecording ? "err" : "warn"}`} />
+                )}
+                {item.id === "engine" && tab !== "engine" && (
+                  <span className={`wx-status-dot ${engineDotClass}`} />
+                )}
+              </button>
+            ))}
+          </div>
         </nav>
 
         <div className="wx-sidefoot">
           <button
             type="button"
-            className={`wx-nav-item ${tab === "settings" ? "active" : ""}`}
+            className={`wx-nav-item ${tab === "settings" ? "active wx-settings-glass" : ""}`}
             onClick={() => navigateToTab("settings")}
           >
             <NavIcon tab="settings" />

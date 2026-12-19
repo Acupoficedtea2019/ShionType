@@ -18,9 +18,13 @@ import type {
 export function EngineDeployCard({
   mode,
   onDone,
+  defaultAsrOnly,
+  recommendedTier,
 }: {
   mode: EngineSource;
   onDone?: () => void;
+  defaultAsrOnly?: boolean;
+  recommendedTier?: LlmTier;
 }) {
   const {
     cfg,
@@ -39,7 +43,7 @@ export function EngineDeployCard({
   const mirrorTouchedRef = useRef<boolean>(false);
 
   const [hw, setHw] = useState<SystemHardwareInfo | null>(null);
-  const [tier, setTier] = useState<LlmTier>(() => cfg?.llm_tier ?? "4b");
+  const [tier, setTier] = useState<LlmTier>(() => recommendedTier ?? cfg?.llm_tier ?? "4b");
   const [backend, setBackend] = useState<LlmBackend>(() => cfg?.llm_backend ?? "cuda");
   const [mirror, setMirror] = useState<DownloadMirror>(() => {
     if (cfg?.setup_completed) return cfg.download_mirror;
@@ -65,7 +69,7 @@ export function EngineDeployCard({
         setInstallVirtualAudio(!info.system_audio.ready && info.os === "macos");
       }
       if (!cfg?.setup_completed) {
-        setTier(info.recommended_tier);
+        setTier(recommendedTier ?? info.recommended_tier);
         setBackend(info.recommended_backend);
       }
       if (!cfg?.models_root_dir && !modelsDir) {
@@ -74,7 +78,7 @@ export function EngineDeployCard({
     } catch {
       // Fallback safely if probe fails.
     }
-  }, [cfg?.models_root_dir, cfg?.setup_completed, modelsDir]);
+  }, [cfg?.models_root_dir, cfg?.setup_completed, modelsDir, recommendedTier]);
 
   useEffect(() => {
     void probeHardware();
@@ -125,9 +129,11 @@ export function EngineDeployCard({
                 ? 13
                 : 25;
   const totalDownloadGb =
-    mode === "cloud"
-      ? (455 / 1024).toFixed(2)
-      : ((modelSizeMb + backendSizeMb + 455) / 1024).toFixed(2);
+    defaultAsrOnly
+      ? (227 / 1024).toFixed(2)
+      : mode === "cloud"
+        ? (455 / 1024).toFixed(2)
+        : ((modelSizeMb + backendSizeMb + 455) / 1024).toFixed(2);
 
   const handleStartInstall = async (
     overrideModelsDir?: string,
@@ -218,6 +224,7 @@ export function EngineDeployCard({
         engine_source: activeEngine,
         cloud_api: normalizedCloud,
         install_virtual_audio: Boolean(isMac && !hw?.system_audio?.ready && installVirtualAudio),
+        ...(defaultAsrOnly !== undefined ? { asr_only: defaultAsrOnly } : {}),
       });
     } catch (err) {
       setInstalling(false);
@@ -522,7 +529,7 @@ export function EngineDeployCard({
           <div className="wx-tier-grid">
             {t.tiers.map((opt) => {
               const selected = tier === opt.tier;
-              const isRec = hw?.recommended_tier === opt.tier;
+              const isRec = (recommendedTier ?? hw?.recommended_tier) === opt.tier;
               return (
                 <button
                   key={opt.tier}

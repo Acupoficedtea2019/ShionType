@@ -3,6 +3,29 @@ use crate::domain::{PolishTemplate, PunctuationStyle};
 use crate::{extensions, llm};
 use std::time::Duration;
 
+fn is_local_llm_unconfigured(endpoint: &crate::llm::LlmEndpoint) -> bool {
+    if endpoint.is_cloud {
+        return false;
+    }
+    let model = endpoint.model.trim();
+    if model.starts_with("ai-hub-models/") {
+        return false;
+    }
+    model.is_empty()
+}
+
+pub(super) fn activate_asr_only_passthrough(ctx: &mut UtteranceCtx) {
+    ctx.diag_notes
+        .push("[dictation] asr_only_passthrough (local LLM unconfigured)".to_string());
+    ctx.is_local_fallback = true;
+    ctx.bypass_fact_guard = true;
+    ctx.draft_text = crate::domain::deterministic_clean_dictation(&ctx.pre_corrected);
+    ctx.duration_ms = Some(0);
+    ctx.model_used = "离线语音直出 (Paraformer)".to_string();
+    ctx.template_label = "语音整理（直出）".to_string();
+    ctx.local_fallback_notice = None;
+}
+
 pub(super) fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, diag: Option<&str>) {
     if let Some(d) = diag {
         ctx.diag_notes.push(d.to_string());
@@ -108,6 +131,10 @@ impl FastPathOrLlmStage {
         }
 
         if let Some(transform_cmd) = ctx.voice_transform_cmd.clone() {
+            if is_local_llm_unconfigured(&ctx.endpoint) {
+                activate_asr_only_passthrough(ctx);
+                return StageFlow::Continue;
+            }
             if !ctx.endpoint.is_cloud
                 && !llm::is_local_server_healthy_cached(15_000)
                 && !llm::is_local_server_ready_fast(
@@ -188,6 +215,11 @@ impl FastPathOrLlmStage {
                     });
                 }
             }
+        }
+
+        if ctx.mode == PipelineMode::QuickDictation && is_local_llm_unconfigured(&ctx.endpoint) {
+            activate_asr_only_passthrough(ctx);
+            return StageFlow::Continue;
         }
 
         if ctx.mode == PipelineMode::QuickDictation
@@ -309,5 +341,72 @@ impl FastPathOrLlmStage {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{CloudApiFormat, SystemPromptConfig};
+    use crate::personal_memory::PersonalMemoryStore;
+    use crate::pipeline::TextPipeline;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn asr_only_passthrough_skips_probe_with_no_error_notice() {
+        let endpoint = llm::LlmEndpoint {
+            is_cloud: false,
+            provider_label: "本地引擎".to_string(),
+            api_format: CloudApiFormat::Openai,
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: String::new(),
+            api_key: None,
+            fallback_local: None,
+        };
+        let mut ctx = UtteranceCtx::new(
+            PipelineMode::QuickDictation,
+            "呃我们明天上午九点开会讨论一下项目进度然后对齐上线时间".to_string(),
+            endpoint,
+            SystemPromptConfig::default(),
+            Vec::new(),
+            Vec::new(),
+            PunctuationStyle::Smart,
+            PolishTemplate::QuickClean,
+            true,
+            true,
+            false,
+            None,
+            None,
+            None,
+            PersonalMemoryStore::default(),
+        );
+        let started = Instant::now();
+        match TextPipeline::run(&mut ctx).await {
+            PipelineOutcome::Completed {
+                cleaned_text,
+                duration_ms,
+                model_used,
+                local_fallback_notice,
+                ..
+            } => {
+                assert!(started.elapsed() < Duration::from_millis(300));
+                assert_eq!(duration_ms, Some(0));
+                assert_eq!(model_used, "离线语音直出 (Paraformer)");
+                assert!(local_fallback_notice.is_none());
+                assert!(!cleaned_text.is_empty());
+            }
+            other => panic!("expected Completed passthrough, got {other:?}"),
+        }
+
+        let qnn_ep = llm::LlmEndpoint {
+            is_cloud: false,
+            provider_label: "本地引擎".to_string(),
+            api_format: CloudApiFormat::Openai,
+            base_url: "http://127.0.0.1:18181".to_string(),
+            model: "ai-hub-models/Qwen3-4B-Instruct-2507".to_string(),
+            api_key: None,
+            fallback_local: None,
+        };
+        assert!(!is_local_llm_unconfigured(&qnn_ep));
     }
 }

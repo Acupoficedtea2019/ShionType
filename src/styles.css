@@ -9,8 +9,8 @@
 
 @font-face {
   font-family: "ShionRounded";
-  src: url("./assets/fonts/ShionRounded-Regular.woff2") format("woff2");
-  font-weight: 100 500;
+  src: url("./assets/fonts/ShionRounded-Medium.woff2") format("woff2");
+  font-weight: 100 550;
   font-style: normal;
   font-display: swap;
 }
@@ -18,7 +18,7 @@
 @font-face {
   font-family: "ShionRounded";
   src: url("./assets/fonts/ShionRounded-Bold.woff2") format("woff2");
-  font-weight: 600 900;
+  font-weight: 551 900;
   font-style: normal;
   font-display: swap;
 }
@@ -66,7 +66,16 @@ body,
   font-family: var(--font-sans);
   background-color: var(--bg);
   color: var(--text);
+  -webkit-font-smoothing: auto;
+  text-rendering: optimizeLegibility;
+}
+
+html.is-macos,
+html.is-macos body,
+html.overlay-mode,
+html.overlay-mode body {
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 html.overlay-mode,

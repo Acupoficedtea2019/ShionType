@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { formatHotkeyLocalized } from "../../i18n";
 import { AppIcon } from "../../components/AppIcon";
+import { BubbleExpandButton, SpringCollapse } from "../../components/CollapsibleCard";
 import { MacPermissionCard } from "../../components/MacPermissionCard";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
@@ -21,7 +22,6 @@ export function VoiceTab() {
     snapshot,
     wt,
     resolvedLang,
-    audioLevel,
     devices,
     macPerm,
     vaultStatus,
@@ -35,7 +35,6 @@ export function VoiceTab() {
     recordingPreview,
     clearHotkey,
     navigateToTab,
-    setSnapshot,
     setPinModalMode,
     showToast,
     refreshDevices,
@@ -43,8 +42,8 @@ export function VoiceTab() {
     persistConfigPatch,
   } = useAppStore();
 
-  const [manualPending, setManualPending] = useState<boolean>(false);
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
+  const [hotkeysOpen, setHotkeysOpen] = useState<boolean>(false);
 
   const handleCopyDiagnostics = useCallback(() => {
     void ipc
@@ -59,6 +58,9 @@ export function VoiceTab() {
   }, [showToast, wt.voice.diagCopiedToast]);
 
   if (!cfg) return null;
+
+  const holdHotkeyLabel = formatHotkeyLocalized(cfg.quick_hotkey, resolvedLang, IS_MAC);
+  const toggleHotkeyLabel = formatHotkeyLocalized(cfg.toggle_hotkey, resolvedLang, IS_MAC);
 
   return (
     <>
@@ -182,149 +184,6 @@ export function VoiceTab() {
       )}
 
       <div className="wx-card">
-        <div className="wx-row">
-          <div className="wx-row-left">
-            <div className="wx-iconbox">
-              <AppIcon name="voice" size={18} />
-            </div>
-            <div className="wx-row-text">
-              <div className="wx-row-title">{wt.voice.manualCardTitle}</div>
-              <div className="wx-row-desc">{wt.voice.manualCardDesc}</div>
-            </div>
-          </div>
-          <div className="wx-row-actions">
-            <button
-              type="button"
-              className={`wx-btn ${snapshot?.phase === "listening" ? "danger" : "primary"}`}
-              disabled={manualPending || snapshot?.phase === "polishing"}
-              onClick={() => {
-                if (manualPending) return;
-                setManualPending(true);
-                void ipc
-                  .toggleManualListening()
-                  .then(() => {
-                    if (IS_MAC) void refreshMacPerm();
-                  })
-                  .catch((err) => {
-                    showToast(String(err));
-                    if (IS_MAC) void refreshMacPerm();
-                  })
-                  .finally(() => {
-                    setManualPending(false);
-                    void ipc
-                      .getSnapshot()
-                      .then((s) => setSnapshot(s))
-                      .catch(() => {});
-                  });
-              }}
-            >
-              {snapshot?.phase === "listening"
-                ? wt.voice.manualStopBtn
-                : snapshot?.phase === "polishing"
-                  ? wt.voice.manualPolishingBtn
-                  : wt.voice.manualStartBtn}
-            </button>
-            {snapshot?.phase === "polishing" && (
-              <>
-                <button
-                  type="button"
-                  className="wx-btn"
-                  disabled={manualPending}
-                  onClick={() => {
-                    if (manualPending) return;
-                    setManualPending(true);
-                    void ipc
-                      .cancelListening()
-                      .catch((err) => {
-                        showToast(String(err));
-                      })
-                      .finally(() => {
-                        setManualPending(false);
-                        void ipc
-                          .getSnapshot()
-                          .then((s) => setSnapshot(s))
-                          .catch(() => {});
-                      });
-                  }}
-                >
-                  {wt.voice.manualCancelBtn}
-                </button>
-                <button
-                  type="button"
-                  className="wx-btn"
-                  onClick={handleCopyDiagnostics}
-                >
-                  {wt.voice.copyDiagBtn}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        {snapshot?.phase === "listening" && (
-          <div style={{ padding: "0 18px 14px" }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                fontSize: 12,
-                color: "var(--muted)",
-                marginBottom: 6,
-              }}
-            >
-              <span>{wt.voice.manualMicLevel}</span>
-              <span>{Math.min(100, Math.round(audioLevel * 450))}%</span>
-            </div>
-            <div className="wx-progress-track" style={{ height: 6, marginBottom: 8 }}>
-              <div
-                className="wx-progress-fill"
-                style={{
-                  width: `${Math.min(100, Math.round(audioLevel * 450))}%`,
-                  transition: "width 70ms linear",
-                }}
-              />
-            </div>
-            <div style={{ fontSize: 13, color: "var(--text)", minHeight: 20 }}>
-              {snapshot.partial_text.trim()
-                ? snapshot.partial_text
-                : wt.voice.manualListeningPlaceholder}
-            </div>
-          </div>
-        )}
-
-        {snapshot?.phase !== "listening" && snapshot?.polished_text && (
-          <div
-            style={{
-              padding: "0 18px 14px",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <div style={{ fontSize: 13, color: "var(--muted)", minWidth: 0, flex: 1 }}>
-              <strong style={{ color: "var(--text)", fontWeight: 500 }}>
-                {wt.voice.manualLastResult}:{" "}
-              </strong>
-              <span>{snapshot.polished_text}</span>
-            </div>
-            <button
-              type="button"
-              className="wx-btn-icon"
-              title={resolvedLang === "zh" ? "复制结果" : "Copy"}
-              onClick={() => {
-                void navigator.clipboard.writeText(snapshot.polished_text);
-                showToast(wt.toasts.copiedClipboard);
-              }}
-            >
-              <AppIcon name="copy" size={14} />
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="wx-card">
         <div className="wx-row-compact">
           <div className="wx-iconbox"><AppIcon name="wave" size={18} /></div>
           <span className="wx-intro-text">{wt.voice.intro1}</span>
@@ -359,8 +218,33 @@ export function VoiceTab() {
         </div>
       </div>
 
-      <div className="wx-card">
-        <div className="wx-card-group-title">{wt.voice.hotkeysGroup}</div>
+      <div className="wx-card wx-collapsible-card">
+        <div
+          className="wx-collapsible-head"
+          onClick={() => setHotkeysOpen((v) => !v)}
+        >
+          <div className="wx-collapsible-head-left">
+            <div className="wx-iconbox">
+              <AppIcon name="keyboard" size={18} />
+            </div>
+            <div className="wx-row-text">
+              <div className="wx-collapsible-title-row">
+                <div className="wx-row-title">{wt.voice.hotkeysGroup}</div>
+                <span className="wx-summary-chip">
+                  {wt.voice.hotkeysSummary(holdHotkeyLabel, toggleHotkeyLabel)}
+                </span>
+              </div>
+            </div>
+          </div>
+          <BubbleExpandButton
+            open={hotkeysOpen}
+            onToggle={() => setHotkeysOpen((v) => !v)}
+            expandLabel={wt.engine.expandBubbleLabel}
+            collapseLabel={wt.engine.collapseBubbleLabel}
+          />
+        </div>
+        <SpringCollapse open={hotkeysOpen}>
+          <div className="wx-collapsible-content">
 
         <div className="wx-row">
           <div className="wx-row-left">
@@ -499,6 +383,46 @@ export function VoiceTab() {
             wt={wt}
             onStartRecord={setRecordingTarget}
             onClear={clearHotkey}
+          />
+        </div>
+          </div>
+        </SpringCollapse>
+      </div>
+
+      <div className={`wx-card wx-bitranslate-card ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
+        <div className="wx-row">
+          <div className="wx-row-left">
+            <div className={`wx-iconbox ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
+              <AppIcon name="language" size={18} />
+            </div>
+            <div className="wx-row-text">
+              <div className="wx-row-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span>{wt.voice.biTranslateTitle}</span>
+                {cfg.bidirectional_translate_enabled && (
+                  <span className="wx-bitranslate-pill">{wt.voice.biTranslateBadgeOn}</span>
+                )}
+              </div>
+              <div className="wx-row-desc">{wt.voice.biTranslateDesc}</div>
+            </div>
+          </div>
+          <Switch
+            checked={Boolean(cfg.bidirectional_translate_enabled)}
+            ariaLabel={wt.voice.biTranslateTitle}
+            onToggle={() => {
+              const next = !cfg.bidirectional_translate_enabled;
+              const hasLlm =
+                cfg.engine_source === "cloud"
+                  ? Boolean(snapshot?.cloud_api_key_encrypted || cfg.cloud_api?.api_key?.trim())
+                  : Boolean(cfg.llm_model?.trim());
+              if (next && !hasLlm) {
+                showToast(wt.toasts.biTranslateNeedLlm);
+                return;
+              }
+              void persistConfigPatch(
+                { bidirectional_translate_enabled: next },
+                next ? wt.toasts.biTranslateOn : wt.toasts.biTranslateOff,
+              );
+            }}
           />
         </div>
       </div>
@@ -667,6 +591,23 @@ export function VoiceTab() {
             </select>
             <SelectChevron />
           </div>
+        </div>
+        <div className="wx-row">
+          <div className="wx-row-text">
+            <div className="wx-row-title">{wt.voice.aecTitle}</div>
+            <div className="wx-row-desc">{wt.voice.aecDesc}</div>
+          </div>
+          <Switch
+            checked={cfg.echo_cancellation_enabled ?? true}
+            ariaLabel={wt.voice.aecTitle}
+            onToggle={() => {
+              const next = !(cfg.echo_cancellation_enabled ?? true);
+              void persistConfigPatch(
+                { echo_cancellation_enabled: next },
+                next ? wt.toasts.aecOn : wt.toasts.aecOff,
+              );
+            }}
+          />
         </div>
       </div>
 

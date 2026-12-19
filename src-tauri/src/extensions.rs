@@ -622,6 +622,7 @@ pub fn try_builtin_dynamic_command(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceTransformKind {
     Translate { target_lang: &'static str },
+    BidirectionalZhEn,
     FormalEmail,
     FormalNotice,
     StrictRigorous { stern: bool },

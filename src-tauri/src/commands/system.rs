@@ -72,6 +72,11 @@ pub fn minimize_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn toggle_maximize_main_window(app: AppHandle) -> bool {
+    AppEventBus::toggle_maximize_main_window(&app)
+}
+
+#[tauri::command]
 pub fn set_hotkey_capture_mode(state: State<'_, AppState>, enabled: bool) {
     state.bus.set_hotkey_capture_mode(enabled);
 }

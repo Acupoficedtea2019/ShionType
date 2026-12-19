@@ -1,6 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 #[cfg(target_os = "windows")]
+fn enable_per_monitor_v2_dpi() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn configure_windows_webview2_env() {
     let software_webview = std::env::args().any(|arg| arg.trim() == "--software-webview");
 
@@ -25,6 +37,9 @@ fn configure_windows_webview2_env() {
 }
 
 fn main() {
+    #[cfg(target_os = "windows")]
+    enable_per_monitor_v2_dpi();
+
     #[cfg(target_os = "windows")]
     configure_windows_webview2_env();
 

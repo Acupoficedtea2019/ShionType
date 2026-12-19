@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { AppIcon, type AppIconName } from "../../components/AppIcon";
+import { SpringCollapse } from "../../components/CollapsibleCard";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
   DEFAULT_SYSTEM_PROMPTS_FALLBACK,
@@ -21,9 +22,11 @@ export function PromptsTab() {
   } = useAppStore();
 
   const [editingText, setEditingText] = useState<string | null>(null);
+  const [editorOpen, setEditorOpen] = useState<boolean>(false);
 
   useEffect(() => {
     setEditingText(null);
+    setEditorOpen(false);
     if (activePromptKey === "longform") {
       setActivePromptKey("quick_clean");
     }
@@ -88,127 +91,180 @@ export function PromptsTab() {
         })}
       </div>
 
-      <div className="wx-card-pad" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
-          <div>
-            <div className="wx-row-title">{scenarioMeta.title}</div>
-            {scenarioMeta.desc && <div className="wx-row-desc">{scenarioMeta.desc}</div>}
-          </div>
-          <span
-            className="wx-tier-badge"
-            style={{
-              background: isCustomized ? "var(--accent-soft)" : "#f1f5f9",
-              color: isCustomized ? "var(--accent)" : "var(--muted)",
-              flexShrink: 0,
-            }}
-          >
-            {isCustomized ? wt.prompts.statusCustom : wt.prompts.statusDefault}
-          </span>
-        </div>
-
-        <textarea
-          className="wx-prompt-editor"
-          value={displayedValue}
-          onChange={(e) => {
-            const val = e.target.value;
-            setEditingText(val);
-            setDraftPrompts((prev) => ({
-              ...prev,
-              [effectivePromptKey]: val,
-            }));
+      <div className="wx-card wx-collapsible-card">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "16px 20px",
           }}
-        />
-
-        {availableVars.length > 0 && (
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <span className="wx-row-desc" style={{ marginTop: 0 }}>
-              {wt.prompts.varsLabel}
-            </span>
-            {availableVars.map((v) => (
-              <button
-                key={v}
-                type="button"
-                className="wx-preset-chip"
-                onClick={() => {
-                  const nextVal = displayedValue.includes(v)
-                    ? displayedValue
-                    : `${displayedValue.trimEnd()}\n${v}`;
-                  setEditingText(nextVal);
-                  setDraftPrompts((prev) => ({
-                    ...prev,
-                    [effectivePromptKey]: nextVal,
-                  }));
+        >
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div className="wx-row-title">{scenarioMeta.title}</div>
+              <span
+                className="wx-tier-badge"
+                style={{
+                  background: isCustomized ? "var(--accent-soft)" : "#f1f5f9",
+                  color: isCustomized ? "var(--accent)" : "var(--muted)",
+                  borderColor: isCustomized ? "#bfdbfe" : "#e2e8f0",
+                  flexShrink: 0,
                 }}
               >
-                {v}
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="wx-detect-banner" style={{ background: "#f8fafc", borderColor: "#e2e8f0", color: "var(--muted)" }}>
-          <span>{scenarioMeta.guardrail}</span>
-        </div>
-
-        <div className="wx-row-actions" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="wx-btn"
-              onClick={() => {
-                setEditingText(null);
-                const updated: SystemPromptConfig = {
-                  ...draftPrompts,
-                  [effectivePromptKey]: "",
-                };
-                setDraftPrompts(updated);
-                void persistConfigPatch(
-                  { system_prompts: updated },
-                  wt.toasts.promptReset,
-                );
-              }}
-            >
-              {wt.prompts.resetOneBtn}
-            </button>
-            <button
-              type="button"
-              className="wx-btn"
-              onClick={() => {
-                setEditingText(null);
-                const cleared = { ...DEFAULT_SYSTEM_PROMPTS_FALLBACK };
-                setDraftPrompts(cleared);
-                void persistConfigPatch(
-                  { system_prompts: cleared },
-                  wt.toasts.promptsAllReset,
-                );
-              }}
-            >
-              {wt.prompts.resetAllBtn}
-            </button>
+                {isCustomized ? wt.prompts.statusCustom : wt.prompts.statusDefault}
+              </span>
+            </div>
+            {scenarioMeta.desc && (
+              <div className="wx-row-desc" style={{ marginTop: 4 }}>
+                {scenarioMeta.desc}
+              </div>
+            )}
           </div>
           <button
             type="button"
-            className="wx-btn primary"
-            onClick={() => {
-              const rawVal =
-                editingText !== null ? editingText : (draftPrompts[effectivePromptKey] ?? "");
-              const normalizedVal =
-                rawVal.trim() === "" || rawVal.trim() === currentDefault.trim() ? "" : rawVal;
-              const nextPrompts: SystemPromptConfig = {
-                ...draftPrompts,
-                [effectivePromptKey]: normalizedVal,
-              };
-              setDraftPrompts(nextPrompts);
-              setEditingText(null);
-              void persistConfigPatch(
-                { system_prompts: nextPrompts },
-                wt.toasts.promptSaved,
-              );
+            className={`wx-btn ${editorOpen ? "" : "primary"}`}
+            aria-expanded={editorOpen}
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              flexShrink: 0,
+              whiteSpace: "nowrap",
             }}
+            onClick={() => setEditorOpen((v) => !v)}
           >
-            {wt.prompts.saveBtn}
+            <AppIcon name="edit" size={14} />
+            <span>{editorOpen ? wt.prompts.collapseBtn : wt.prompts.editBtn}</span>
           </button>
         </div>
+
+        <SpringCollapse open={editorOpen}>
+          <div
+            className="wx-collapsible-content"
+            style={{
+              padding: "14px 20px 18px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <textarea
+              className="wx-prompt-editor"
+              value={displayedValue}
+              onChange={(e) => {
+                const val = e.target.value;
+                setEditingText(val);
+                setDraftPrompts((prev) => ({
+                  ...prev,
+                  [effectivePromptKey]: val,
+                }));
+              }}
+            />
+
+            {availableVars.length > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                  {wt.prompts.varsLabel}
+                </span>
+                {availableVars.map((v) => (
+                  <button
+                    key={v}
+                    type="button"
+                    className="wx-preset-chip"
+                    onClick={() => {
+                      const nextVal = displayedValue.includes(v)
+                        ? displayedValue
+                        : `${displayedValue.trimEnd()}\n${v}`;
+                      setEditingText(nextVal);
+                      setDraftPrompts((prev) => ({
+                        ...prev,
+                        [effectivePromptKey]: nextVal,
+                      }));
+                    }}
+                  >
+                    {v}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="wx-detect-banner" style={{ background: "#f8fafc", borderColor: "#e2e8f0", color: "var(--muted)" }}>
+              <span>{scenarioMeta.guardrail}</span>
+            </div>
+
+            <div className="wx-row-actions" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="wx-btn"
+                  onClick={() => {
+                    setEditingText(null);
+                    const updated: SystemPromptConfig = {
+                      ...draftPrompts,
+                      [effectivePromptKey]: "",
+                    };
+                    setDraftPrompts(updated);
+                    void persistConfigPatch(
+                      { system_prompts: updated },
+                      wt.toasts.promptReset,
+                    );
+                  }}
+                >
+                  {wt.prompts.resetOneBtn}
+                </button>
+                <button
+                  type="button"
+                  className="wx-btn"
+                  onClick={() => {
+                    setEditingText(null);
+                    const cleared = { ...DEFAULT_SYSTEM_PROMPTS_FALLBACK };
+                    setDraftPrompts(cleared);
+                    void persistConfigPatch(
+                      { system_prompts: cleared },
+                      wt.toasts.promptsAllReset,
+                    );
+                  }}
+                >
+                  {wt.prompts.resetAllBtn}
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="wx-btn"
+                  onClick={() => setEditorOpen(false)}
+                >
+                  {wt.prompts.collapseBtn}
+                </button>
+                <button
+                  type="button"
+                  className="wx-btn primary"
+                  onClick={() => {
+                    const rawVal =
+                      editingText !== null ? editingText : (draftPrompts[effectivePromptKey] ?? "");
+                    const normalizedVal =
+                      rawVal.trim() === "" || rawVal.trim() === currentDefault.trim() ? "" : rawVal;
+                    const nextPrompts: SystemPromptConfig = {
+                      ...draftPrompts,
+                      [effectivePromptKey]: normalizedVal,
+                    };
+                    setDraftPrompts(nextPrompts);
+                    setEditingText(null);
+                    setEditorOpen(false);
+                    void persistConfigPatch(
+                      { system_prompts: nextPrompts },
+                      wt.toasts.promptSaved,
+                    );
+                  }}
+                >
+                  {wt.prompts.saveBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        </SpringCollapse>
       </div>
     </>
   );

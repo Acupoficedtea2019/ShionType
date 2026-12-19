@@ -306,7 +306,7 @@ fn shared_download_client() -> Result<&'static reqwest::Client, String> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(12))
-                .user_agent("ShionType/0.9.6")
+                .user_agent("ShionType/0.9.7")
                 .build()
                 .map_err(|e| format!("创建下载客户端失败: {e}"))
         })

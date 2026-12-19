@@ -63,14 +63,7 @@ function BootShellShell({
   const [copied, setCopied] = useState(false);
 
   return (
-    <div
-      className="wx-shell"
-      style={{
-        flexDirection: "column",
-        background: "#f4f8ff",
-        color: "#182e50",
-      }}
-    >
+    <div className="wx-shell wx-boot-shell">
       <div className="wx-titlebar" data-tauri-drag-region>
         <button
           type="button"
@@ -90,66 +83,34 @@ function BootShellShell({
         </button>
       </div>
 
-      <div
-        data-tauri-drag-region
-        style={{
-          flex: 1,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 12,
-          padding: 28,
-          textAlign: "center",
-        }}
-      >
-        <img
-          src={SHION_AVATAR}
-          alt="ShionType"
-          style={{
-            width: 56,
-            height: 56,
-            borderRadius: 14,
-            boxShadow: "0 8px 22px rgba(35, 95, 199, 0.14)",
-          }}
-        />
-        <div style={{ fontSize: 17, fontWeight: 700 }}>{title}</div>
-        <div
-          style={{
-            maxWidth: 520,
-            fontSize: 13,
-            lineHeight: 1.55,
-            color: isError ? "#b91c1c" : "#576e8d",
-            background: isError ? "#fef2f2" : "transparent",
-            border: isError ? "1px solid #fecaca" : "none",
-            borderRadius: 10,
-            padding: isError ? "10px 14px" : 0,
-            wordBreak: "break-word",
-          }}
-        >
-          {detail}
-        </div>
-        {isError && (
-          <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
-            {onRetry && (
-              <button type="button" className="wx-btn primary" onClick={onRetry}>
-                {isZh ? "重新加载" : "Reload"}
+      <div className="wx-boot-center" data-tauri-drag-region>
+        <div className="wx-boot-card">
+          <img src={SHION_AVATAR} alt="ShionType" className="wx-boot-avatar" />
+          <div className="wx-boot-title">{title}</div>
+          <div className={`wx-boot-detail ${isError ? "is-error" : ""}`}>{detail}</div>
+          {!isError && <div className="wx-boot-spinner" aria-hidden="true" />}
+          {isError && (
+            <div className="wx-boot-actions">
+              {onRetry && (
+                <button type="button" className="wx-btn primary" onClick={onRetry}>
+                  {isZh ? "重新加载" : "Reload"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="wx-btn"
+                onClick={() => {
+                  void navigator.clipboard.writeText(detail).then(() => {
+                    setCopied(true);
+                    window.setTimeout(() => setCopied(false), 1800);
+                  });
+                }}
+              >
+                {copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制报错" : "Copy Error"}
               </button>
-            )}
-            <button
-              type="button"
-              className="wx-btn"
-              onClick={() => {
-                void navigator.clipboard.writeText(detail).then(() => {
-                  setCopied(true);
-                  window.setTimeout(() => setCopied(false), 1800);
-                });
-              }}
-            >
-              {copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制报错" : "Copy Error"}
-            </button>
-          </div>
-        )}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

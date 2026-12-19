@@ -46,6 +46,7 @@ pub fn run() {
             commands::system::clear_cloud_api_key,
             commands::system::hide_main_window,
             commands::system::minimize_main_window,
+            commands::system::toggle_maximize_main_window,
             commands::system::set_hotkey_capture_mode,
             commands::history::get_today_log,
             commands::dictation::clear_context,

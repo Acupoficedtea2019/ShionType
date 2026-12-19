@@ -9,7 +9,7 @@ SIL Open Font License, Version 1.1:
    Copyright 2014 The Nunito Project Authors (https://github.com/googlefonts/nunito)
    License: SIL Open Font License, Version 1.1
 
-2. ShionRounded-Regular.woff2 & ShionRounded-Bold.woff2
+2. ShionRounded-Medium.woff2 & ShionRounded-Bold.woff2
    Derived (subsetted & WOFF2-compressed, Regular + Medium weights) from:
    Resource Han Rounded CN v0.990 (https://github.com/CyanoHao/Resource-Han-Rounded)
    Copyright (c) 2018-2022 Cyano Hao.

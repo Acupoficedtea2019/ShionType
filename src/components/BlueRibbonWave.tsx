@@ -54,11 +54,7 @@ export function BlueRibbonWave({
     const ctx = canvas.getContext("2d", { alpha: true });
     if (!ctx) return;
 
-    const dpr = Math.min(2.5, Math.max(1, window.devicePixelRatio || 1));
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-
-    // Precompute geometry lookup tables once to eliminate hot-loop allocations.
+    // Precompute resolution-independent geometry lookup tables once to eliminate hot-loop allocations.
     const count = STEPS + 1;
     const xNormTbl = new Float32Array(count);
     const pxTbl = new Float32Array(count);
@@ -71,13 +67,10 @@ export function BlueRibbonWave({
     const c1Tbl = new Float32Array(count);
     const coreYs = new Float32Array(count);
 
-    const w = canvas.width;
-    const h = canvas.height;
     for (let i = 0; i <= STEPS; i += 1) {
       const xNorm = i / STEPS;
       const z = Math.sin(Math.PI * xNorm);
       xNormTbl[i] = xNorm;
-      pxTbl[i] = xNorm * w;
       zTbl[i] = z;
       envTbl[i] = Math.pow(z, 1.35);
       centerTbl[i] = Math.pow(z, 2.2);
@@ -98,15 +91,42 @@ export function BlueRibbonWave({
       nearTbl[k] = q * q * q;
     }
 
-    const minY = 2 * dpr;
-    const maxY = h - 2 * dpr;
-    const cy = h * 0.5;
-    const coreLw = 2.8 * dpr;
-    const haloLw = 4.2 * dpr;
-    const mainLw = 1.65 * dpr;
-    const hemLw = 1.08 * dpr;
-    const midLw = 0.84 * dpr;
+    let dpr = 1;
+    let w = 0;
+    let h = 0;
+    let minY = 0;
+    let maxY = 0;
+    let cy = 0;
+    let coreLw = 0;
+    let haloLw = 0;
+    let mainLw = 0;
+    let hemLw = 0;
+    let midLw = 0;
 
+    const syncResolution = () => {
+      const nextDpr = Math.min(4, Math.max(1, window.devicePixelRatio || 1));
+      const tw = Math.max(1, Math.round(width * nextDpr));
+      const th = Math.max(1, Math.round(height * nextDpr));
+      if (canvas.width === tw && canvas.height === th && dpr === nextDpr) return;
+      dpr = nextDpr;
+      canvas.width = tw;
+      canvas.height = th;
+      w = tw;
+      h = th;
+      for (let i = 0; i <= STEPS; i += 1) {
+        pxTbl[i] = xNormTbl[i] * w;
+      }
+      minY = 2 * dpr;
+      maxY = h - 2 * dpr;
+      cy = h * 0.5;
+      coreLw = 2.8 * dpr;
+      haloLw = 4.2 * dpr;
+      mainLw = 1.65 * dpr;
+      hemLw = 1.08 * dpr;
+      midLw = 0.84 * dpr;
+    };
+
+    syncResolution();
     ctx.shadowBlur = 0;
 
     const drawFrame = (
@@ -228,7 +248,9 @@ export function BlueRibbonWave({
     };
 
     const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-    if (reduced) {
+    let dprMql: MediaQueryList | null = null;
+    const renderStatic = () => {
+      syncResolution();
       drawFrame(
         0.4,
         speakingRef.current ? 0.65 : 0.22,
@@ -236,7 +258,28 @@ export function BlueRibbonWave({
         modeRef.current === "polishing" ? 1 : 0,
         variantRef.current === "meeting" ? 1 : 0,
       );
-      return;
+    };
+    const onDprOrResize = () => {
+      syncResolution();
+      if (reduced) renderStatic();
+      bindDprWatcher();
+    };
+    const bindDprWatcher = () => {
+      dprMql?.removeEventListener("change", onDprOrResize);
+      if (typeof window.matchMedia === "function") {
+        dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        dprMql.addEventListener("change", onDprOrResize);
+      }
+    };
+    bindDprWatcher();
+    window.addEventListener("resize", onDprOrResize);
+
+    if (reduced) {
+      renderStatic();
+      return () => {
+        dprMql?.removeEventListener("change", onDprOrResize);
+        window.removeEventListener("resize", onDprOrResize);
+      };
     }
 
     let rafId: number | null = null;
@@ -318,6 +361,8 @@ export function BlueRibbonWave({
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      dprMql?.removeEventListener("change", onDprOrResize);
+      window.removeEventListener("resize", onDprOrResize);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", onVisibility);
     };

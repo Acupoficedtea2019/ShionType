@@ -92,6 +92,19 @@ pub fn preflight_startup() -> Option<StartupArgs> {
     Some(startup)
 }
 
+pub fn compute_adaptive_main_window_size(logical_w: f64, logical_h: f64) -> (f64, f64) {
+    let (base_w, base_h): (f64, f64) = if logical_w >= 2000.0 && logical_h >= 1100.0 {
+        (1120.0, 760.0)
+    } else if logical_w >= 1600.0 && logical_h >= 900.0 {
+        (1060.0, 720.0)
+    } else {
+        (980.0, 660.0)
+    };
+    let max_w = (logical_w * 0.90).floor().max(860.0);
+    let max_h = (logical_h * 0.86).floor().max(580.0);
+    (base_w.min(max_w), base_h.min(max_h))
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn attach_linux_shortcuts(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     builder.plugin(
@@ -176,6 +189,22 @@ pub fn setup_app(
                     Some(StartupTrigger::Hold | StartupTrigger::Toggle)
                 ));
         main_shown_at_boot = should_show_main;
+        if let Some(mon) = main_win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| main_win.primary_monitor().ok().flatten())
+        {
+            let scale = mon.scale_factor().max(0.5);
+            let logical_w = mon.size().width as f64 / scale;
+            let logical_h = mon.size().height as f64 / scale;
+            let (target_w, target_h) = compute_adaptive_main_window_size(logical_w, logical_h);
+            let _ = main_win.set_resizable(true);
+            let _ = main_win.set_size(tauri::LogicalSize::new(target_w, target_h));
+            let _ = main_win.set_resizable(false);
+            let _ = main_win.set_maximizable(false);
+            let _ = main_win.center();
+        }
         if should_show_main {
             let _ = main_win.show();
             let _ = main_win.set_focus();
@@ -469,5 +498,13 @@ mod tests {
         let cfg = AppConfig::default();
         assert!(cfg.auto_start_on_login);
         assert!(cfg.hotkey_wake_daemon_enabled);
+    }
+
+    #[test]
+    fn adaptive_main_window_size_fits_1080p_2k_4k_and_small_laptops() {
+        assert_eq!(compute_adaptive_main_window_size(1280.0, 720.0), (980.0, 619.0));
+        assert_eq!(compute_adaptive_main_window_size(1536.0, 864.0), (980.0, 660.0));
+        assert_eq!(compute_adaptive_main_window_size(1920.0, 1080.0), (1060.0, 720.0));
+        assert_eq!(compute_adaptive_main_window_size(2560.0, 1440.0), (1120.0, 760.0));
     }
 }

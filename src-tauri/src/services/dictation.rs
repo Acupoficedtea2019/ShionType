@@ -61,6 +61,22 @@ impl LiveUtteranceProgress {
     }
 }
 
+fn is_local_llm_configured(cfg: &crate::domain::AppConfig) -> bool {
+    if cfg.llm_model.trim().starts_with("ai-hub-models/") {
+        return true;
+    }
+    let path = cfg.llm_model_path.trim();
+    !path.is_empty() && crate::infra::paths::resolve_workspace_or_exe_path(path).is_file()
+}
+
+fn resolve_dictation_endpoint(cfg: &crate::domain::AppConfig) -> llm::LlmEndpoint {
+    let mut ep = llm::resolve_active_endpoint(cfg);
+    if !ep.is_cloud && !is_local_llm_configured(cfg) {
+        ep.model.clear();
+    }
+    ep
+}
+
 fn compute_asr_join_timeout_secs(asr_mode: AsrEngineMode, duration_ms: u64) -> u64 {
     let audio_secs = (duration_ms / 1000).max(1);
     match asr_mode {
@@ -266,19 +282,29 @@ impl DictationService {
             Err(err)
         };
 
-        let (selected_mic, asr_dir, asr_lang, asr_engine_mode, whisper_ready, whisper_url, hotwords, inline_override) =
-            state.bus.read_runtime(|rt| {
-                (
-                    rt.config.selected_mic.clone(),
-                    rt.config.asr_model_dir.clone(),
-                    rt.config.asr_language.clone(),
-                    rt.config.asr_engine_mode,
-                    rt.whisper_ready,
-                    rt.config.whisper_server_url.clone(),
-                    rt.config.hotwords.clone(),
-                    rt.config.inline_override_experimental,
-                )
-            })?;
+        let (
+            selected_mic,
+            echo_cancel,
+            asr_dir,
+            asr_lang,
+            asr_engine_mode,
+            whisper_ready,
+            whisper_url,
+            hotwords,
+            inline_override,
+        ) = state.bus.read_runtime(|rt| {
+            (
+                rt.config.selected_mic.clone(),
+                rt.config.echo_cancellation_enabled,
+                rt.config.asr_model_dir.clone(),
+                rt.config.asr_language.clone(),
+                rt.config.asr_engine_mode,
+                rt.whisper_ready,
+                rt.config.whisper_server_url.clone(),
+                rt.config.hotwords.clone(),
+                rt.config.inline_override_experimental,
+            )
+        })?;
 
         let asr_ready_on_disk = asr::check_asr_models_for_mode(&asr_dir, asr_engine_mode).ready
             || state.engines.has_loaded_asr();
@@ -333,7 +359,7 @@ impl DictationService {
         let qwen3_hw_csv = asr::build_qwen3_hotwords_csv(&hotwords);
         let (tx, rx) = mpsc::channel::<Vec<f32>>();
 
-        let recorder = match AudioRecorder::start(app.clone(), selected_mic, Some(tx)) {
+        let recorder = match AudioRecorder::start(app.clone(), selected_mic, echo_cancel, Some(tx)) {
             Ok(rec) => rec,
             Err(err) => {
                 let formatted = if cfg!(target_os = "macos") && !err.contains("麦克风") {
@@ -583,7 +609,7 @@ impl DictationService {
                 let pre_polish_cfg = st_eng
                     .bus
                     .read_runtime(|rt| {
-                        let ep = llm::resolve_active_endpoint(&rt.config);
+                        let ep = resolve_dictation_endpoint(&rt.config);
                         let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
                         let log_scope = RecordScope::from_engine_source(if ep.is_cloud {
                             EngineSource::Cloud
@@ -598,6 +624,8 @@ impl DictationService {
                             rt.config.polish_template,
                             st_eng.dictation.read_valid_context(initial_hwnd, 0),
                             st_eng.repo.snapshot_personal_memory(log_scope),
+                            rt.llm_ready,
+                            rt.config.bidirectional_translate_enabled,
                         )
                     })
                     .ok();
@@ -605,10 +633,11 @@ impl DictationService {
                 let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none() {
                     let (raw_tx, mut raw_rx) =
                         tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
-                    let pre_pair = if pre_polish_cfg
-                        .as_ref()
-                        .is_some_and(|c| c.3 != PunctuationStyle::RawNoPunct)
-                    {
+                    let pre_pair = if pre_polish_cfg.as_ref().is_some_and(|c| {
+                        !c.8
+                            && c.3 != PunctuationStyle::RawNoPunct
+                            && (c.0.is_cloud || (!c.0.model.trim().is_empty() && c.7))
+                    }) {
                         let (ptx, prx) =
                             tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
                         let cfg = pre_polish_cfg.expect("checked is_some");
@@ -1765,7 +1794,7 @@ async fn commit_quick_segment(
                     rt.phase = AppPhase::Polishing;
                     rt.partial_text = raw_trimmed.clone();
                 }
-                let ep = llm::resolve_active_endpoint(&rt.config);
+                let ep = resolve_dictation_endpoint(&rt.config);
                 let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
                 (
                     ep,
@@ -1776,6 +1805,7 @@ async fn commit_quick_segment(
                     rt.config.polish_template,
                     rt.config.smart_calc_enabled,
                     rt.config.smart_voice_commands_enabled,
+                    rt.config.bidirectional_translate_enabled,
                     rt.config.weather_enabled,
                     rt.config.use_unicode_typing,
                     rt.config.paste_restore_delay_ms,
@@ -1800,6 +1830,7 @@ async fn commit_quick_segment(
         configured_template,
         smart_calc_enabled,
         smart_voice_commands_enabled,
+        bidirectional_translate_enabled,
         weather_enabled,
         use_unicode,
         delay_ms,
@@ -1851,7 +1882,8 @@ async fn commit_quick_segment(
         prev_ctx,
         app_context.clone(),
         mem_store_snap,
-    );
+    )
+    .with_bidirectional_translate(bidirectional_translate_enabled);
 
     let Some(outcome) = run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut ctx)).await
     else {
@@ -2364,7 +2396,7 @@ async fn try_commit_pre_polished_hold(
     let prep_opt = state
         .bus
         .read_runtime(|rt| {
-            let ep = llm::resolve_active_endpoint(&rt.config);
+            let ep = resolve_dictation_endpoint(&rt.config);
             let llm_hw = llm::scoped_hotwords(&rt.config, ep.is_cloud).to_vec();
             (
                 ep,
@@ -2375,6 +2407,7 @@ async fn try_commit_pre_polished_hold(
                 rt.config.polish_template,
                 rt.config.smart_calc_enabled,
                 rt.config.smart_voice_commands_enabled,
+                rt.config.bidirectional_translate_enabled,
                 rt.config.weather_enabled,
                 rt.config.use_unicode_typing,
                 rt.config.paste_restore_delay_ms,
@@ -2390,6 +2423,7 @@ async fn try_commit_pre_polished_hold(
         configured_template,
         smart_calc_enabled,
         smart_voice_commands_enabled,
+        bidirectional_translate_enabled,
         weather_enabled,
         use_unicode,
         delay_ms,
@@ -2397,6 +2431,10 @@ async fn try_commit_pre_polished_hold(
     else {
         return false;
     };
+
+    if bidirectional_translate_enabled {
+        return false;
+    }
 
     let weather_snap = state.repo.weather_snapshot();
     if llm::apply_voice_snippets(&raw_trimmed, &snippets).is_some()

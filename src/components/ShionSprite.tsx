@@ -193,7 +193,7 @@ export const ShionSprite = memo(function ShionSprite({
 
     const syncCanvasResolution = () => {
       const s = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const dpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 4);
       const targetW = Math.max(1, Math.round(s * dpr));
       const targetH = Math.max(1, Math.round(s * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -203,11 +203,11 @@ export const ShionSprite = memo(function ShionSprite({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
-      return s;
+      return { s, dpr };
     };
 
     const drawFrame = (now: number, reducedMotion: boolean): boolean => {
-      const s = syncCanvasResolution();
+      const { s, dpr } = syncCanvasResolution();
       ctx.clearRect(0, 0, s, s);
 
       const activePose = poseRef.current;
@@ -217,10 +217,10 @@ export const ShionSprite = memo(function ShionSprite({
       const flip = mirrorRef.current && !SHION_POSE_NO_FLIP.has(activePose) ? -1 : 1;
       const sec = timeAccum * 0.001;
       const sinceEnter = Math.max(0, now - enterTsRef.current);
+      const pivotX = Math.round(s * 0.5 * dpr) / dpr;
+      const pivotY = Math.round(s * 0.925 * dpr) / dpr;
 
       if (steadyRef.current) {
-        const pivotX = s * 0.5;
-        const pivotY = s * 0.925;
         ctx.save();
         ctx.translate(pivotX, pivotY);
         ctx.scale(flip, 1);
@@ -235,11 +235,19 @@ export const ShionSprite = memo(function ShionSprite({
       let rotRad = 0;
       const shiftX = 0;
 
-      if (!reducedMotion) {
-        // Gentle grounded breathing around shared bottom anchor (no vertical/horizontal drift).
-        const breath = Math.sin(sec * ((2 * Math.PI) / 4.8));
-        sx = 1 - 0.0022 * breath;
-        sy = 1 + 0.0052 * breath;
+      const isAnimatedPose =
+        WRITE_POSES.has(activePose) ||
+        THINK_POSES.has(activePose) ||
+        SUCCESS_POSES.has(activePose) ||
+        activePose === "confused";
+
+      if (!reducedMotion && (isAnimatedPose || sinceEnter < 160)) {
+        if (isAnimatedPose) {
+          // Gentle breathing only on active animated poses so idle sprites stay pixel-crisp on 2K/4K.
+          const breath = Math.sin(sec * ((2 * Math.PI) / 4.8));
+          sx = 1 - 0.0022 * breath;
+          sy = 1 + 0.0052 * breath;
+        }
 
         // Smooth 160ms elastic settle on non-blink pose changes (no cross-fade ghosting).
         if (!BLINK_POSES.has(activePose) && sinceEnter < 160) {
@@ -259,9 +267,6 @@ export const ShionSprite = memo(function ShionSprite({
           rotRad += -0.042 * Math.sin(p * Math.PI * 2) * (1 - p);
         }
       }
-
-      const pivotX = s * 0.5;
-      const pivotY = s * 0.925;
 
       ctx.save();
       ctx.translate(pivotX + shiftX, pivotY);
@@ -387,11 +392,31 @@ export const ShionSprite = memo(function ShionSprite({
     };
     textureReadyListeners.add(onTextureReady);
 
+    let dprMql: MediaQueryList | null = null;
+    const onDprOrResize = () => {
+      if (!document.hidden) {
+        drawFrame(performance.now(), Boolean(media?.matches));
+        start();
+      }
+      bindDprWatcher();
+    };
+    const bindDprWatcher = () => {
+      dprMql?.removeEventListener("change", onDprOrResize);
+      if (typeof window.matchMedia === "function") {
+        dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        dprMql.addEventListener("change", onDprOrResize);
+      }
+    };
+    bindDprWatcher();
+    window.addEventListener("resize", onDprOrResize);
+
     start();
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       textureReadyListeners.delete(onTextureReady);
+      dprMql?.removeEventListener("change", onDprOrResize);
+      window.removeEventListener("resize", onDprOrResize);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", onVisibility);
     };

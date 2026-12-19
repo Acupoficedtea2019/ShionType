@@ -186,6 +186,41 @@ pub fn parse_legacy_markdown_log(date: &str, content: &str) -> Vec<StoredLogEntr
     out
 }
 
+fn count_utterances_in_dir(target_dir: &Path, date: &str) -> usize {
+    let mut count = 0usize;
+    let shionlog_path = target_dir.join(format!("{date}.shionlog"));
+    if shionlog_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(&shionlog_path) {
+            count += raw.lines().filter(|line| !line.trim().is_empty()).count();
+        }
+    }
+    let md_path = target_dir.join(format!("{date}.md"));
+    if md_path.is_file() {
+        if let Ok(md_raw) = fs::read_to_string(&md_path) {
+            count += parse_legacy_markdown_log(date, &md_raw).len();
+        }
+    }
+    count
+}
+
+/// Counts utterances recorded on `date` (`YYYY-MM-DD`) across local, cloud,
+/// and legacy root logs without decrypting any `.shionlog` envelope (zero-PII).
+pub fn count_utterances_for_date(logs_dir: &Path, date: &str) -> usize {
+    let Ok(valid_date) = validate_date_str(date) else {
+        return 0;
+    };
+    let local_dir = scoped_logs_dir(logs_dir, RecordScope::Local);
+    let cloud_dir = scoped_logs_dir(logs_dir, RecordScope::Cloud);
+    count_utterances_in_dir(&local_dir, valid_date)
+        + count_utterances_in_dir(&cloud_dir, valid_date)
+        + count_utterances_in_dir(logs_dir, valid_date)
+}
+
+pub fn count_today_utterances(logs_dir: &Path) -> usize {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    count_utterances_for_date(logs_dir, &today)
+}
+
 pub fn format_day_markdown(date: &str, entries: &[StoredLogEntry]) -> String {
     if entries.is_empty() {
         return format!("# ShionType 语音转换日志 ({date})\n");
@@ -1079,6 +1114,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(String::from_utf8_lossy(&mem_bytes).contains("tone_summary"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_utterances_for_date_works_across_scopes_even_when_vault_locked() {
+        let dir = temp_dir("count_locked");
+        let mut mgr = VaultManager::new();
+        mgr.setup_pin(&dir, "A1B2C3", "A1B2C3").unwrap();
+
+        let mk = |raw: &str, polished: &str| ConversionLogEntry {
+            mode_label: "极速模式".to_string(),
+            template_label: "智能顺滑".to_string(),
+            model: "Qwen3.5-4B".to_string(),
+            duration_ms: Some(150),
+            raw_text: raw.to_string(),
+            polished_text: polished.to_string(),
+            delivery_status: "已粘贴".to_string(),
+            app_context: String::new(),
+        };
+
+        let (_, s1) =
+            append_encrypted_or_plain_log_scoped(&dir, RecordScope::Local, &mk("一", "第一句。"))
+                .unwrap();
+        let (_, _) =
+            append_encrypted_or_plain_log_scoped(&dir, RecordScope::Local, &mk("二", "第二句。"))
+                .unwrap();
+        let (_, _) =
+            append_encrypted_or_plain_log_scoped(&dir, RecordScope::Cloud, &mk("三", "第三句。"))
+                .unwrap();
+
+        // Legacy root .md entry for the same date should also be included.
+        fs::write(
+            dir.join(format!("{}.md", s1.date)),
+            "# ShionType 语音转换日志\n\n\
+            ## 08:00:00 · 旧版 (默认 · Qwen · 100 ms)\n\
+            - **原始转写**：旧记录\n\
+            - **整理结果**：旧记录。\n\
+            - **状态**：已粘贴\n\n---\n",
+        )
+        .unwrap();
+
+        // Lock vault: zero-PII counter must still count all 4 entries without decrypting.
+        mgr.lock();
+        assert!(!mgr.is_unlocked());
+        assert_eq!(count_utterances_for_date(&dir, &s1.date), 4);
+        assert_eq!(count_utterances_for_date(&dir, "invalid-date"), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

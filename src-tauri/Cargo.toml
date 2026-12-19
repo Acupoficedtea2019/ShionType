@@ -1,6 +1,6 @@
 [package]
 name = "shion-type"
-version = "0.9.6"
+version = "0.9.7"
 description = "Offline-first low-latency AI voice input & dictation workbench"
 authors = ["ShionType Contributors"]
 edition = "2021"

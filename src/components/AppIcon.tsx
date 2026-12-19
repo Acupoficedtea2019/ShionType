@@ -26,6 +26,7 @@ import cloudThinkImg from "../assets/shion/poses/24-cloud-think.png";
 import peekCoverCleanImg from "../assets/shion/poses/25-peek-cover-clean.png";
 import peekGapCleanImg from "../assets/shion/poses/26-peek-gap-clean.png";
 import faceFrontBlinkImg from "../assets/shion/poses/27-face-front-blink.png";
+import faceFrontSquishImg from "../assets/shion/poses/28-face-front-squish.png";
 import avatarImg from "../assets/shion/avatar.png";
 import trayMarkSvgUrl from "../assets/shion/tray-mark.svg";
 
@@ -129,7 +130,8 @@ export type ShionPoseKey =
   | "cloudThink"
   | "peekCoverClean"
   | "peekGapClean"
-  | "faceFrontBlink";
+  | "faceFrontBlink"
+  | "faceFrontSquish";
 
 export const SHION_POSES: Record<ShionPoseKey, string> = {
   wake: wakeImg,
@@ -159,6 +161,7 @@ export const SHION_POSES: Record<ShionPoseKey, string> = {
   peekCoverClean: peekCoverCleanImg,
   peekGapClean: peekGapCleanImg,
   faceFrontBlink: faceFrontBlinkImg,
+  faceFrontSquish: faceFrontSquishImg,
 };
 
 export const SHION_POSE_NO_FLIP: ReadonlySet<ShionPoseKey> = new Set([
@@ -174,6 +177,7 @@ export const SHION_POSE_NO_FLIP: ReadonlySet<ShionPoseKey> = new Set([
   "faceLeftBlink",
   "faceFront",
   "faceFrontBlink",
+  "faceFrontSquish",
 ]);
 
 export const SHION_AVATAR = avatarImg;

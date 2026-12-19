@@ -2,8 +2,8 @@
   "name": "shion-type",
   "private": true,
   "license": "MIT",
-  "version": "0.9.6",
-  "displayVersion": "0.9.6",
+  "version": "0.9.7",
+  "displayVersion": "0.9.7",
   "type": "module",
   "scripts": {
     "dev": "vite",

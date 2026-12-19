@@ -563,6 +563,10 @@ pub struct AppConfig {
     pub auto_start_on_login: bool,
     #[serde(default = "default_true")]
     pub hotkey_wake_daemon_enabled: bool,
+    #[serde(default = "default_true")]
+    pub echo_cancellation_enabled: bool,
+    #[serde(default)]
+    pub bidirectional_translate_enabled: bool,
     pub selected_mic: Option<String>,
 }
 
@@ -636,6 +640,8 @@ impl Default for AppConfig {
             asr_omni_model: default_omni_asr_model(),
             auto_start_on_login: true,
             hotkey_wake_daemon_enabled: true,
+            echo_cancellation_enabled: true,
+            bidirectional_translate_enabled: false,
             selected_mic: None,
         }
     }

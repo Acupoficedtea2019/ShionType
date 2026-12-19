@@ -50,6 +50,8 @@ pub struct AppSnapshot {
     pub whisper_server_running: bool,
     pub whisper_ready: bool,
     pub today_log_path: String,
+    #[serde(default)]
+    pub today_utterance_count: usize,
     pub context_preview: String,
     pub weather_preview: Option<String>,
     pub setup_required: bool,
@@ -75,6 +77,7 @@ pub struct RuntimeState {
     pub whisper_server_running: bool,
     pub whisper_ready: bool,
     pub today_log_path: String,
+    pub today_utterance_count: usize,
     pub context_preview: String,
     pub weather_preview: Option<String>,
     pub setup_required: bool,
@@ -99,6 +102,7 @@ impl RuntimeState {
             whisper_server_running: false,
             whisper_ready: false,
             today_log_path,
+            today_utterance_count: 0,
             context_preview: String::new(),
             weather_preview: None,
             setup_required,
@@ -130,6 +134,7 @@ impl RuntimeState {
             whisper_server_running: self.whisper_server_running,
             whisper_ready: self.whisper_ready,
             today_log_path: self.today_log_path.clone(),
+            today_utterance_count: self.today_utterance_count,
             context_preview: self.context_preview.clone(),
             weather_preview: self.weather_preview.clone(),
             setup_required: self.setup_required,
@@ -266,6 +271,7 @@ pub struct AppEventBus {
     ui_ready: Arc<AtomicBool>,
     overlay_seq: Arc<AtomicU64>,
     overlay_owner_op_id: Arc<AtomicU64>,
+    today_count_cache: Mutex<(u64, usize)>,
 }
 
 impl AppEventBus {
@@ -286,6 +292,7 @@ impl AppEventBus {
             ui_ready: Arc::new(AtomicBool::new(false)),
             overlay_seq: Arc::new(AtomicU64::new(0)),
             overlay_owner_op_id: Arc::new(AtomicU64::new(0)),
+            today_count_cache: Mutex::new((0, 0)),
         }
     }
 
@@ -310,7 +317,31 @@ impl AppEventBus {
     }
 
     pub fn snapshot(&self) -> Result<AppSnapshot, String> {
-        self.read_runtime(RuntimeState::snapshot)
+        let now_ms = epoch_ms_now();
+        let refresh = self
+            .today_count_cache
+            .lock()
+            .ok()
+            .map(|g| g.0 == 0 || now_ms.saturating_sub(g.0) >= 1200)
+            .unwrap_or(false);
+        let refreshed_count = if refresh {
+            let logs_dir = crate::storage::resolve_logs_dir(&self.data_dir);
+            let count = crate::vault::count_today_utterances(&logs_dir);
+            if let Ok(mut g) = self.today_count_cache.lock() {
+                *g = (now_ms, count);
+            }
+            Some(count)
+        } else {
+            None
+        };
+        if let Some(count) = refreshed_count {
+            self.write_runtime(|rt| {
+                rt.today_utterance_count = count;
+                rt.snapshot()
+            })
+        } else {
+            self.read_runtime(RuntimeState::snapshot)
+        }
     }
 
     pub fn emit_snapshot(&self, app: &AppHandle) {
@@ -604,5 +635,32 @@ impl AppEventBus {
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.minimize();
         }
+    }
+
+    pub fn toggle_maximize_main_window(app: &AppHandle) -> bool {
+        let Some(win) = app.get_webview_window("main") else {
+            return false;
+        };
+        let target_max = !win.is_maximized().unwrap_or(false);
+        #[cfg(target_os = "macos")]
+        {
+            let win_main = win.clone();
+            let _ = app.run_on_main_thread(move || {
+                if target_max {
+                    let _ = win_main.maximize();
+                } else {
+                    let _ = win_main.unmaximize();
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if target_max {
+                let _ = win.maximize();
+            } else {
+                let _ = win.unmaximize();
+            }
+        }
+        target_max
     }
 }

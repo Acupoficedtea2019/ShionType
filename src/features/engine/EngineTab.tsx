@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AppIcon, SHION_POSES } from "../../components/AppIcon";
+import { BubbleExpandButton, SpringCollapse } from "../../components/CollapsibleCard";
 import { ShionAnimatedHero } from "../../components/ShionAnimatedHero";
 import {
   CLOUD_PROVIDER_PRESETS,
@@ -8,6 +9,7 @@ import {
   Switch,
 } from "../../components/WorkbenchControls";
 import { EngineDeployCard } from "./EngineDeployCard";
+import { ModelCapabilityHub } from "./ModelCapabilityHub";
 import { ipc } from "../../services/ipc";
 import { useAppStore } from "../../stores/appStore";
 import type {
@@ -75,13 +77,18 @@ export function EngineTab() {
   const [cloudTesting, setCloudTesting] = useState<boolean>(false);
   const [cloudTestResult, setCloudTestResult] = useState<LlmHealthStatus | null>(null);
   const [cloudEditorOpen, setCloudEditorOpen] = useState<boolean>(false);
+  const [cloudDeployOpen, setCloudDeployOpen] = useState<boolean>(false);
   const [deployPanelOpen, setDeployPanelOpen] = useState<boolean>(false);
+  const cloudSectionRef = useRef<HTMLDivElement | null>(null);
+  const llmSectionRef = useRef<HTMLDivElement | null>(null);
   const [inlineCloudRiskAck, setInlineCloudRiskAck] = useState<boolean>(false);
   const [rateEditorOpen, setRateEditorOpen] = useState<boolean>(false);
   const [customInRate, setCustomInRate] = useState<string>("");
   const [customOutRate, setCustomOutRate] = useState<string>("");
   const [customRateCurrency, setCustomRateCurrency] = useState<"CNY" | "USD">("CNY");
-  const [omniPanelOpen, setOmniPanelOpen] = useState<boolean>(false);
+  const [step1Open, setStep1Open] = useState<boolean>(false);
+  const [step2Open, setStep2Open] = useState<boolean>(false);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [draftOmniUrl, setDraftOmniUrl] = useState<string>("");
   const [draftOmniModel, setDraftOmniModel] = useState<string>("Qwen/Qwen3-ASR-1.7B");
   const [omniTesting, setOmniTesting] = useState<boolean>(false);
@@ -89,11 +96,33 @@ export function EngineTab() {
   const [omniStatusError, setOmniStatusError] = useState<boolean>(false);
 
   useEffect(() => {
+    if (whisperInstalling || qwen3InstallingVariant !== null) {
+      setStep1Open(true);
+    }
+  }, [whisperInstalling, qwen3InstallingVariant]);
+
+  useEffect(() => {
     setDraftOmniUrl(cfg?.asr_omni_base_url ?? "");
     setDraftOmniModel(cfg?.asr_omni_model || "Qwen/Qwen3-ASR-1.7B");
   }, [cfg?.asr_omni_base_url, cfg?.asr_omni_model]);
 
   if (!cfg) return null;
+
+  const asrSummaryLabel =
+    asrEngineMode === "qwen3_asr_17b"
+      ? "Qwen3-ASR 1.7B"
+      : asrEngineMode === "qwen3_asr_06b"
+        ? "Qwen3-ASR 0.6B"
+        : asrEngineMode === "whisper_turbo"
+          ? "Whisper Turbo"
+          : asrStatus?.active_engine_label?.trim() || "SenseVoice-Small";
+  const llmSummaryLabel = isCloudEngine
+    ? cloudHasKey
+      ? `${cfg.cloud_api?.provider_name || detectedCloud?.provider_name || "Cloud"} · ${cfg.cloud_api?.model || detectedCloud?.model || "deepseek-chat"}`
+      : wt.engine.cloudStatusNoKey
+    : cfg.llm_model.trim()
+      ? `${cfg.llm_model} · ${cfg.llm_backend.toUpperCase()}`
+      : cfg.llm_backend.toUpperCase();
 
   const riskAlreadyAcked = Boolean(cfg.cloud_privacy_acknowledged);
   const showCloudPanel = isCloudEngine || cloudEditorOpen;
@@ -154,37 +183,62 @@ export function EngineTab() {
         <ShionAnimatedHero scenario="engine" size={136} />
       </div>
 
-      {Boolean(snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
+      <ModelCapabilityHub
+        onJumpToCloud={() => {
+          setStep2Open(true);
+          setCloudEditorOpen(true);
+          window.setTimeout(() => {
+            cloudSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 120);
+        }}
+        onJumpToLocalLlm={() => {
+          setStep2Open(true);
+          setCloudEditorOpen(false);
+          if (isCloudEngine) {
+            void persistConfigPatch({ engine_source: "local" }, wt.toasts.localSwitched);
+          }
+          window.setTimeout(() => {
+            llmSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 120);
+        }}
+      />
+
+      {/* Step 1: Local Prerequisite ASR Engine (Default Collapsed) */}
+      <div className="wx-card wx-collapsible-card">
         <div
-          className="wx-card-pad"
-          style={{
-            marginBottom: 14,
-            background: "#fffbeb",
-            borderColor: "#fcd34d",
-            color: "#78350f",
-            gap: 4,
-          }}
+          className="wx-collapsible-head"
+          onClick={() => setStep1Open((v) => !v)}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
-            <AppIcon name="alert" size={16} />
-            <span>{wt.engine.setupInitBannerTitle}</span>
-          </div>
-          <div style={{ fontSize: 12.5, lineHeight: 1.5 }}>{wt.engine.setupInitBannerDesc}</div>
-        </div>
-      )}
-
-      {/* Step 1: Local Prerequisite ASR Engine */}
-      <div className="engine-step-header">
-        <span className="engine-step-badge">{wt.engine.step1Badge}</span>
-        <span className="engine-step-title">{wt.engine.step1Title}</span>
-      </div>
-
-      <div className="wx-card">
-        <div className="wx-row">
-          <div className="wx-row-left">
+          <div className="wx-collapsible-head-left">
             <div className="wx-iconbox">
               <AppIcon name="voice" size={18} />
             </div>
+            <div className="wx-row-text">
+              <div className="wx-collapsible-title-row">
+                <span className="engine-step-badge">{wt.engine.step1Badge}</span>
+                <span className="wx-row-title">{wt.engine.step1ShortTitle}</span>
+                <span className="wx-summary-chip">
+                  <span
+                    className={`wx-status-dot ${asrStatus?.ready ? "ok" : "warn"}`}
+                    style={{ width: 6, height: 6 }}
+                  />
+                  <span>{asrSummaryLabel}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+          <BubbleExpandButton
+            open={step1Open}
+            onToggle={() => setStep1Open((v) => !v)}
+            expandLabel={wt.engine.expandBubbleLabel}
+            collapseLabel={wt.engine.collapseBubbleLabel}
+          />
+        </div>
+
+        <SpringCollapse open={step1Open}>
+          <div className="wx-collapsible-content">
+        <div className="wx-row">
+          <div className="wx-row-left">
             <div className="wx-row-text">
               <div className="wx-row-head-inline" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <span className="wx-row-title">{wt.engine.asrTitle}</span>
@@ -319,7 +373,8 @@ export function EngineTab() {
             }}
           >
             <span className="wx-row-desc" style={{ margin: 0 }}>
-              {wt.engine.asrMirrorLabel}：
+              {wt.engine.asrMirrorLabel}
+              {resolvedLang === "en" ? ": " : "："}
             </span>
             <div className="wx-select-wrap" style={{ minWidth: 250 }}>
               <select
@@ -551,115 +606,6 @@ export function EngineTab() {
                 </div>
               );
             })()}
-
-          <div
-            style={{
-              marginTop: 10,
-              paddingTop: 10,
-              borderTop: "1px dashed var(--border)",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => setOmniPanelOpen((v) => !v)}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                background: "transparent",
-                border: "none",
-                padding: 0,
-                cursor: "pointer",
-                fontSize: 12.5,
-                color: omniPanelOpen ? "var(--accent)" : "var(--muted)",
-                fontWeight: 500,
-              }}
-            >
-              <span>{omniPanelOpen ? "▾" : "▸"}</span>
-              <span>高速外部 ASR 服务（sglang-omni / MLX · 可选）</span>
-            </button>
-            {omniPanelOpen && (
-              <div className="wx-whisper-panel" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div className="wx-split-grid">
-                  <input
-                    type="text"
-                    className="wx-input"
-                    aria-label="sglang-omni 服务地址"
-                    placeholder="http://127.0.0.1:8000"
-                    value={draftOmniUrl}
-                    onChange={(e) => setDraftOmniUrl(e.target.value)}
-                  />
-                  <input
-                    type="text"
-                    className="wx-input"
-                    aria-label="sglang-omni 模型名称"
-                    placeholder="Qwen/Qwen3-ASR-1.7B"
-                    value={draftOmniModel}
-                    onChange={(e) => setDraftOmniModel(e.target.value)}
-                  />
-                </div>
-                <div className="wx-row-actions" style={{ alignItems: "center", flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="wx-btn"
-                    disabled={omniTesting}
-                    onClick={async () => {
-                      const url = draftOmniUrl.trim();
-                      const model = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
-                      setOmniTesting(true);
-                      setOmniStatusError(false);
-                      setOmniStatusText("正在测试连接...");
-                      try {
-                        const msg = await ipc.testOmniAsrConnection(url, model);
-                        setOmniStatusError(false);
-                        setOmniStatusText(msg);
-                      } catch (err) {
-                        setOmniStatusError(true);
-                        setOmniStatusText(String(err));
-                      } finally {
-                        setOmniTesting(false);
-                      }
-                    }}
-                  >
-                    {omniTesting ? "测试中..." : "测试连接"}
-                  </button>
-                  <button
-                    type="button"
-                    className="wx-btn primary"
-                    onClick={() => {
-                      const nextUrl = draftOmniUrl.trim();
-                      const nextModel = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
-                      void persistConfigPatch(
-                        {
-                          asr_omni_base_url: nextUrl,
-                          asr_omni_model: nextModel,
-                        },
-                        "已保存外部 ASR 服务配置",
-                      ).then(() => {
-                        setOmniStatusError(false);
-                        setOmniStatusText(
-                          nextUrl ? `已保存：${nextUrl}` : "已清空外部服务地址，将使用本地引擎",
-                        );
-                        void refreshEngines();
-                      });
-                    }}
-                  >
-                    保存
-                  </button>
-                  {omniStatusText && (
-                    <span
-                      style={{
-                        fontSize: 12,
-                        color: omniStatusError ? "#b91c1c" : "#106e5d",
-                      }}
-                    >
-                      {omniStatusText}
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
         </div>
 
         <div className="wx-row">
@@ -682,14 +628,60 @@ export function EngineTab() {
             {wt.engine.clearBtn}
           </button>
         </div>
+          </div>
+        </SpringCollapse>
       </div>
 
-      {/* Step 2: Text Refinement LLM (Local Offline vs Cloud API) */}
-      <div className="engine-step-header">
-        <span className="engine-step-badge">{wt.engine.step2Badge}</span>
-        <span className="engine-step-title">{wt.engine.step2Title}</span>
-      </div>
+      {/* Step 2: Text Refinement LLM (Local Offline vs Cloud API, Default Collapsed) */}
+      <div className="wx-card wx-collapsible-card">
+        <div
+          className="wx-collapsible-head"
+          onClick={() => setStep2Open((v) => !v)}
+        >
+          <div className="wx-collapsible-head-left">
+            <div className="wx-iconbox">
+              <AppIcon name={isCloudEngine ? "spark" : "engine"} size={18} />
+            </div>
+            <div className="wx-row-text">
+              <div className="wx-collapsible-title-row">
+                <span className="engine-step-badge">{wt.engine.step2Badge}</span>
+                <span className="wx-row-title">{wt.engine.step2ShortTitle}</span>
+                <span className="wx-summary-chip">
+                  {!isCloudEngine && (
+                    <span
+                      className={`wx-llm-signal ${
+                        localLlmAction !== null || (!llmOnline && snapshot?.llm_server_running)
+                          ? "yellow"
+                          : llmOnline
+                            ? "green"
+                            : "red"
+                      }`}
+                      style={{ width: 7, height: 7 }}
+                    />
+                  )}
+                  <span>{llmSummaryLabel}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+          <BubbleExpandButton
+            open={step2Open}
+            onToggle={() => setStep2Open((v) => !v)}
+            expandLabel={wt.engine.expandBubbleLabel}
+            collapseLabel={wt.engine.collapseBubbleLabel}
+          />
+        </div>
 
+        <SpringCollapse open={step2Open}>
+          <div
+            className="wx-collapsible-content"
+            style={{
+              padding: "14px 16px 16px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
       <div className="wx-engine-pair-grid">
         <button
           type="button"
@@ -713,7 +705,9 @@ export function EngineTab() {
               )}
             </div>
             <div className="wx-engine-mode-meta">
-              {cfg.llm_model} · {cfg.llm_backend.toUpperCase()}
+              {cfg.llm_model.trim()
+                ? `${cfg.llm_model} · ${cfg.llm_backend.toUpperCase()}`
+                : cfg.llm_backend.toUpperCase()}
             </div>
           </div>
           <img
@@ -767,7 +761,7 @@ export function EngineTab() {
       </div>
 
       {showCloudPanel ? (
-        <div className="wx-card">
+        <div className="wx-engine-nested-card" ref={cloudSectionRef}>
           <div className="wx-card-pad">
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div>
@@ -1083,8 +1077,22 @@ export function EngineTab() {
                 </button>
               </div>
               {(snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
-                <div style={{ marginTop: 10, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
-                  <EngineDeployCard mode="cloud" />
+                <div style={{ marginTop: 8, paddingTop: 10, borderTop: "1px dashed var(--border)" }}>
+                  <button
+                    type="button"
+                    className="wx-btn"
+                    onClick={() => setCloudDeployOpen((v) => !v)}
+                  >
+                    {cloudDeployOpen ? wt.hub.cloudDeployHideBtn : wt.hub.cloudDeployToggleBtn}
+                  </button>
+                  {cloudDeployOpen && (
+                    <div style={{ marginTop: 12 }}>
+                      <EngineDeployCard
+                        mode="cloud"
+                        onDone={() => setCloudDeployOpen(false)}
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1310,14 +1318,14 @@ export function EngineTab() {
           </div>
         </div>
       ) : (
-        <div className="wx-card">
+        <div className="wx-engine-nested-card" ref={llmSectionRef}>
           <div className="wx-row">
             <div className="wx-row-left">
               <div className="wx-iconbox">
                 <AppIcon name="engine" size={18} />
               </div>
               <div className="wx-row-text">
-                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", minWidth: 0 }}>
                   <span className="wx-row-title">{wt.engine.llmTitle(cfg.llm_model)}</span>
                   <span
                     className={`wx-llm-signal ${
@@ -1378,20 +1386,17 @@ export function EngineTab() {
               <div className="wx-row-title">
                 {wt.engine.wizardRowTitle(cfg.llm_model, cfg.llm_backend.toUpperCase())}
               </div>
-              <div className="wx-row-desc">{wt.engine.wizardRowDesc}</div>
             </div>
             <button
               type="button"
               className="wx-btn"
               onClick={() => setDeployPanelOpen((v) => !v)}
             >
-              {deployPanelOpen || snapshot?.setup_required || (asrStatus && !asrStatus.ready)
-                ? wt.engine.wizardCollapseBtn
-                : wt.engine.wizardBtn}
+              {deployPanelOpen ? wt.engine.wizardCollapseBtn : wt.engine.wizardBtn}
             </button>
           </div>
 
-          {(deployPanelOpen || snapshot?.setup_required || (asrStatus && !asrStatus.ready)) && (
+          {deployPanelOpen && (
             <div style={{ padding: "0 20px 18px" }}>
               <EngineDeployCard
                 mode="local"
@@ -1414,89 +1419,217 @@ export function EngineTab() {
           </div>
         </div>
       )}
+          </div>
+        </SpringCollapse>
+      </div>
 
-      <details className="wx-details">
-        <summary>{wt.engine.advancedSummary}</summary>
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="wx-row-compact" style={{ justifyContent: "space-between" }}>
-            <span className="wx-row-desc" style={{ marginTop: 0 }}>
-              {wt.engine.reviewHotkeyLabel}
-            </span>
-            <KeyPill
-              target="review"
-              binding={cfg.review_hotkey}
-              recordingTarget={recordingTarget}
-              recordingPreview={recordingPreview}
-              resolvedLang={resolvedLang}
-              wt={wt}
-              onStartRecord={setRecordingTarget}
-              onClear={clearHotkey}
-            />
-          </div>
-          <div>
-            <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-              {wt.engine.llamaBinLabel}
-            </div>
-            <input
-              className="wx-input"
-              value={draftLlmBin}
-              onChange={(e) => setDraftLlmBin(e.target.value)}
-            />
-          </div>
-          <div>
-            <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-              {wt.engine.ggufPathLabel}
-            </div>
-            <input
-              className="wx-input"
-              value={draftLlmModelPath}
-              onChange={(e) => setDraftLlmModelPath(e.target.value)}
-            />
-          </div>
-          <div className="wx-split-grid">
-            <div>
-              <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-                {wt.engine.asrDirLabel}
-              </div>
-              <input
-                className="wx-input"
-                value={draftAsrDir}
-                onChange={(e) => setDraftAsrDir(e.target.value)}
-              />
-            </div>
-            <div>
-              <div className="wx-row-desc" style={{ marginBottom: 4 }}>
-                {wt.engine.serverUrlLabel}
-              </div>
-              <input
-                className="wx-input"
-                value={draftUrl}
-                onChange={(e) => setDraftUrl(e.target.value)}
-              />
+      {/* Advanced Parameters & Paths (incl. Optional External ASR Server) */}
+      <div className="wx-card wx-collapsible-card">
+        <div
+          className="wx-collapsible-head"
+          onClick={() => setAdvancedOpen((v) => !v)}
+        >
+          <div className="wx-collapsible-head-left">
+            <div className="wx-row-text">
+              <div className="wx-row-title">{wt.engine.advancedCardTitle}</div>
+              <div className="wx-row-desc">{wt.engine.advancedCardDesc}</div>
             </div>
           </div>
-          <div className="wx-row-actions">
-            <button
-              type="button"
-              className="wx-btn primary"
-              onClick={() =>
-                void persistConfigPatch(
-                  {
-                    llm_base_url: draftUrl.trim(),
-                    llm_model: draftModel.trim(),
-                    llm_binary_path: draftLlmBin.trim(),
-                    llm_model_path: draftLlmModelPath.trim(),
-                    asr_model_dir: draftAsrDir.trim(),
-                  },
-                  wt.toasts.advancedSaved,
-                )
-              }
-            >
-              {wt.engine.savePathsBtn}
-            </button>
-          </div>
+          <BubbleExpandButton
+            open={advancedOpen}
+            onToggle={() => setAdvancedOpen((v) => !v)}
+            expandLabel={wt.engine.expandBubbleLabel}
+            collapseLabel={wt.engine.collapseBubbleLabel}
+          />
         </div>
-      </details>
+
+        <SpringCollapse open={advancedOpen}>
+          <div
+            className="wx-collapsible-content"
+            style={{
+              padding: "14px 20px 18px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div className="wx-row-compact" style={{ justifyContent: "space-between", padding: 0 }}>
+              <span className="wx-row-desc" style={{ marginTop: 0 }}>
+                {wt.engine.reviewHotkeyLabel}
+              </span>
+              <KeyPill
+                target="review"
+                binding={cfg.review_hotkey}
+                recordingTarget={recordingTarget}
+                recordingPreview={recordingPreview}
+                resolvedLang={resolvedLang}
+                wt={wt}
+                onStartRecord={setRecordingTarget}
+                onClear={clearHotkey}
+              />
+            </div>
+            <div>
+              <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                {wt.engine.llamaBinLabel}
+              </div>
+              <input
+                className="wx-input"
+                value={draftLlmBin}
+                onChange={(e) => setDraftLlmBin(e.target.value)}
+              />
+            </div>
+            <div>
+              <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                {wt.engine.ggufPathLabel}
+              </div>
+              <input
+                className="wx-input"
+                value={draftLlmModelPath}
+                onChange={(e) => setDraftLlmModelPath(e.target.value)}
+              />
+            </div>
+            <div className="wx-split-grid">
+              <div>
+                <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                  {wt.engine.asrDirLabel}
+                </div>
+                <input
+                  className="wx-input"
+                  value={draftAsrDir}
+                  onChange={(e) => setDraftAsrDir(e.target.value)}
+                />
+              </div>
+              <div>
+                <div className="wx-row-desc" style={{ marginBottom: 4 }}>
+                  {wt.engine.serverUrlLabel}
+                </div>
+                <input
+                  className="wx-input"
+                  value={draftUrl}
+                  onChange={(e) => setDraftUrl(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="wx-row-actions">
+              <button
+                type="button"
+                className="wx-btn primary"
+                onClick={() =>
+                  void persistConfigPatch(
+                    {
+                      llm_base_url: draftUrl.trim(),
+                      llm_model: draftModel.trim(),
+                      llm_binary_path: draftLlmBin.trim(),
+                      llm_model_path: draftLlmModelPath.trim(),
+                      asr_model_dir: draftAsrDir.trim(),
+                    },
+                    wt.toasts.advancedSaved,
+                  )
+                }
+              >
+                {wt.engine.savePathsBtn}
+              </button>
+            </div>
+
+            <div
+              style={{
+                marginTop: 4,
+                paddingTop: 14,
+                borderTop: "1px dashed var(--border)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div>
+                <div className="wx-row-title" style={{ fontSize: 13.5 }}>
+                  {wt.hub.omniToggleTitle}
+                </div>
+                <div className="wx-row-desc" style={{ marginTop: 3 }}>
+                  {wt.hub.omniDesc}
+                </div>
+              </div>
+              <div className="wx-split-grid">
+                <input
+                  type="text"
+                  className="wx-input"
+                  aria-label="sglang-omni base URL"
+                  placeholder="http://127.0.0.1:8000"
+                  value={draftOmniUrl}
+                  onChange={(e) => setDraftOmniUrl(e.target.value)}
+                />
+                <input
+                  type="text"
+                  className="wx-input"
+                  aria-label="sglang-omni model"
+                  placeholder="Qwen/Qwen3-ASR-1.7B"
+                  value={draftOmniModel}
+                  onChange={(e) => setDraftOmniModel(e.target.value)}
+                />
+              </div>
+              <div className="wx-row-actions" style={{ alignItems: "center", flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="wx-btn"
+                  disabled={omniTesting}
+                  onClick={async () => {
+                    const url = draftOmniUrl.trim();
+                    const model = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
+                    setOmniTesting(true);
+                    setOmniStatusError(false);
+                    setOmniStatusText(wt.hub.omniTesting);
+                    try {
+                      const msgText = await ipc.testOmniAsrConnection(url, model);
+                      setOmniStatusError(false);
+                      setOmniStatusText(msgText);
+                    } catch (err) {
+                      setOmniStatusError(true);
+                      setOmniStatusText(String(err));
+                    } finally {
+                      setOmniTesting(false);
+                    }
+                  }}
+                >
+                  {omniTesting ? wt.hub.omniTestingBtn : wt.hub.omniTestBtn}
+                </button>
+                <button
+                  type="button"
+                  className="wx-btn primary"
+                  onClick={() => {
+                    const nextUrl = draftOmniUrl.trim();
+                    const nextModel = draftOmniModel.trim() || "Qwen/Qwen3-ASR-1.7B";
+                    void persistConfigPatch(
+                      {
+                        asr_omni_base_url: nextUrl,
+                        asr_omni_model: nextModel,
+                      },
+                      wt.hub.omniSavedToast,
+                    ).then(() => {
+                      setOmniStatusError(false);
+                      setOmniStatusText(
+                        nextUrl ? wt.hub.omniSavedText(nextUrl) : wt.hub.omniClearedText,
+                      );
+                      void refreshEngines();
+                    });
+                  }}
+                >
+                  {wt.hub.omniSaveBtn}
+                </button>
+                {omniStatusText && (
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: omniStatusError ? "#b91c1c" : "#106e5d",
+                    }}
+                  >
+                    {omniStatusText}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </SpringCollapse>
+      </div>
     </>
   );
 }

@@ -233,6 +233,7 @@ impl MeetingRecorderHandle {
             &mic_wav,
             CaptureSource::Microphone {
                 preferred: preferred_mic,
+                echo_cancel: false,
             },
             Some(Arc::clone(&preview_tx_shared)),
             Arc::clone(&paused),

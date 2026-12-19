@@ -1,4 +1,5 @@
 use crate::domain::SystemAudioCaptureStatus;
+use crate::infra::aec::{self, LoopbackRefBuffer, SystemReferenceAec};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,10 @@ pub struct AudioStopResult {
 
 #[derive(Debug, Clone)]
 pub enum CaptureSource {
-    Microphone { preferred: Option<String> },
+    Microphone {
+        preferred: Option<String>,
+        echo_cancel: bool,
+    },
     SystemLoopback,
 }
 
@@ -184,23 +188,40 @@ impl AudioCapture {
             let level_peak = Arc::new(Mutex::new(0.0_f32));
             let session_max_peak = Arc::new(Mutex::new(0.0_f32));
             let capture_sink = Arc::new(SharedCaptureSink::new(on_samples));
+            let echo_cancel_active = matches!(
+                source,
+                CaptureSource::Microphone {
+                    echo_cancel: true,
+                    ..
+                }
+            );
+            let ref_handle = if echo_cancel_active {
+                let ref_buf = Arc::new(LoopbackRefBuffer::new());
+                let handle = spawn_optional_loopback_ref_capture(Arc::clone(&ref_buf));
+                handle.map(|h| (h, Arc::new(Mutex::new(SystemReferenceAec::new(ref_buf)))))
+            } else {
+                None
+            };
+            let (ref_stream_handle, aec_state) = match ref_handle {
+                Some((h, st)) => (Some(h), Some(st)),
+                None => (None, None),
+            };
 
-            let stream_res = match open_and_play_source_stream(
+            let stream_res = open_and_play_source_stream(
                 &host,
                 source,
                 &total_samples,
                 &level_peak,
                 &session_max_peak,
                 &capture_sink,
-            ) {
-                Ok(s) => Ok(s),
-                Err(e) => Err(e),
-            };
+                aec_state.as_ref(),
+            );
 
             let stream = match stream_res {
                 Ok(s) => s,
                 Err(e) => {
                     capture_sink.close();
+                    drop(ref_stream_handle);
                     let _ = ready_tx.send(Err(e));
                     return (0, 0.0);
                 }
@@ -228,11 +249,21 @@ impl AudioCapture {
 
             if drain_tail {
                 thread::sleep(Duration::from_millis(65));
+                if let Some(ref aec_mutex) = aec_state {
+                    if let Ok(mut guard) = aec_mutex.try_lock() {
+                        let tail = guard.flush();
+                        if !tail.is_empty() {
+                            total_samples.fetch_add(tail.len(), Ordering::Relaxed);
+                            capture_sink.push_samples(tail);
+                        }
+                    }
+                }
             }
             capture_sink.mark_stopped();
             let _ = stream.pause();
             capture_sink.close();
             drop(stream);
+            drop(ref_stream_handle);
 
             let count = total_samples.load(Ordering::Relaxed);
             let max_peak = session_max_peak.lock().map(|g| *g).unwrap_or(0.0);
@@ -290,6 +321,70 @@ impl Drop for AudioCapture {
     }
 }
 
+struct LoopbackRefHandle {
+    stop_tx: Option<Sender<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl Drop for LoopbackRefHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn spawn_optional_loopback_ref_capture(ref_buf: Arc<LoopbackRefBuffer>) -> Option<LoopbackRefHandle> {
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+
+    let join = thread::spawn(move || {
+        let host = cpal::default_host();
+        let ref_sink = Arc::new(SharedCaptureSink::new(move |chunk| {
+            ref_buf.push_chunk(&chunk);
+        }));
+        let dummy_count = Arc::new(AtomicUsize::new(0));
+        let dummy_peak = Arc::new(Mutex::new(0.0_f32));
+        let dummy_max = Arc::new(Mutex::new(0.0_f32));
+
+        let stream_res = open_and_play_source_stream(
+            &host,
+            CaptureSource::SystemLoopback,
+            &dummy_count,
+            &dummy_peak,
+            &dummy_max,
+            &ref_sink,
+            None,
+        );
+        let Ok(stream) = stream_res else {
+            ref_sink.close();
+            let _ = ready_tx.send(false);
+            return;
+        };
+        let _ = ready_tx.send(true);
+        let _ = stop_rx.recv();
+        ref_sink.mark_stopped();
+        let _ = stream.pause();
+        ref_sink.close();
+        drop(stream);
+    });
+
+    match ready_rx.recv_timeout(Duration::from_millis(800)) {
+        Ok(true) => Some(LoopbackRefHandle {
+            stop_tx: Some(stop_tx),
+            join: Some(join),
+        }),
+        _ => {
+            let _ = stop_tx.send(());
+            let _ = join.join();
+            None
+        }
+    }
+}
+
 fn open_and_play_source_stream(
     host: &cpal::Host,
     source: CaptureSource,
@@ -297,6 +392,7 @@ fn open_and_play_source_stream(
     level_peak: &Arc<Mutex<f32>>,
     session_max_peak: &Arc<Mutex<f32>>,
     capture_sink: &Arc<SharedCaptureSink>,
+    aec_state: Option<&Arc<Mutex<SystemReferenceAec>>>,
 ) -> Result<cpal::Stream, String> {
     match source {
         CaptureSource::SystemLoopback => {
@@ -323,6 +419,7 @@ fn open_and_play_source_stream(
                     level_peak,
                     session_max_peak,
                     capture_sink,
+                    None,
                 )
             }
             #[cfg(not(target_os = "macos"))]
@@ -341,55 +438,88 @@ fn open_and_play_source_stream(
                     level_peak,
                     session_max_peak,
                     capture_sink,
+                    None,
                 )
             }
         }
-        CaptureSource::Microphone { preferred } => {
+        CaptureSource::Microphone { preferred, .. } => {
             let default_device = host.default_input_device();
             let default_name = default_device.as_ref().and_then(|d| d.name().ok());
-            let wants_default = match preferred.as_deref().map(str::trim) {
-                None | Some("") => true,
-                Some(wanted) => default_name.as_deref() == Some(wanted),
-            };
+            let default_output_name = host.default_output_device().and_then(|d| d.name().ok());
+            let explicit_choice = preferred
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
-            if !wants_default {
-                let preferred_device = preferred.as_ref().and_then(|wanted| {
-                    host.input_devices().ok().and_then(|mut list| {
-                        list.find(|d| d.name().ok().as_deref() == Some(wanted.as_str()))
-                    })
-                });
-                if let Some(dev) = preferred_device {
-                    let supported = dev
-                        .default_input_config()
-                        .map_err(|e| format!("获取默认麦克风配置失败: {e}"));
-                    match supported.and_then(|cfg| {
-                        build_and_play_stream(
-                            &dev,
+            if let Some(wanted) = explicit_choice {
+                if default_name.as_deref() != Some(wanted) {
+                    let preferred_device = host.input_devices().ok().and_then(|mut list| {
+                        list.find(|d| d.name().ok().as_deref() == Some(wanted))
+                    });
+                    if let Some(dev) = preferred_device {
+                        let supported = dev
+                            .default_input_config()
+                            .map_err(|e| format!("获取默认麦克风配置失败: {e}"));
+                        match supported.and_then(|cfg| {
+                            build_and_play_stream(
+                                &dev,
+                                cfg,
+                                "打开麦克风流失败",
+                                total_samples,
+                                level_peak,
+                                session_max_peak,
+                                capture_sink,
+                                aec_state,
+                            )
+                        }) {
+                            Ok(s) => return Ok(s),
+                            Err(preferred_err) => {
+                                if let Some(default_dev) = default_device {
+                                    let cfg = default_dev
+                                        .default_input_config()
+                                        .map_err(|e| format!("获取默认麦克风配置失败: {e}"))?;
+                                    return build_and_play_stream(
+                                        &default_dev,
+                                        cfg,
+                                        "打开麦克风流失败",
+                                        total_samples,
+                                        level_peak,
+                                        session_max_peak,
+                                        capture_sink,
+                                        aec_state,
+                                    );
+                                }
+                                return Err(preferred_err);
+                            }
+                        }
+                    }
+                }
+            } else if let Ok(dev_iter) = host.input_devices() {
+                let mut devices_vec: Vec<(String, cpal::Device)> = Vec::new();
+                for dev in dev_iter {
+                    if let Ok(name) = dev.name() {
+                        devices_vec.push((name, dev));
+                    }
+                }
+                let names: Vec<String> = devices_vec.iter().map(|(n, _)| n.clone()).collect();
+                if let Some(chosen_idx) = aec::choose_auto_microphone_index(
+                    &names,
+                    default_name.as_deref(),
+                    default_output_name.as_deref(),
+                ) {
+                    let (_, chosen_dev) = &devices_vec[chosen_idx];
+                    if let Ok(cfg) = chosen_dev.default_input_config() {
+                        if let Ok(s) = build_and_play_stream(
+                            chosen_dev,
                             cfg,
                             "打开麦克风流失败",
                             total_samples,
                             level_peak,
                             session_max_peak,
                             capture_sink,
-                        )
-                    }) {
-                        Ok(s) => return Ok(s),
-                        Err(preferred_err) => {
-                            if let Some(default_dev) = default_device {
-                                let cfg = default_dev
-                                    .default_input_config()
-                                    .map_err(|e| format!("获取默认麦克风配置失败: {e}"))?;
-                                return build_and_play_stream(
-                                    &default_dev,
-                                    cfg,
-                                    "打开麦克风流失败",
-                                    total_samples,
-                                    level_peak,
-                                    session_max_peak,
-                                    capture_sink,
-                                );
-                            }
-                            return Err(preferred_err);
+                            aec_state,
+                        ) {
+                            return Ok(s);
                         }
                     }
                 }
@@ -408,6 +538,7 @@ fn open_and_play_source_stream(
                 level_peak,
                 session_max_peak,
                 capture_sink,
+                aec_state,
             )
         }
     }
@@ -421,6 +552,7 @@ fn build_and_play_stream(
     level_peak: &Arc<Mutex<f32>>,
     session_max_peak: &Arc<Mutex<f32>>,
     capture_sink: &Arc<SharedCaptureSink>,
+    aec_state: Option<&Arc<Mutex<SystemReferenceAec>>>,
 ) -> Result<cpal::Stream, String> {
     let sample_format = supported.sample_format();
     let config: StreamConfig = supported.into();
@@ -431,10 +563,12 @@ fn build_and_play_stream(
     let peak_clone = Arc::clone(level_peak);
     let session_peak_clone = Arc::clone(session_max_peak);
     let sink_clone = Arc::clone(capture_sink);
+    let aec_clone = aec_state.map(Arc::clone);
 
     let stream = match sample_format {
         SampleFormat::F32 => {
             let sink = Arc::clone(&sink_clone);
+            let aec_cb = aec_clone.clone();
             device.build_input_stream(
                 &config,
                 move |data: &[f32], _| {
@@ -446,6 +580,7 @@ fn build_and_play_stream(
                         &peak_clone,
                         &session_peak_clone,
                         &sink,
+                        aec_cb.as_ref(),
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -454,6 +589,7 @@ fn build_and_play_stream(
         }
         SampleFormat::I16 => {
             let sink = Arc::clone(&sink_clone);
+            let aec_cb = aec_clone.clone();
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
@@ -470,6 +606,7 @@ fn build_and_play_stream(
                         &peak_clone,
                         &session_peak_clone,
                         &sink,
+                        aec_cb.as_ref(),
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -478,6 +615,7 @@ fn build_and_play_stream(
         }
         SampleFormat::I32 => {
             let sink = Arc::clone(&sink_clone);
+            let aec_cb = aec_clone.clone();
             device.build_input_stream(
                 &config,
                 move |data: &[i32], _| {
@@ -494,6 +632,7 @@ fn build_and_play_stream(
                         &peak_clone,
                         &session_peak_clone,
                         &sink,
+                        aec_cb.as_ref(),
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -502,6 +641,7 @@ fn build_and_play_stream(
         }
         SampleFormat::U16 => {
             let sink = Arc::clone(&sink_clone);
+            let aec_cb = aec_clone.clone();
             device.build_input_stream(
                 &config,
                 move |data: &[u16], _| {
@@ -520,6 +660,7 @@ fn build_and_play_stream(
                         &peak_clone,
                         &session_peak_clone,
                         &sink,
+                        aec_cb.as_ref(),
                     );
                 },
                 |err| eprintln!("audio stream error: {err}"),
@@ -567,11 +708,27 @@ fn push_interleaved_f32(
     peak_out: &Arc<Mutex<f32>>,
     session_max_peak: &Arc<Mutex<f32>>,
     capture_sink: &Arc<SharedCaptureSink>,
+    aec_state: Option<&Arc<Mutex<SystemReferenceAec>>>,
 ) {
     if data.is_empty() || capture_sink.is_stopped() {
         return;
     }
-    let (resampled, rms) = mix_interleaved_f32_to_16k_mono(data, channels, src_rate);
+    let (resampled, raw_rms) = mix_interleaved_f32_to_16k_mono(data, channels, src_rate);
+    let (output, rms) = if let Some(aec_mutex) = aec_state {
+        if let Ok(mut guard) = aec_mutex.try_lock() {
+            let cleaned = guard.process_chunk(&resampled);
+            if cleaned.is_empty() {
+                return;
+            }
+            let sq: f32 = cleaned.iter().map(|s| s * s).sum();
+            let clean_rms = (sq / cleaned.len() as f32).sqrt().clamp(0.0, 1.0);
+            (cleaned, clean_rms)
+        } else {
+            (resampled, raw_rms)
+        }
+    } else {
+        (resampled, raw_rms)
+    };
     if let Ok(mut peak) = peak_out.lock() {
         if rms > *peak {
             *peak = rms;
@@ -583,8 +740,8 @@ fn push_interleaved_f32(
         }
     }
 
-    total_samples.fetch_add(resampled.len(), Ordering::Relaxed);
-    capture_sink.push_samples(resampled);
+    total_samples.fetch_add(output.len(), Ordering::Relaxed);
+    capture_sink.push_samples(output);
 }
 
 /// Anti-aliased box-averaging decimation (averages all source samples inside each target 16kHz window).

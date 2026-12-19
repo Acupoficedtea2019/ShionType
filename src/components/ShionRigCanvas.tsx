@@ -317,7 +317,7 @@ export const ShionRigCanvas = memo(function ShionRigCanvas({
 
     const syncCanvas = () => {
       const s = sizeRef.current;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const dpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 4);
       const tw = Math.max(1, Math.round(s * dpr));
       const th = Math.max(1, Math.round(s * dpr));
       if (canvas.width !== tw || canvas.height !== th) {
@@ -952,12 +952,36 @@ export const ShionRigCanvas = memo(function ShionRigCanvas({
       start();
     };
 
+    let dprMql: MediaQueryList | null = null;
+    const onDprOrResize = () => {
+      if (!document.hidden) {
+        const s = syncCanvas();
+        if (media?.matches) {
+          drawStill(s);
+        } else {
+          start();
+        }
+      }
+      bindDprWatcher();
+    };
+    const bindDprWatcher = () => {
+      dprMql?.removeEventListener("change", onDprOrResize);
+      if (typeof window.matchMedia === "function") {
+        dprMql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        dprMql.addEventListener("change", onDprOrResize);
+      }
+    };
+    bindDprWatcher();
+    window.addEventListener("resize", onDprOrResize);
+
     rigListeners.add(onReady);
     start();
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
       rigListeners.delete(onReady);
+      dprMql?.removeEventListener("change", onDprOrResize);
+      window.removeEventListener("resize", onDprOrResize);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       document.removeEventListener("visibilitychange", onVisibility);
     };

@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useAppStore } from "../stores/appStore";
+import { playRubberDuckSqueak } from "../utils/rubberDuckSfx";
 import type { ShionPoseKey } from "./AppIcon";
 import { ShionSprite } from "./ShionSprite";
 
@@ -85,13 +87,27 @@ export function ShionAnimatedHero({
   size?: number;
   className?: string;
 }) {
+  const { snapshot, wt, isMeetingRecording } = useAppStore();
   const frames =
     liveState !== "idle" ? LIVE_SEQUENCES[liveState] : SCENARIO_SEQUENCES[scenario];
   const [frameIdx, setFrameIdx] = useState<number>(0);
 
+  const [squishActive, setSquishActive] = useState(false);
+  const [squishLane, setSquishLane] = useState<0 | 1>(0);
+  const [bubbleVisible, setBubbleVisible] = useState(false);
+  const squishTimerRef = useRef<number | null>(null);
+  const bubbleTimerRef = useRef<number | null>(null);
+
   useEffect(() => {
     setFrameIdx(0);
   }, [scenario, liveState]);
+
+  useEffect(() => {
+    return () => {
+      if (squishTimerRef.current !== null) window.clearTimeout(squishTimerRef.current);
+      if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (frames.length <= 1 || typeof window === "undefined") return;
@@ -147,14 +163,62 @@ export function ShionAnimatedHero({
     };
   }, [frames]);
 
-  const currentPose = frames[frameIdx % frames.length]?.pose ?? "faceLeft";
+  const handleBoop = () => {
+    const canSqueak =
+      liveState === "idle" && snapshot?.phase !== "listening" && !isMeetingRecording;
+    if (canSqueak) {
+      playRubberDuckSqueak();
+    }
+
+    setSquishActive(true);
+    setSquishLane((prev) => (prev === 0 ? 1 : 0));
+    setBubbleVisible(true);
+
+    if (squishTimerRef.current !== null) window.clearTimeout(squishTimerRef.current);
+    squishTimerRef.current = window.setTimeout(() => {
+      setSquishActive(false);
+    }, 1250);
+
+    if (bubbleTimerRef.current !== null) window.clearTimeout(bubbleTimerRef.current);
+    bubbleTimerRef.current = window.setTimeout(() => {
+      setBubbleVisible(false);
+    }, 2600);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      handleBoop();
+    }
+  };
+
+  const basePose = frames[frameIdx % frames.length]?.pose ?? "faceLeft";
+  const currentPose: ShionPoseKey = squishActive ? "faceFrontSquish" : basePose;
+  const todayCount = snapshot?.today_utterance_count ?? 0;
 
   return (
-    <ShionSprite
-      pose={currentPose}
-      size={size}
-      mirror
-      className={`shion-hero-art ${className}`.trim()}
-    />
+    <div
+      role="button"
+      tabIndex={0}
+      aria-label={wt.duckAriaLabel}
+      className={`shion-duck-stage ${className}`.trim()}
+      style={{ width: size, height: size }}
+      onClick={handleBoop}
+      onKeyDown={handleKeyDown}
+    >
+      <div
+        className={`shion-duck-bubble ${bubbleVisible ? "is-visible" : ""}`}
+        aria-live="polite"
+      >
+        {wt.duckBubble(todayCount)}
+      </div>
+      <div
+        className={`shion-duck-body ${
+          squishActive ? (squishLane === 0 ? "is-squish-a" : "is-squish-b") : ""
+        }`}
+      >
+        <ShionSprite pose={currentPose} size={size} mirror className="shion-duck-sprite" />
+      </div>
+    </div>
   );
 }

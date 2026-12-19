@@ -29,6 +29,7 @@ export function OverlayBar() {
   const [triggerMode, setTriggerMode] = useState<TriggerMode | null>(null);
   const [partialText, setPartialText] = useState<string>("");
   const [overlayStyle, setOverlayStyle] = useState<OverlayStyle>("shion");
+  const [biTranslate, setBiTranslate] = useState<boolean>(false);
   const [uiLangPref, setUiLangPref] = useState<UiLanguage>("auto");
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
@@ -71,6 +72,7 @@ export function OverlayBar() {
       setTriggerMode(snap.active_trigger_mode);
       setPartialText(snap.partial_text);
       setOverlayStyle(snap.config.overlay_style ?? "shion");
+      setBiTranslate(Boolean(snap.config.bidirectional_translate_enabled));
       setUiLangPref(snap.config.ui_language ?? "auto");
       setMeeting(snap.meeting ?? null);
     });
@@ -92,6 +94,7 @@ export function OverlayBar() {
         lastPartialLenRef.current = trimmedLen;
       }
       setOverlayStyle(snap.config.overlay_style ?? "shion");
+      setBiTranslate(Boolean(snap.config.bidirectional_translate_enabled));
       setUiLangPref(snap.config.ui_language ?? "auto");
       if (snap.meeting) {
         setMeeting((prev) => {
@@ -249,6 +252,7 @@ export function OverlayBar() {
   } else if (phase === "polishing") {
     kind = "polishing";
     displayText = ot.polishingShort;
+    if (biTranslate) badgeText = ot.tagBiTranslate;
   } else if (phase === "listening") {
     const isContinuous = triggerMode === "toggle";
     const hasDraft = Boolean(partialText.trim());
@@ -262,6 +266,9 @@ export function OverlayBar() {
     } else {
       kind = "listening";
       displayText = ot.listeningHint;
+    }
+    if (biTranslate) {
+      badgeText = badgeText ? `${ot.tagBiTranslate} · ${badgeText}` : ot.tagBiTranslate;
     }
   } else {
     kind = "listening";
