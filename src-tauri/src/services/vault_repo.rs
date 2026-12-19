@@ -34,6 +34,7 @@ pub struct EditHistoryEntryResult {
 pub struct ConfigUpdatePlan {
     pub snapshot: AppSnapshot,
     pub need_reload_asr: bool,
+    pub hotwords_changed: bool,
     pub asr_dir: String,
     pub asr_lang: String,
     pub weather_changed: bool,
@@ -1013,6 +1014,7 @@ impl VaultRepositoryService {
                 || guard.config.asr_engine_mode != config.asr_engine_mode
                 || guard.config.asr_omni_base_url.trim() != config.asr_omni_base_url.trim()
                 || guard.config.asr_omni_model.trim() != config.asr_omni_model.trim();
+            let hotwords_changed = guard.config.hotwords != config.hotwords;
             let weather_changed = guard.config.weather_enabled != config.weather_enabled
                 || guard.config.weather_city != config.weather_city;
             let startup_sync_changed = guard.config.auto_start_on_login
@@ -1035,6 +1037,7 @@ impl VaultRepositoryService {
             ConfigUpdatePlan {
                 snapshot: guard.snapshot(),
                 need_reload_asr,
+                hotwords_changed,
                 asr_dir,
                 asr_lang,
                 weather_changed,
@@ -1084,6 +1087,9 @@ impl VaultRepositoryService {
                     &omni_model_for_reload,
                 );
             });
+        } else if plan.hotwords_changed {
+            st.engines
+                .update_loaded_asr_keyterms(&plan.cfg_snapshot.hotwords);
         }
         if plan.asr_mode_changed {
             st.engines.handle_asr_mode_switch(

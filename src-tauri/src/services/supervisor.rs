@@ -82,6 +82,17 @@ impl EngineSupervisor {
         })
     }
 
+    pub fn update_loaded_asr_keyterms(&self, hotwords: &[String]) {
+        let engine_opt = self
+            .asr_engine
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
+        if let Some(engine) = engine_opt {
+            engine.set_omni_keyterms(hotwords);
+        }
+    }
+
     pub fn ensure_asr_loaded(
         &self,
         app: &AppHandle,
@@ -125,29 +136,33 @@ impl EngineSupervisor {
         let norm_lang = asr::normalize_asr_language(asr_language);
         let norm_omni_url = omni_base_url.trim();
         let norm_omni_model = omni_model.trim();
-        if let Ok(guard) = self.asr_engine.lock() {
-            if let Some(ref existing) = *guard {
-                if existing.language == norm_lang
+        let cached = self.asr_engine.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|existing| {
+                (existing.language == norm_lang
                     && existing.engine_mode == engine_mode
                     && existing.omni_base_url == norm_omni_url
-                    && existing.omni_model == norm_omni_model
-                {
-                    return Some(Arc::clone(existing));
-                }
-            }
+                    && existing.omni_model == norm_omni_model)
+                    .then(|| Arc::clone(existing))
+            })
+        });
+        if let Some(existing) = cached {
+            existing.set_omni_keyterms(hotwords);
+            return Some(existing);
         }
 
         let _load_guard = self.asr_load_lock.lock().ok()?;
-        if let Ok(guard) = self.asr_engine.lock() {
-            if let Some(ref existing) = *guard {
-                if existing.language == norm_lang
+        let cached_after_lock = self.asr_engine.lock().ok().and_then(|guard| {
+            guard.as_ref().and_then(|existing| {
+                (existing.language == norm_lang
                     && existing.engine_mode == engine_mode
                     && existing.omni_base_url == norm_omni_url
-                    && existing.omni_model == norm_omni_model
-                {
-                    return Some(Arc::clone(existing));
-                }
-            }
+                    && existing.omni_model == norm_omni_model)
+                    .then(|| Arc::clone(existing))
+            })
+        });
+        if let Some(existing) = cached_after_lock {
+            existing.set_omni_keyterms(hotwords);
+            return Some(existing);
         }
 
         if norm_omni_url.is_empty() && !asr::check_asr_models_for_mode(asr_dir, engine_mode).ready {
@@ -164,6 +179,7 @@ impl EngineSupervisor {
             norm_omni_model,
         ) {
             Ok(engine) => {
+                engine.set_omni_keyterms(hotwords);
                 let arc = Arc::new(engine);
                 if let Ok(mut guard) = self.asr_engine.lock() {
                     *guard = Some(Arc::clone(&arc));

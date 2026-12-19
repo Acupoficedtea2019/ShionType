@@ -537,6 +537,18 @@ pub(crate) fn split_audio_at_energy_valleys(
     chunks
 }
 
+pub(crate) fn resolve_omni_keyterms(stored: &[String], hotwords_csv: &str) -> Vec<String> {
+    if !stored.is_empty() {
+        return stored.to_vec();
+    }
+    let raw_terms: Vec<String> = hotwords_csv
+        .split([',', '，'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    crate::qwen3_asr_server::normalize_keyterms_for_omni(&raw_terms)
+}
+
 pub struct StreamingAsrEngine {
     online_draft: Option<OnlineRecognizer>,
     offline_precise: Option<OfflineRecognizer>,
@@ -544,6 +556,7 @@ pub struct StreamingAsrEngine {
     qwen3_gguf: Option<crate::qwen3_asr_server::Qwen3GgufBackend>,
     offline_is_qwen3: bool,
     vad_path: Option<String>,
+    omni_keyterms: std::sync::RwLock<Vec<String>>,
     pub language: String,
     pub engine_mode: AsrEngineMode,
     pub omni_base_url: String,
@@ -555,6 +568,13 @@ pub struct StreamingAsrEngine {
 impl StreamingAsrEngine {
     pub fn has_offline_precise(&self) -> bool {
         self.qwen3_omni.is_some() || self.qwen3_gguf.is_some() || self.offline_precise.is_some()
+    }
+
+    pub fn set_omni_keyterms(&self, hotwords: &[String]) {
+        let normalized = crate::qwen3_asr_server::normalize_keyterms_for_omni(hotwords);
+        if let Ok(mut guard) = self.omni_keyterms.write() {
+            *guard = normalized;
+        }
     }
     #[allow(dead_code)]
     pub fn load(raw_dir: &str, language: &str) -> Result<Self, String> {
@@ -791,6 +811,8 @@ impl StreamingAsrEngine {
             (None, false) => unreachable!(),
         };
 
+        let initial_omni_keyterms = resolve_omni_keyterms(&[], default_hotwords_csv);
+
         Ok(Self {
             online_draft,
             offline_precise,
@@ -798,6 +820,7 @@ impl StreamingAsrEngine {
             qwen3_gguf,
             offline_is_qwen3,
             vad_path,
+            omni_keyterms: std::sync::RwLock::new(initial_omni_keyterms),
             language: norm_lang,
             engine_mode: mode,
             omni_base_url: trimmed_omni_url,
@@ -866,12 +889,12 @@ impl StreamingAsrEngine {
         };
         let lang_opt = qwen3_language_option(&self.language);
         let omni_keyterms: Vec<String> = if self.qwen3_omni.is_some() {
-            let raw_terms: Vec<String> = hotwords_csv
-                .split([',', '，'])
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            crate::qwen3_asr_server::normalize_keyterms_for_omni(&raw_terms)
+            let stored = self
+                .omni_keyterms
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            resolve_omni_keyterms(&stored, hotwords_csv)
         } else {
             Vec::new()
         };
@@ -2273,6 +2296,35 @@ mod tests {
         let many: Vec<String> = (0..40).map(|i| format!("CustomTerm{i}")).collect();
         let capped = build_qwen3_hotwords_csv(&many);
         assert!(capped.chars().count() <= 64);
+    }
+
+    #[test]
+    fn resolve_omni_keyterms_preserves_up_to_20_items_beyond_csv_cap() {
+        let mut raw_hotwords = vec![
+            "Claude <= 克劳德".to_string(),
+            "claude".to_string(),
+            "超长术语ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".to_string(),
+        ];
+        for i in 0..25 {
+            raw_hotwords.push(format!("OmniKeyterm{i:02}"));
+        }
+
+        let csv = build_qwen3_hotwords_csv(&raw_hotwords);
+        assert!(csv.chars().count() <= 64);
+        assert!(csv.split(',').count() <= 8);
+
+        let stored = crate::qwen3_asr_server::normalize_keyterms_for_omni(&raw_hotwords);
+        let resolved = resolve_omni_keyterms(&stored, &csv);
+        assert_eq!(resolved.len(), 20);
+        let total_chars: usize = resolved.iter().map(|s| s.chars().count()).sum();
+        assert!(total_chars > 64);
+        assert!(resolved.iter().all(|s| s.chars().count() <= 30));
+        assert_eq!(resolved[0], "Claude");
+        assert!(!resolved.iter().any(|s| s.contains("<=")));
+
+        // When no stored slice is set, fallback still parses hotwords_csv.
+        let fallback = resolve_omni_keyterms(&[], "Alpha,Beta");
+        assert_eq!(fallback, vec!["Alpha".to_string(), "Beta".to_string()]);
     }
 
     #[test]
