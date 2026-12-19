@@ -860,6 +860,227 @@ fn tidy_chinese_punctuation(input: &str) -> String {
         .to_string()
 }
 
+fn fold_for_bigram_anchor(text: &str) -> Vec<char> {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn fold_ascii_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let w = std::mem::take(&mut cur);
+            if w.len() >= 2 {
+                words.push(w);
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_cjk_ideograph_for_anchor(ch: char) -> bool {
+    ('\u{3400}'..='\u{9FFF}').contains(&ch) || ('\u{F900}'..='\u{FAFF}').contains(&ch)
+}
+
+fn contains_str_subslice(haystack: &[String], needle: &[String]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn collect_bigrams(chars: &[char]) -> std::collections::HashSet<(char, char)> {
+    let mut set = std::collections::HashSet::with_capacity(chars.len());
+    for w in chars.windows(2) {
+        set.insert((w[0], w[1]));
+    }
+    set
+}
+
+fn split_commentary_sentences(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut seg_start = 0_usize;
+
+    let push_trimmed = |spans: &mut Vec<(usize, usize)>, s: usize, e: usize| {
+        if s >= e {
+            return;
+        }
+        let slice = &text[s..e];
+        let lead = slice.len() - slice.trim_start().len();
+        let trail = slice.len() - slice.trim_end().len();
+        let ts = s + lead;
+        let te = e.saturating_sub(trail);
+        if ts < te {
+            spans.push((ts, te));
+        }
+    };
+
+    for (idx, &(b_pos, ch)) in chars.iter().enumerate() {
+        let is_break = if matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n') {
+            true
+        } else if ch == '.' {
+            let next_is_boundary = chars
+                .get(idx + 1)
+                .is_none_or(|&(_, n)| n.is_whitespace());
+            let prefix = text[seg_start..b_pos].trim_start();
+            let is_list_marker = !prefix.is_empty()
+                && prefix.len() <= 3
+                && prefix.bytes().all(|b| b.is_ascii_digit());
+            next_is_boundary && !is_list_marker
+        } else {
+            false
+        };
+
+        if is_break {
+            let seg_end = if ch == '\n' {
+                b_pos
+            } else {
+                b_pos + ch.len_utf8()
+            };
+            push_trimmed(&mut spans, seg_start, seg_end);
+            seg_start = b_pos + ch.len_utf8();
+        }
+    }
+    push_trimmed(&mut spans, seg_start, text.len());
+    spans
+}
+
+fn contains_char_subslice(haystack: &[char], needle: &[char]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Trims leading/trailing LLM commentary sentences outside the span of sentences anchored to
+/// `raw_input` via folded character bigram overlap (Voxt `cleanedSpan` heuristic).
+/// Fails open (returns `output` unchanged) for short inputs, single-sentence outputs,
+/// or wholesale rewrites where no sentence anchors.
+pub fn strip_llm_commentary_span(output: &str, raw_input: &str) -> String {
+    let raw_folded = fold_for_bigram_anchor(raw_input);
+    if raw_folded.len() < 2 {
+        return output.to_string();
+    }
+    let spans = split_commentary_sentences(output);
+    if spans.len() <= 1 {
+        return output.to_string();
+    }
+
+    let raw_arabic = normalize_cn_numbers_to_arabic(raw_input);
+    let raw_arabic_folded = fold_for_bigram_anchor(&raw_arabic);
+    let mut raw_bigrams = collect_bigrams(&raw_folded);
+    if raw_arabic_folded != raw_folded {
+        raw_bigrams.extend(collect_bigrams(&raw_arabic_folded));
+    }
+    if raw_bigrams.is_empty() {
+        return output.to_string();
+    }
+
+    let raw_has_time_or_num_cue = raw_input.chars().any(|c| {
+        c.is_ascii_digit()
+            || matches!(
+                c,
+                '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                    | '十' | '百' | '千' | '万' | '点' | '半'
+            )
+    });
+
+    let raw_words = fold_ascii_words(raw_input);
+    let raw_word_set: std::collections::HashSet<&str> =
+        raw_words.iter().map(String::as_str).collect();
+    let mut first_anchor: Option<usize> = None;
+    let mut last_anchor: Option<usize> = None;
+
+    for (idx, &(s, e)) in spans.iter().enumerate() {
+        let sent_text = &output[s..e];
+        let sent_folded = fold_for_bigram_anchor(sent_text);
+        if sent_folded.len() < 2 {
+            continue;
+        }
+        let sent_cjk = sent_folded
+            .iter()
+            .filter(|c| is_cjk_ideograph_for_anchor(**c))
+            .count();
+        let sent_words = fold_ascii_words(sent_text);
+        let use_ascii_word_anchor =
+            !sent_words.is_empty() && (sent_cjk < 2 || (sent_words.len() >= 3 && sent_cjk * 2 < sent_words.len()));
+
+        let anchored = if use_ascii_word_anchor {
+            if sent_words.len() < 2 {
+                false
+            } else if contains_str_subslice(&raw_words, &sent_words) {
+                true
+            } else {
+                let matched = sent_words
+                    .iter()
+                    .filter(|w| raw_word_set.contains(w.as_str()))
+                    .count();
+                let threshold = if sent_words.len() >= 4 { 0.45 } else { 0.60 };
+                (matched as f64) / (sent_words.len() as f64) >= threshold
+            }
+        } else {
+            let exact_sub = contains_char_subslice(&raw_folded, &sent_folded)
+                || (raw_arabic_folded != raw_folded
+                    && contains_char_subslice(&raw_arabic_folded, &sent_folded));
+            if exact_sub {
+                true
+            } else {
+                let total_bg = sent_folded.len() - 1;
+                let matched = sent_folded
+                    .windows(2)
+                    .filter(|w| raw_bigrams.contains(&(w[0], w[1])))
+                    .count();
+                let threshold = if sent_folded.len() >= 4 { 0.45 } else { 0.60 };
+                let full_ok = (matched as f64) / (total_bg as f64) >= threshold;
+                if full_ok {
+                    true
+                } else if raw_has_time_or_num_cue && sent_folded.iter().any(|c| c.is_ascii_digit()) {
+                    let non_digit: Vec<char> = sent_folded
+                        .iter()
+                        .copied()
+                        .filter(|c| !c.is_ascii_digit())
+                        .collect();
+                    if non_digit.len() >= 4 {
+                        let nd_total = non_digit.len() - 1;
+                        let nd_matched = non_digit
+                            .windows(2)
+                            .filter(|w| raw_bigrams.contains(&(w[0], w[1])))
+                            .count();
+                        (nd_matched as f64) / (nd_total as f64) >= 0.55
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if anchored {
+            if first_anchor.is_none() {
+                first_anchor = Some(idx);
+            }
+            last_anchor = Some(idx);
+        }
+    }
+
+    let (Some(first), Some(last)) = (first_anchor, last_anchor) else {
+        return output.to_string();
+    };
+    if first == 0 && last == spans.len() - 1 {
+        return output.to_string();
+    }
+    output[spans[first].0..spans[last].1].to_string()
+}
+
 /// Deterministic post-cleaner applied after quick dictation LLM output (and local fallback)
 /// to catch residual hesitation fillers, stutters, and un-normalized explicit numbers/specs.
 pub fn post_clean_dictation_output(text: &str) -> String {
@@ -2102,5 +2323,65 @@ mod tests {
             "桥下垂直净空15米。"
         );
         assert_eq!(sanitize_asr_raw_output("《》桥下"), "桥下");
+    }
+
+    #[test]
+    fn strip_llm_commentary_span_trims_chatter_and_preserves_valid_outputs() {
+        assert_eq!(
+            strip_llm_commentary_span(
+                "好的，已为您整理如下：\n明天上午 9 点开会。\n（已删除口水词）",
+                "呃明天上午九点开会"
+            ),
+            "明天上午 9 点开会。"
+        );
+        assert_eq!(
+            strip_llm_commentary_span(
+                "Sure, here is the cleaned text:\nLet's ship the release tomorrow morning.\nHope this helps!",
+                "um let's ship the release tomorrow morning"
+            ),
+            "Let's ship the release tomorrow morning."
+        );
+        assert_eq!(
+            strip_llm_commentary_span(
+                "已整理：\n2026年12月18日开会。\n（完）",
+                "二零二六年十二月十八日开会"
+            ),
+            "2026年12月18日开会。"
+        );
+        assert_eq!(
+            strip_llm_commentary_span(
+                "明天 14:30 开会。\n顺便带上电脑。\n（已优化格式）",
+                "呃明天下午两点半开会，顺便带上电脑"
+            ),
+            "明天 14:30 开会。\n顺便带上电脑。"
+        );
+        // Preserve multi-item numbered list outputs intact.
+        let list_out = "我姓章，有 6 位密码：\n1. 先修一下热键。\n2. 去掉那个笔记本。\n3. 重新测试一遍。";
+        assert_eq!(
+            strip_llm_commentary_span(
+                list_out,
+                "嗯我姓章立早章有六位密码第一点先修一下热键第二点去掉那个笔记本第三点重新测试一遍"
+            ),
+            list_out
+        );
+        // Preserve single-sentence outputs, short inputs, and unanchored wholesale rewrites.
+        assert_eq!(strip_llm_commentary_span("我姓章。", "我姓章立早章"), "我姓章。");
+        assert_eq!(strip_llm_commentary_span("2026年12月18日", "二零二六年十二月十八日"), "2026年12月18日");
+        assert_eq!(strip_llm_commentary_span("说明。\n好的。", "a"), "说明。\n好的。");
+        let rewrite = "Completely different phrasing.\nAnother unrelated sentence.";
+        assert_eq!(strip_llm_commentary_span(rewrite, "今天天气真不错"), rewrite);
+        // Preserve interior short connectors between anchored sentences.
+        assert_eq!(
+            strip_llm_commentary_span(
+                "好的，已整理：\n明天开会。\n嗯。\n后天发布。\n以上。",
+                "明天开会后天发布"
+            ),
+            "明天开会。\n嗯。\n后天发布。"
+        );
+        // Preserve leading newline when all sentences anchor (list continuation).
+        assert_eq!(
+            strip_llm_commentary_span("\n2. 接着说第二点。\n3. 最后补充第三点。", "接着说第二点最后补充第三点"),
+            "\n2. 接着说第二点。\n3. 最后补充第三点。"
+        );
     }
 }
