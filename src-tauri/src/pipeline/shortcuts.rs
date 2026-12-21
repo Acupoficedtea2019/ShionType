@@ -110,10 +110,11 @@ impl TextStage for DynamicCmdAndCalcStage {
         }
 
         if ctx.voice_transform_cmd.is_none() && ctx.bidirectional_translate_enabled {
+            let pair = ctx.bidirectional_translate_pair;
             ctx.voice_transform_cmd = Some(extensions::VoiceTransformCommand {
-                kind: extensions::VoiceTransformKind::BidirectionalZhEn,
+                kind: extensions::VoiceTransformKind::Bidirectional { pair },
                 payload: ctx.pre_corrected.clone(),
-                label: "中英互译".to_string(),
+                label: pair.label_zh().to_string(),
             });
         }
         StageFlow::Continue

@@ -2037,10 +2037,7 @@ pub fn detect_system_language() -> &'static str {
                 if cleaned.is_empty() {
                     continue;
                 }
-                if cleaned.starts_with("zh") {
-                    return "zh";
-                }
-                return "en";
+                return super::match_supported_locale(&cleaned);
             }
         }
     }
@@ -2049,10 +2046,7 @@ pub fn detect_system_language() -> &'static str {
         if let Ok(val) = std::env::var(var) {
             let normalized = val.trim().to_ascii_lowercase();
             if !normalized.is_empty() {
-                if normalized.starts_with("zh") {
-                    return "zh";
-                }
-                return "en";
+                return super::match_supported_locale(&normalized);
             }
         }
     }

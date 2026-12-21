@@ -1806,6 +1806,7 @@ async fn commit_quick_segment(
                     rt.config.smart_calc_enabled,
                     rt.config.smart_voice_commands_enabled,
                     rt.config.bidirectional_translate_enabled,
+                    rt.config.bidirectional_translate_pair,
                     rt.config.weather_enabled,
                     rt.config.use_unicode_typing,
                     rt.config.paste_restore_delay_ms,
@@ -1831,6 +1832,7 @@ async fn commit_quick_segment(
         smart_calc_enabled,
         smart_voice_commands_enabled,
         bidirectional_translate_enabled,
+        bidirectional_translate_pair,
         weather_enabled,
         use_unicode,
         delay_ms,
@@ -1883,7 +1885,8 @@ async fn commit_quick_segment(
         app_context.clone(),
         mem_store_snap,
     )
-    .with_bidirectional_translate(bidirectional_translate_enabled);
+    .with_bidirectional_translate(bidirectional_translate_enabled)
+    .with_bidirectional_translate_pair(bidirectional_translate_pair);
 
     let Some(outcome) = run_cancellable(token.cancel_receiver(), TextPipeline::run(&mut ctx)).await
     else {

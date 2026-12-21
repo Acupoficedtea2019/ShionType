@@ -2243,13 +2243,17 @@ pub fn run_hotkey_wake_daemon() {
 pub fn detect_system_language() -> &'static str {
     let lang_id = unsafe { GetUserDefaultUILanguage() };
     let primary_lang = lang_id & 0x03FF;
-    if primary_lang == 0x04 {
-        return "zh";
+    match primary_lang {
+        0x04 => return "zh",
+        0x15 => return "pl",
+        0x11 => return "ja",
+        0x12 => return "ko",
+        0x07 => return "de",
+        0x0C => return "fr",
+        _ => {}
     }
     if let Ok(env_lang) = std::env::var("LANG").or_else(|_| std::env::var("LC_ALL")) {
-        if env_lang.trim().to_ascii_lowercase().starts_with("zh") {
-            return "zh";
-        }
+        return super::match_supported_locale(&env_lang);
     }
     "en"
 }

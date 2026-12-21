@@ -163,22 +163,56 @@ pub fn tray_labels(
     &'static str,
     &'static str,
 ) {
-    if lang == "zh" {
-        (
+    match lang {
+        "zh" => (
             "开始/停止语音输入",
             "快捷键全局生效（暂停/恢复）",
             "预览悬浮球",
             "打开设置主窗口",
             "退出 ShionType",
-        )
-    } else {
-        (
+        ),
+        "pl" => (
+            "Rozpocznij/Zatrzymaj dyktowanie",
+            "Skróty globalne (wstrzymaj/wznów)",
+            "Podgląd pływającej kapsuły",
+            "Otwórz ustawienia",
+            "Zakończ ShionType",
+        ),
+        "ja" => (
+            "音声入力を開始/停止",
+            "グローバルショートカット（一時停止/再開）",
+            "フローティングバーを表示",
+            "設定ウィンドウを開く",
+            "ShionType を終了",
+        ),
+        "ko" => (
+            "음성 입력 시작/중지",
+            "전역 단축키 (일시 정지/재개)",
+            "플로팅 캡슐 미리 보기",
+            "설정 창 열기",
+            "ShionType 종료",
+        ),
+        "de" => (
+            "Spracheingabe starten/stoppen",
+            "Globale Kürzel (Pause/Fortsetzen)",
+            "Schwebekapsel anzeigen",
+            "Einstellungen öffnen",
+            "ShionType beenden",
+        ),
+        "fr" => (
+            "Démarrer/Arrêter la dictée",
+            "Raccourcis globaux (pause/reprise)",
+            "Afficher la bulle flottante",
+            "Ouvrir les paramètres",
+            "Quitter ShionType",
+        ),
+        _ => (
             "Start/Stop Voice Input",
             "Global Hotkeys (Pause/Resume)",
             "Preview Floating Orb",
             "Open Settings",
             "Quit ShionType",
-        )
+        ),
     }
 }
 

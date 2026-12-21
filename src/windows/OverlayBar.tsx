@@ -7,6 +7,7 @@ import {
 import { detectBrowserLanguage, getMessages, resolveUiLanguage } from "../i18n";
 import type {
   AppPhase,
+  BidirectionalTranslatePair,
   MeetingLiveState,
   OverlayStyle,
   OverlayTransientToast,
@@ -30,6 +31,7 @@ export function OverlayBar() {
   const [partialText, setPartialText] = useState<string>("");
   const [overlayStyle, setOverlayStyle] = useState<OverlayStyle>("shion");
   const [biTranslate, setBiTranslate] = useState<boolean>(false);
+  const [biTranslatePair, setBiTranslatePair] = useState<BidirectionalTranslatePair>("zh_en");
   const [uiLangPref, setUiLangPref] = useState<UiLanguage>("auto");
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
@@ -63,7 +65,7 @@ export function OverlayBar() {
     void ipc
       .getSystemLanguage()
       .then((lang) => {
-        setSystemLang(lang === "zh" ? "zh" : "en");
+        setSystemLang(resolveUiLanguage(lang, detectBrowserLanguage()));
       })
       .catch(() => {});
 
@@ -73,6 +75,7 @@ export function OverlayBar() {
       setPartialText(snap.partial_text);
       setOverlayStyle(snap.config.overlay_style ?? "shion");
       setBiTranslate(Boolean(snap.config.bidirectional_translate_enabled));
+      setBiTranslatePair(snap.config.bidirectional_translate_pair ?? "zh_en");
       setUiLangPref(snap.config.ui_language ?? "auto");
       setMeeting(snap.meeting ?? null);
     });
@@ -95,6 +98,7 @@ export function OverlayBar() {
       }
       setOverlayStyle(snap.config.overlay_style ?? "shion");
       setBiTranslate(Boolean(snap.config.bidirectional_translate_enabled));
+      setBiTranslatePair(snap.config.bidirectional_translate_pair ?? "zh_en");
       setUiLangPref(snap.config.ui_language ?? "auto");
       if (snap.meeting) {
         setMeeting((prev) => {
@@ -252,7 +256,7 @@ export function OverlayBar() {
   } else if (phase === "polishing") {
     kind = "polishing";
     displayText = ot.polishingShort;
-    if (biTranslate) badgeText = ot.tagBiTranslate;
+    if (biTranslate) badgeText = ot.tagBiTranslatePairs[biTranslatePair] ?? ot.tagBiTranslate;
   } else if (phase === "listening") {
     const isContinuous = triggerMode === "toggle";
     const hasDraft = Boolean(partialText.trim());
@@ -268,7 +272,8 @@ export function OverlayBar() {
       displayText = ot.listeningHint;
     }
     if (biTranslate) {
-      badgeText = badgeText ? `${ot.tagBiTranslate} · ${badgeText}` : ot.tagBiTranslate;
+      const pairTag = ot.tagBiTranslatePairs[biTranslatePair] ?? ot.tagBiTranslate;
+      badgeText = badgeText ? `${pairTag} · ${badgeText}` : pairTag;
     }
   } else {
     kind = "listening";

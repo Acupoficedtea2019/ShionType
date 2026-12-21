@@ -21,7 +21,6 @@ export function AppearanceTab() {
     msg,
     wt,
     systemLang,
-    resolvedLang,
     audioLevel,
     draftDelay,
     setDraftDelay,
@@ -148,18 +147,12 @@ export function AppearanceTab() {
               previewStage === "listen"
                 ? msg.overlay.listeningHint
                 : previewStage === "record"
-                  ? resolvedLang === "zh"
-                    ? "帮我把刚才的接口重构成流式输出"
-                    : "Refactor that endpoint to streaming output"
+                  ? wt.appearance.previewSampleRecord
                   : previewStage === "polish"
                     ? msg.overlay.polishingShort
                     : previewStage === "privacy"
-                      ? resolvedLang === "zh"
-                        ? "6 位隐私锁保护中，闭眼不偷看"
-                        : "Privacy vault protected"
-                      : resolvedLang === "zh"
-                        ? "帮我把刚才的接口重构为流式输出。"
-                        : "Refactor that endpoint to streaming output."
+                      ? wt.appearance.previewSamplePrivacy
+                      : wt.appearance.previewSampleDone
             }
             badgeText={
               previewStage === "record" ? msg.overlay.tagDraft : undefined
@@ -244,6 +237,11 @@ export function AppearanceTab() {
               <option value="auto">{msg.languageOptions.auto}</option>
               <option value="zh">{msg.languageOptions.zh}</option>
               <option value="en">{msg.languageOptions.en}</option>
+              <option value="pl">{msg.languageOptions.pl}</option>
+              <option value="ja">{msg.languageOptions.ja}</option>
+              <option value="ko">{msg.languageOptions.ko}</option>
+              <option value="de">{msg.languageOptions.de}</option>
+              <option value="fr">{msg.languageOptions.fr}</option>
             </select>
             <SelectChevron />
           </div>
@@ -452,7 +450,7 @@ export function AppearanceTab() {
             <button
               type="button"
               className="wx-btn-icon"
-              title={resolvedLang === "zh" ? "复制结果" : "Copy"}
+              title={wt.voice.copyResultTitle}
               onClick={() => {
                 void navigator.clipboard.writeText(snapshot.polished_text);
                 showToast(wt.toasts.copiedClipboard);

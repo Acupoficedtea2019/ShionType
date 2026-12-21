@@ -20,8 +20,15 @@ export type TriggerMode = "hold" | "toggle" | "review";
 export type LlmTier = "2b" | "4b" | "9b";
 export type LlmBackend = "cuda" | "metal" | "qnn_npu" | "opencl" | "vulkan" | "cpu";
 export type DownloadMirror = "cn_mirror" | "github_official" | "custom" | "local_offline";
-export type UiLanguage = "auto" | "zh" | "en";
-export type ResolvedLanguage = "zh" | "en";
+export type UiLanguage = "auto" | "zh" | "en" | "pl" | "ja" | "ko" | "de" | "fr";
+export type ResolvedLanguage = "zh" | "en" | "pl" | "ja" | "ko" | "de" | "fr";
+export type BidirectionalTranslatePair =
+  | "zh_en"
+  | "zh_pl"
+  | "zh_ja"
+  | "zh_ko"
+  | "zh_de"
+  | "zh_fr";
 export type OverlayStyle = "shion" | "minimal";
 export type EngineSource = "local" | "cloud";
 export type RecordScope = "local" | "cloud";
@@ -175,6 +182,7 @@ export interface AppConfig {
   hotkey_wake_daemon_enabled?: boolean;
   echo_cancellation_enabled?: boolean;
   bidirectional_translate_enabled?: boolean;
+  bidirectional_translate_pair?: BidirectionalTranslatePair;
   selected_mic: string | null;
 }
 

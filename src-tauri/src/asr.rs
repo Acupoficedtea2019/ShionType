@@ -329,8 +329,11 @@ pub fn normalize_asr_language(lang: &str) -> &'static str {
         "zh" => "zh",
         "yue" => "yue",
         "en" => "en",
+        "pl" => "pl",
         "ja" => "ja",
         "ko" => "ko",
+        "de" => "de",
+        "fr" => "fr",
         _ => "auto",
     }
 }
@@ -368,8 +371,11 @@ fn qwen3_language_option(norm_lang: &str) -> Option<&'static str> {
         "zh" => Some("Chinese"),
         "yue" => Some("Cantonese"),
         "en" => Some("English"),
+        "pl" => Some("Polish"),
         "ja" => Some("Japanese"),
         "ko" => Some("Korean"),
+        "de" => Some("German"),
+        "fr" => Some("French"),
         _ => None,
     }
 }
@@ -2238,7 +2244,17 @@ mod tests {
         assert_eq!(normalize_asr_language("zh"), "zh");
         assert_eq!(normalize_asr_language("YUE"), "yue");
         assert_eq!(normalize_asr_language("en"), "en");
+        assert_eq!(normalize_asr_language("PL"), "pl");
+        assert_eq!(normalize_asr_language("ja"), "ja");
+        assert_eq!(normalize_asr_language("ko"), "ko");
+        assert_eq!(normalize_asr_language("de"), "de");
+        assert_eq!(normalize_asr_language("FR"), "fr");
         assert_eq!(normalize_asr_language("unknown"), "auto");
+        assert_eq!(qwen3_language_option("pl"), Some("Polish"));
+        assert_eq!(qwen3_language_option("de"), Some("German"));
+        assert_eq!(qwen3_language_option("fr"), Some("French"));
+        assert_eq!(qwen3_language_option("ja"), Some("Japanese"));
+        assert_eq!(qwen3_language_option("ko"), Some("Korean"));
     }
 
     #[test]

@@ -1,10 +1,11 @@
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useState } from "react";
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { ipc, listenEvent } from "./services/ipc";
-import { detectBrowserLanguage, resolveUiLanguage } from "./i18n";
+import { detectBrowserLanguage, getMessages, resolveUiLanguage } from "./i18n";
 import { AppIcon, SHION_AVATAR } from "./components/AppIcon";
 import type { AppSnapshot, ResolvedLanguage } from "./types";
 import { MainWorkbench } from "./windows/MainWorkbench";
 import { OverlayBar } from "./windows/OverlayBar";
+import { SetupOnboarding } from "./windows/SetupOnboarding";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -34,11 +35,11 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
       return this.props.children;
     }
 
-    const isZh = this.props.systemLang === "zh";
+    const bt = getMessages(this.props.systemLang).boot;
     return (
       <BootShellShell
-        isZh={isZh}
-        title={isZh ? "界面渲染遇到异常" : "UI Render Error"}
+        systemLang={this.props.systemLang}
+        title={bt.renderErrorTitle}
         detail={this.state.errorMessage}
         isError
         onRetry={() => window.location.reload()}
@@ -48,19 +49,21 @@ class AppErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState>
 }
 
 function BootShellShell({
-  isZh,
+  systemLang,
   title,
   detail,
   isError,
   onRetry,
 }: {
-  isZh: boolean;
+  systemLang: ResolvedLanguage;
   title: string;
   detail: string;
   isError: boolean;
   onRetry?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const msg = getMessages(systemLang);
+  const bt = msg.boot;
 
   return (
     <div className="wx-shell wx-boot-shell">
@@ -68,7 +71,7 @@ function BootShellShell({
         <button
           type="button"
           className="wx-win-btn"
-          aria-label={isZh ? "最小化" : "Minimize"}
+          aria-label={msg.onboarding.btnMinimizeAria}
           onClick={() => void ipc.minimizeMainWindow().catch(() => {})}
         >
           <AppIcon name="minimize" size={13} />
@@ -76,7 +79,7 @@ function BootShellShell({
         <button
           type="button"
           className="wx-win-btn close"
-          aria-label={isZh ? "关闭窗口" : "Close"}
+          aria-label={msg.onboarding.btnCloseAria}
           onClick={() => void ipc.hideMainWindow().catch(() => window.close())}
         >
           <AppIcon name="close" size={13} />
@@ -93,7 +96,7 @@ function BootShellShell({
             <div className="wx-boot-actions">
               {onRetry && (
                 <button type="button" className="wx-btn primary" onClick={onRetry}>
-                  {isZh ? "重新加载" : "Reload"}
+                  {bt.btnReload}
                 </button>
               )}
               <button
@@ -106,7 +109,7 @@ function BootShellShell({
                   });
                 }}
               >
-                {copied ? (isZh ? "已复制" : "Copied") : isZh ? "复制报错" : "Copy Error"}
+                {copied ? bt.btnCopied : bt.btnCopyError}
               </button>
             </div>
           )}
@@ -121,12 +124,17 @@ export function App() {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [systemLang, setSystemLang] = useState<ResolvedLanguage>(() => detectBrowserLanguage());
+  const [showOnboarding, setShowOnboarding] = useState<boolean>(false);
+  const [workbenchInitialTab, setWorkbenchInitialTab] = useState<"voice" | "engine" | undefined>(
+    undefined,
+  );
+  const onboardingDecidedRef = useRef<boolean>(false);
 
   useEffect(() => {
     void ipc
       .getSystemLanguage()
       .then((lang) => {
-        setSystemLang(lang === "zh" ? "zh" : "en");
+        setSystemLang(resolveUiLanguage(lang, detectBrowserLanguage()));
       })
       .catch(() => {});
   }, []);
@@ -139,6 +147,10 @@ export function App() {
       try {
         const snap = await ipc.getSnapshot();
         if (!cancelledRef.current) {
+          if (!onboardingDecidedRef.current) {
+            onboardingDecidedRef.current = true;
+            setShowOnboarding(Boolean(snap.setup_required));
+          }
           setSnapshot(snap);
           setBootError(null);
         }
@@ -200,7 +212,7 @@ export function App() {
   useEffect(() => {
     if (isOverlay || !snapshot) return;
     const active = resolveUiLanguage(snapshot.config.ui_language, systemLang);
-    document.documentElement.lang = active === "zh" ? "zh-CN" : "en";
+    document.documentElement.lang = active === "zh" ? "zh-CN" : active;
   }, [isOverlay, snapshot, systemLang]);
 
   if (isOverlay) {
@@ -208,18 +220,12 @@ export function App() {
   }
 
   if (!snapshot) {
-    const isZh = systemLang === "zh";
+    const bt = getMessages(systemLang).boot;
     return (
       <BootShellShell
-        isZh={isZh}
-        title={bootError ? (isZh ? "启动初始化失败" : "Startup Failed") : "ShionType"}
-        detail={
-          bootError
-            ? bootError
-            : isZh
-              ? "正在连接本地语音引擎与配置中心..."
-              : "Connecting to local speech runtime..."
-        }
+        systemLang={systemLang}
+        title={bootError ? bt.bootFailedTitle : bt.bootTitle}
+        detail={bootError ? bootError : bt.bootConnecting}
         isError={Boolean(bootError)}
         onRetry={() => void loadInitialSnapshot({ current: false })}
       />
@@ -228,10 +234,21 @@ export function App() {
 
   return (
     <AppErrorBoundary systemLang={systemLang}>
-      <MainWorkbench
-        systemLang={systemLang}
-        initialTab={snapshot.setup_required ? "engine" : undefined}
-      />
+      {showOnboarding ? (
+        <SetupOnboarding
+          snapshot={snapshot}
+          systemLang={systemLang}
+          onComplete={(targetTab, refreshedSnapshot) => {
+            if (refreshedSnapshot) {
+              setSnapshot(refreshedSnapshot);
+            }
+            setWorkbenchInitialTab(targetTab);
+            setShowOnboarding(false);
+          }}
+        />
+      ) : (
+        <MainWorkbench systemLang={systemLang} initialTab={workbenchInitialTab} />
+      )}
     </AppErrorBoundary>
   );
 }

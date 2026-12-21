@@ -124,7 +124,7 @@ impl AssetInstallerService {
         let app_clone = app.clone();
         let is_cloud_setup = request.engine_source == EngineSource::Cloud;
         let is_asr_only = request.asr_only && !is_cloud_setup;
-        let include_qwen3_06b = !is_asr_only && !is_cloud_setup && request.include_qwen3_asr_06b;
+        let include_qwen3_06b = !is_cloud_setup && request.include_qwen3_asr_06b;
         let include_virtual_audio = cfg!(target_os = "macos") && request.install_virtual_audio;
 
         tauri::async_runtime::spawn(async move {
@@ -468,6 +468,38 @@ impl AssetInstallerService {
     }
 }
 
+fn setup_step_weight(id: &str) -> f64 {
+    match id {
+        "env" => 3.0,
+        "llama" => 12.0,
+        "asr" => 15.0,
+        "qwen3_06b" => 28.0,
+        "llm" => 34.0,
+        "virtual_audio" => 5.0,
+        "verify" => 8.0,
+        _ => 10.0,
+    }
+}
+
+fn compute_weighted_overall_percent(
+    steps: &[installer::SetupStepProgress],
+    finished: bool,
+    failed: bool,
+) -> f64 {
+    if finished && !failed {
+        return 100.0;
+    }
+    let total_weight: f64 = steps.iter().map(|s| setup_step_weight(&s.id)).sum();
+    if total_weight <= 0.0 {
+        return 0.0;
+    }
+    let done_weight: f64 = steps
+        .iter()
+        .map(|s| setup_step_weight(&s.id) * (s.percent.clamp(0.0, 100.0) / 100.0))
+        .sum();
+    ((done_weight / total_weight) * 100.0).clamp(0.0, 100.0)
+}
+
 fn emit_setup_state(
     app: &AppHandle,
     steps: &[installer::SetupStepProgress],
@@ -476,9 +508,7 @@ fn emit_setup_state(
     failed: bool,
     error_message: Option<String>,
 ) {
-    let total_weight = steps.len().max(1) as f64 * 100.0;
-    let sum_pct: f64 = steps.iter().map(|s| s.percent.clamp(0.0, 100.0)).sum();
-    let overall_percent = ((sum_pct / total_weight) * 100.0).clamp(0.0, 100.0);
+    let overall_percent = compute_weighted_overall_percent(steps, finished, failed);
     let _ = app.emit(
         "setup-progress",
         installer::SetupProgressEvent {
@@ -604,7 +634,8 @@ fn initial_setup_steps_for_options(
     paraformer_only_asr: bool,
 ) -> Vec<installer::SetupStepProgress> {
     let is_asr_only = asr_only && !is_cloud_setup;
-    let want_qwen3 = !is_asr_only && !is_cloud_setup && include_qwen3_asr_06b;
+    let want_qwen3 = !is_cloud_setup && include_qwen3_asr_06b;
+    let need_runtime = !is_asr_only || want_qwen3;
 
     let mut steps = vec![installer::SetupStepProgress {
         id: "env".to_string(),
@@ -617,11 +648,13 @@ fn initial_setup_steps_for_options(
         speed_mb_s: 0.0,
     }];
 
-    if !is_asr_only {
+    if need_runtime {
         steps.push(installer::SetupStepProgress {
             id: "llama".to_string(),
             title: if is_cloud_setup {
                 "本地推理引擎 (按需免下载)".to_string()
+            } else if is_asr_only && want_qwen3 {
+                "llama.cpp 推理运行时".to_string()
             } else if backend == LlmBackend::QnnNpu {
                 "高通 GenieX NPU 推理运行时".to_string()
             } else {
@@ -701,10 +734,12 @@ fn initial_setup_steps_for_options(
 
     steps.push(installer::SetupStepProgress {
         id: "verify".to_string(),
-        title: if is_asr_only {
+        title: if is_asr_only && want_qwen3 {
+            "语音双引擎预热与自检".to_string()
+        } else if is_asr_only {
             "识别引擎加载与自检".to_string()
         } else {
-            "全链路适配自检".to_string()
+            "自动部署与全链路预热".to_string()
         },
         status: "pending".to_string(),
         detail: "等待开始".to_string(),
@@ -844,7 +879,8 @@ async fn run_setup_pipeline(
 ) -> Result<(), (usize, String)> {
     let is_cloud_setup = request.engine_source == EngineSource::Cloud;
     let is_asr_only = request.asr_only && !is_cloud_setup;
-    let include_qwen3_06b = !is_asr_only && !is_cloud_setup && request.include_qwen3_asr_06b;
+    let include_qwen3_06b = !is_cloud_setup && request.include_qwen3_asr_06b;
+    let need_runtime = !is_asr_only || include_qwen3_06b;
     let is_qnn = !is_cloud_setup && !is_asr_only && request.backend == LlmBackend::QnnNpu;
     let env_idx = find_step_idx(steps, "env");
 
@@ -876,10 +912,11 @@ async fn run_setup_pipeline(
     if !request.paraformer_only_asr {
         mkdir_res = mkdir_res.and_then(|_| std::fs::create_dir_all(&sv_dir));
     }
+    if need_runtime {
+        mkdir_res = mkdir_res.and_then(|_| std::fs::create_dir_all(&llama_dir));
+    }
     if !is_asr_only {
-        mkdir_res = mkdir_res
-            .and_then(|_| std::fs::create_dir_all(&llama_dir))
-            .and_then(|_| std::fs::create_dir_all(&llm_dir));
+        mkdir_res = mkdir_res.and_then(|_| std::fs::create_dir_all(&llm_dir));
     }
     mkdir_res.map_err(|e| (env_idx, format!("创建安装目录失败: {e}")))?;
 
@@ -889,16 +926,16 @@ async fn run_setup_pipeline(
     emit_setup_state(
         app,
         steps,
-        if is_asr_only { "asr" } else { "llama" },
+        if need_runtime { "llama" } else { "asr" },
         false,
         false,
         None,
     );
 
-    // Step 2: Runtime installation (skipped for ASR-only starter)
+    // Step 2: Runtime installation (skipped only for Paraformer-only starter)
     let llama_bin_name = installer::llama_binary_name();
     let llama_exe = llama_dir.join(llama_bin_name);
-    let resolved_geniex_exe = if is_asr_only {
+    let resolved_geniex_exe = if !need_runtime {
         None
     } else {
         let exe = install_setup_runtime(
@@ -1768,7 +1805,7 @@ async fn verify_setup_and_persist(
     st.engines.stop_llm_sidecar();
     st.engines.invalidate_asr();
 
-    let active_bin_str = if is_asr_only {
+    let active_bin_str = if is_asr_only && !include_qwen3_06b {
         String::new()
     } else if is_qnn {
         resolved_geniex_exe
@@ -1795,7 +1832,14 @@ async fn verify_setup_and_persist(
                         && infra::paths::resolve_workspace_or_exe_path(&rt.config.llm_model_path)
                             .is_file());
                 rt.config.engine_source = EngineSource::Local;
-                rt.config.asr_engine_mode = AsrEngineMode::SenseVoice;
+                rt.config.asr_engine_mode = if include_qwen3_06b {
+                    AsrEngineMode::Qwen3Asr06B
+                } else {
+                    AsrEngineMode::SenseVoice
+                };
+                if include_qwen3_06b && !active_bin_str.is_empty() {
+                    rt.config.llm_binary_path = active_bin_str.clone();
+                }
                 if !keep_existing_llm {
                     rt.config.llm_model_path = String::new();
                     rt.config.llm_model = String::new();
@@ -1876,7 +1920,11 @@ async fn verify_setup_and_persist(
         .map_err(|e: String| (verify_idx, e))?;
 
     steps[verify_idx].percent = 45.0;
-    steps[verify_idx].detail = "正在预加载语音识别引擎...".to_string();
+    steps[verify_idx].detail = if include_qwen3_06b {
+        "正在预热 Paraformer 与 Qwen3-ASR 0.6B 语音引擎...".to_string()
+    } else {
+        "正在预加载语音识别引擎...".to_string()
+    };
     emit_setup_state(app, steps, "verify", false, false, None);
 
     let (setup_asr_mode, setup_hw) = st
@@ -1903,7 +1951,9 @@ async fn verify_setup_and_persist(
 
         steps[verify_idx].status = "done".to_string();
         steps[verify_idx].percent = 100.0;
-        steps[verify_idx].detail = if request.paraformer_only_asr {
+        steps[verify_idx].detail = if include_qwen3_06b {
+            "Paraformer + Qwen3-ASR 0.6B 离线语音引擎已预热就绪（直出模式）".to_string()
+        } else if request.paraformer_only_asr {
             "Paraformer 离线语音识别已就绪（直出模式，可随时补充云端或本地大模型）".to_string()
         } else {
             "离线语音识别已就绪（直出模式，可随时补充云端或本地大模型）".to_string()
@@ -1983,7 +2033,14 @@ async fn verify_setup_and_persist(
 
     steps[verify_idx].status = "done".to_string();
     steps[verify_idx].percent = 100.0;
-    steps[verify_idx].detail = format!("全部组件已适配就绪（{}）", spec_model_label);
+    steps[verify_idx].detail = if include_qwen3_06b {
+        format!(
+            "基础组件 + Qwen3-ASR 0.6B + {} 已全部部署预热就绪",
+            spec_model_label
+        )
+    } else {
+        format!("全部组件已适配就绪（{}）", spec_model_label)
+    };
     emit_setup_state(app, steps, "verify", true, false, None);
     Ok(())
 }
@@ -2030,12 +2087,38 @@ mod tests {
             LlmTier::Low2B,
             LlmBackend::Cpu,
             true,
-            true,
+            false,
             true,
         );
         let ids: Vec<&str> = s_asr_only.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["env", "asr", "verify"]);
         assert!(s_asr_only[1].title.contains("Paraformer"));
+
+        let s_base_06b = initial_setup_steps_for_options(
+            false,
+            false,
+            LlmTier::Low2B,
+            LlmBackend::QnnNpu,
+            true,
+            true,
+            true,
+        );
+        let b06_ids: Vec<&str> = s_base_06b.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(b06_ids, vec!["env", "llama", "asr", "qwen3_06b", "verify"]);
+        assert!(s_base_06b[1].title.contains("llama.cpp"));
+        assert!(s_base_06b[4].title.contains("预热"));
+
+        let s_base_17b = initial_setup_steps_for_options(
+            false,
+            false,
+            LlmTier::Low2B,
+            LlmBackend::Cuda,
+            false,
+            false,
+            true,
+        );
+        let b17_ids: Vec<&str> = s_base_17b.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(b17_ids, vec!["env", "llama", "asr", "llm", "verify"]);
 
         let s_qwen3 = initial_setup_steps_for_options(
             false,
@@ -2062,5 +2145,35 @@ mod tests {
             false,
         );
         assert!(!s_cloud_qwen.iter().any(|s| s.id == "qwen3_06b"));
+    }
+
+    #[test]
+    fn weighted_overall_percent_prioritizes_large_model_steps() {
+        let mut steps = initial_setup_steps_for_options(
+            false,
+            false,
+            LlmTier::Low2B,
+            LlmBackend::Cuda,
+            false,
+            true,
+            true,
+        );
+        // Total weight = 3 + 12 + 15 + 28 + 34 + 8 = 100
+        let env_i = find_step_idx(&steps, "env");
+        let llama_i = find_step_idx(&steps, "llama");
+        let asr_i = find_step_idx(&steps, "asr");
+        let qwen_i = find_step_idx(&steps, "qwen3_06b");
+        steps[env_i].percent = 100.0;
+        let after_env = compute_weighted_overall_percent(&steps, false, false);
+        assert!(after_env < 10.0, "expected env step < 10%, got {after_env}");
+
+        steps[llama_i].percent = 100.0;
+        steps[asr_i].percent = 100.0;
+        steps[qwen_i].percent = 50.0;
+        let mid = compute_weighted_overall_percent(&steps, false, false);
+        assert!((mid - 44.0).abs() < 0.01, "expected 44.0%, got {mid}");
+
+        let done = compute_weighted_overall_percent(&steps, true, false);
+        assert_eq!(done, 100.0);
     }
 }

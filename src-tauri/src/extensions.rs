@@ -622,7 +622,7 @@ pub fn try_builtin_dynamic_command(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceTransformKind {
     Translate { target_lang: &'static str },
-    BidirectionalZhEn,
+    Bidirectional { pair: crate::domain::BidirectionalTranslatePair },
     FormalEmail,
     FormalNotice,
     StrictRigorous { stern: bool },
@@ -712,6 +712,7 @@ fn detect_target_language(tail: &str) -> Option<&'static str> {
         (&["韩文", "韩语", "korean"], "韩语"),
         (&["法文", "法语", "french"], "法语"),
         (&["德文", "德语", "german"], "德语"),
+        (&["波兰文", "波兰语", "polish"], "波兰语"),
         (&["西班牙语", "西语", "spanish"], "西班牙语"),
     ];
     for (keys, canonical) in lang_pairs {

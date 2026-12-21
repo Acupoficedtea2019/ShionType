@@ -197,6 +197,31 @@ impl<'de> Deserialize<'de> for PunctuationStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BidirectionalTranslatePair {
+    #[default]
+    ZhEn,
+    ZhPl,
+    ZhJa,
+    ZhKo,
+    ZhDe,
+    ZhFr,
+}
+
+impl BidirectionalTranslatePair {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::ZhEn => "中英互译",
+            Self::ZhPl => "中波互译",
+            Self::ZhJa => "中日互译",
+            Self::ZhKo => "中韩互译",
+            Self::ZhDe => "中德互译",
+            Self::ZhFr => "中法互译",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerMode {
@@ -567,6 +592,8 @@ pub struct AppConfig {
     pub echo_cancellation_enabled: bool,
     #[serde(default)]
     pub bidirectional_translate_enabled: bool,
+    #[serde(default)]
+    pub bidirectional_translate_pair: BidirectionalTranslatePair,
     pub selected_mic: Option<String>,
 }
 
@@ -642,6 +669,7 @@ impl Default for AppConfig {
             hotkey_wake_daemon_enabled: true,
             echo_cancellation_enabled: true,
             bidirectional_translate_enabled: false,
+            bidirectional_translate_pair: BidirectionalTranslatePair::default(),
             selected_mic: None,
         }
     }

@@ -94,7 +94,7 @@ export function GlossaryTab() {
       if (parts.length === 0) {
         showToast(wt.toasts.importEmpty);
       } else {
-        showToast(wt.toasts.importDone(parts.join(resolvedLang === "zh" ? "，" : ", ")));
+        showToast(wt.toasts.importDone(parts.join(resolvedLang === "zh" || resolvedLang === "ja" ? "、" : ", ")));
       }
     } catch (err) {
       showToast(wt.toasts.importFailed(String(err)));

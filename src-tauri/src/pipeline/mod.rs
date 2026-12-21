@@ -57,6 +57,7 @@ pub struct UtteranceCtx {
     pub smart_calc_enabled: bool,
     pub smart_voice_commands_enabled: bool,
     pub bidirectional_translate_enabled: bool,
+    pub bidirectional_translate_pair: crate::domain::BidirectionalTranslatePair,
     pub weather_enabled: bool,
     pub weather_snapshot: Option<WeatherSnapshot>,
     pub prev_context: Option<String>,
@@ -113,6 +114,7 @@ impl UtteranceCtx {
             smart_calc_enabled,
             smart_voice_commands_enabled,
             bidirectional_translate_enabled: false,
+            bidirectional_translate_pair: crate::domain::BidirectionalTranslatePair::default(),
             weather_enabled,
             weather_snapshot,
             prev_context,
@@ -139,6 +141,14 @@ impl UtteranceCtx {
 
     pub fn with_bidirectional_translate(mut self, enabled: bool) -> Self {
         self.bidirectional_translate_enabled = enabled;
+        self
+    }
+
+    pub fn with_bidirectional_translate_pair(
+        mut self,
+        pair: crate::domain::BidirectionalTranslatePair,
+    ) -> Self {
+        self.bidirectional_translate_pair = pair;
         self
     }
 }

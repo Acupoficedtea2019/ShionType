@@ -819,6 +819,25 @@ pub fn open_privacy_settings(kind: &str) -> Result<(), String> {
     }
 }
 
+pub fn match_supported_locale(raw: &str) -> &'static str {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.starts_with("zh") {
+        "zh"
+    } else if normalized.starts_with("pl") {
+        "pl"
+    } else if normalized.starts_with("ja") {
+        "ja"
+    } else if normalized.starts_with("ko") {
+        "ko"
+    } else if normalized.starts_with("de") {
+        "de"
+    } else if normalized.starts_with("fr") {
+        "fr"
+    } else {
+        "en"
+    }
+}
+
 pub fn detect_system_language() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -834,10 +853,7 @@ pub fn detect_system_language() -> &'static str {
             if let Ok(val) = std::env::var(var) {
                 let normalized = val.trim().to_ascii_lowercase();
                 if !normalized.is_empty() {
-                    if normalized.starts_with("zh") {
-                        return "zh";
-                    }
-                    return "en";
+                    return match_supported_locale(&normalized);
                 }
             }
         }
@@ -846,10 +862,18 @@ pub fn detect_system_language() -> &'static str {
 }
 
 pub fn resolve_ui_language(pref: &str) -> &'static str {
-    match pref.trim().to_ascii_lowercase().as_str() {
-        "zh" | "zh-cn" | "zh_cn" | "zh-hans" => "zh",
-        "en" | "en-us" | "en_us" | "en-gb" => "en",
-        _ => detect_system_language(),
+    let norm = pref.trim().to_ascii_lowercase();
+    if norm.is_empty() || norm == "auto" {
+        return detect_system_language();
+    }
+    if norm == "en" || norm.starts_with("en-") || norm.starts_with("en_") {
+        return "en";
+    }
+    let matched = match_supported_locale(&norm);
+    if matched == "en" {
+        detect_system_language()
+    } else {
+        matched
     }
 }
 
@@ -1251,9 +1275,14 @@ mod tests {
     #[test]
     fn detect_and_resolve_ui_language_returns_zh_or_en() {
         let detected = detect_system_language();
-        assert!(detected == "zh" || detected == "en");
+        assert!(matches!(detected, "zh" | "en" | "pl" | "ja" | "ko" | "de" | "fr"));
         assert_eq!(resolve_ui_language("zh"), "zh");
         assert_eq!(resolve_ui_language("en"), "en");
+        assert_eq!(resolve_ui_language("pl-PL"), "pl");
+        assert_eq!(resolve_ui_language("ja"), "ja");
+        assert_eq!(resolve_ui_language("ko_KR"), "ko");
+        assert_eq!(resolve_ui_language("de-DE"), "de");
+        assert_eq!(resolve_ui_language("fr"), "fr");
         assert_eq!(resolve_ui_language("auto"), detected);
     }
 

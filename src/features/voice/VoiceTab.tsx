@@ -211,6 +211,11 @@ export function VoiceTab() {
                 <option value="zh">{wt.voice.asrZh}</option>
                 <option value="yue">{wt.voice.asrYue}</option>
                 <option value="en">{wt.voice.asrEn}</option>
+                <option value="pl">{wt.voice.asrPl}</option>
+                <option value="ja">{wt.voice.asrJa}</option>
+                <option value="ko">{wt.voice.asrKo}</option>
+                <option value="de">{wt.voice.asrDe}</option>
+                <option value="fr">{wt.voice.asrFr}</option>
               </select>
               <SelectChevron />
             </span>
@@ -389,43 +394,79 @@ export function VoiceTab() {
         </SpringCollapse>
       </div>
 
-      <div className={`wx-card wx-bitranslate-card ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
-        <div className="wx-row">
-          <div className="wx-row-left">
-            <div className={`wx-iconbox ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
-              <AppIcon name="language" size={18} />
-            </div>
-            <div className="wx-row-text">
-              <div className="wx-row-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <span>{wt.voice.biTranslateTitle}</span>
-                {cfg.bidirectional_translate_enabled && (
-                  <span className="wx-bitranslate-pill">{wt.voice.biTranslateBadgeOn}</span>
-                )}
+      {(() => {
+        const activePair = cfg.bidirectional_translate_pair ?? "zh_en";
+        const activePairPill = wt.voice.biTranslatePairPills[activePair];
+        const allPairs = ["zh_en", "zh_pl", "zh_ja", "zh_ko", "zh_de", "zh_fr"] as const;
+        return (
+          <div className={`wx-card wx-bitranslate-card ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
+            <div className="wx-row">
+              <div className="wx-row-left">
+                <div className={`wx-iconbox ${cfg.bidirectional_translate_enabled ? "active" : ""}`}>
+                  <AppIcon name="language" size={18} />
+                </div>
+                <div className="wx-row-text">
+                  <div className="wx-row-title" style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span>{wt.voice.biTranslateTitle}</span>
+                    {cfg.bidirectional_translate_enabled && (
+                      <span className="wx-bitranslate-pill">
+                        {wt.voice.biTranslateBadgeOnPair(activePairPill)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="wx-row-desc">{wt.voice.biTranslatePairDescs[activePair]}</div>
+                </div>
               </div>
-              <div className="wx-row-desc">{wt.voice.biTranslateDesc}</div>
+              <Switch
+                checked={Boolean(cfg.bidirectional_translate_enabled)}
+                ariaLabel={wt.voice.biTranslateTitle}
+                onToggle={() => {
+                  const next = !cfg.bidirectional_translate_enabled;
+                  const hasLlm =
+                    cfg.engine_source === "cloud"
+                      ? Boolean(snapshot?.cloud_api_key_encrypted || cfg.cloud_api?.api_key?.trim())
+                      : Boolean(cfg.llm_model?.trim());
+                  if (next && !hasLlm) {
+                    showToast(wt.toasts.biTranslateNeedLlm);
+                    return;
+                  }
+                  void persistConfigPatch(
+                    {
+                      bidirectional_translate_enabled: next,
+                      bidirectional_translate_pair: activePair,
+                    },
+                    next
+                      ? wt.toasts.biTranslatePairOn(activePairPill)
+                      : wt.toasts.biTranslateOff,
+                  );
+                }}
+              />
+            </div>
+            <div className="wx-bitranslate-pairs" role="group" aria-label={wt.voice.biTranslateTitle}>
+              {allPairs.map((pairKey) => {
+                const pill = wt.voice.biTranslatePairPills[pairKey];
+                const isSelected = activePair === pairKey;
+                return (
+                  <button
+                    key={pairKey}
+                    type="button"
+                    aria-pressed={isSelected}
+                    className={`wx-bitranslate-pair-btn${isSelected ? " active" : ""}`}
+                    onClick={() => {
+                      void persistConfigPatch(
+                        { bidirectional_translate_pair: pairKey },
+                        wt.toasts.biTranslatePairSwitched(pill),
+                      );
+                    }}
+                  >
+                    {pill}
+                  </button>
+                );
+              })}
             </div>
           </div>
-          <Switch
-            checked={Boolean(cfg.bidirectional_translate_enabled)}
-            ariaLabel={wt.voice.biTranslateTitle}
-            onToggle={() => {
-              const next = !cfg.bidirectional_translate_enabled;
-              const hasLlm =
-                cfg.engine_source === "cloud"
-                  ? Boolean(snapshot?.cloud_api_key_encrypted || cfg.cloud_api?.api_key?.trim())
-                  : Boolean(cfg.llm_model?.trim());
-              if (next && !hasLlm) {
-                showToast(wt.toasts.biTranslateNeedLlm);
-                return;
-              }
-              void persistConfigPatch(
-                { bidirectional_translate_enabled: next },
-                next ? wt.toasts.biTranslateOn : wt.toasts.biTranslateOff,
-              );
-            }}
-          />
-        </div>
-      </div>
+        );
+      })()}
 
       <div className="wx-card">
         <div className="wx-row">
@@ -688,7 +729,7 @@ export function VoiceTab() {
               <button
                 type="button"
                 className="wx-btn-icon"
-                title={resolvedLang === "zh" ? "复制结果" : "Copy"}
+                title={wt.voice.copyResultTitle}
                 onClick={() => {
                   void navigator.clipboard.writeText(item.polished_text || item.raw_text);
                   showToast(wt.toasts.copiedClipboard);
