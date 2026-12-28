@@ -15,7 +15,7 @@ use shion_type_lib::domain::{
 };
 use shion_type_lib::fact_guard::extract_protected_facts;
 
-const DEFAULT_REPAIR_LAB_DIR: &str = "/home/antigravity/.gemini/jetski/brain/v1/default/jetski_remote_agents_3p_devbox/626c52db-aa2a-4f78-a62c-846ae710fdcb/scratch/repair-lab/ShionType-RepairLab";
+const DEFAULT_REPAIR_LAB_DIR: &str = "benchmarks/repair-lab/ShionType-RepairLab";
 const DEFAULT_AUDIO32_PATH: &str = "benchmarks/hl_suite/shion_bench_32_audio.jsonl";
 
 fn main() {

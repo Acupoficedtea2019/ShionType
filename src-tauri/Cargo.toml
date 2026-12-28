@@ -11,6 +11,15 @@ default-run = "shion-type"
 name = "shion_type_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+name = "shion-type"
+path = "src/main.rs"
+
+[[bin]]
+name = "shion_hl_bench"
+path = "src/bin/shion_hl_bench.rs"
+required-features = ["hl-bench"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
@@ -20,6 +29,7 @@ debug = 0
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+hl-bench = []
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "macos-private-api", "image-png"] }
