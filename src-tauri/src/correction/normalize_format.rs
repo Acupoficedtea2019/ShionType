@@ -48,9 +48,31 @@ pub fn apply_normalization_and_formatting(
     {
         let (next, mut list_edits) =
             apply_structured_list(&current, &locked, input.punctuation_style);
+        if !list_edits.is_empty() && next != current {
+            locked = super::protection::build_protection_mask(&next).locked_byte_ranges;
+            locked.sort_unstable_by_key(|r| (r.start, r.end));
+        }
         current = next;
         edits.append(&mut list_edits);
     }
+
+    // 3b. WeChat-style parenthetical aside for `特别是` extensions (final utterances only).
+    if input.is_final && input.punctuation_style != PunctuationStyle::RawNoPunct {
+        let (next, next_locked, mut aside_edits) = apply_parenthetical_aside(&current, &locked);
+        current = next;
+        locked = next_locked;
+        edits.append(&mut aside_edits);
+    }
+
+    // 3c. Clean CJK–Latin spacing between Chinese text and 2+ letter Latin words
+    //     (preserving locked identifiers like v0.9.7 / main.rs and digit-unit tokens like 1.7B模型).
+    {
+        let (next, next_locked, mut space_edits) = apply_cjk_latin_spacing(&current, &locked);
+        current = next;
+        locked = next_locked;
+        edits.append(&mut space_edits);
+    }
+    let _ = locked;
 
     // 4. Final punctuation cleanup / style enforcement.
     let tidied = tidy_dictation_punctuation(&current);
@@ -1619,6 +1641,228 @@ fn needs_punct_tidy(input: &str) -> bool {
         prev = Some(ch);
     }
     input.starts_with(['，', ',', '、', '。', '；', ';', ' ']) || input.ends_with(' ')
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF
+    )
+}
+
+/// WeChat-style parenthetical aside formatting for `特别是` extensions:
+/// - `前半句，特别是补充内容。` -> `前半句（特别是补充内容）。`
+/// - `前半句，特别是补充内容，后半句。` -> `前半句（特别是补充内容），后半句。`
+/// Strictly guards quoted/meta mentions (`说“特别是”这3个字`), already-parenthesized text,
+/// sentence-initial `特别是`, and overly long multi-sentence spans.
+fn apply_parenthetical_aside(
+    text: &str,
+    locked: &[Range<usize>],
+) -> (String, Vec<Range<usize>>, Vec<AppliedEdit>) {
+    if !text.contains("特别是") {
+        return (text.to_string(), locked.to_vec(), Vec::new());
+    }
+
+    let mut replacements: Vec<(usize, usize, String, AppliedEdit)> = Vec::new();
+    let mut scan = 0usize;
+
+    while let Some(rel) = text[scan..].find("特别是") {
+        let kw_start = scan + rel;
+        let kw_end = kw_start + "特别是".len();
+        scan = kw_end;
+
+        if overlaps_any(locked, kw_start, kw_end) {
+            continue;
+        }
+
+        let before = &text[..kw_start];
+        let after = &text[kw_end..];
+
+        // Guard: already inside parentheses (`（...` or `(...`).
+        let open_cn = before.matches('（').count();
+        let close_cn = before.matches('）').count();
+        let open_en = before.matches('(').count();
+        let close_en = before.matches(')').count();
+        if open_cn > close_cn || open_en > close_en {
+            continue;
+        }
+
+        // Guard: meta-discussion about the phrase itself (`说“特别是”这3个字`, `特别是这个词`).
+        const META_AFTER: &[&str] = &[
+            "这3个字", "这三个字", "这几个字", "三个字", "3个字", "这个词", "两个字",
+            "的时候", "意思", "是什么意思", "怎么用", "怎么写", "这三字",
+        ];
+        if META_AFTER.iter().any(|m| after.starts_with(m)) {
+            continue;
+        }
+
+        // Check preceding main clause and optional comma/pause separator.
+        let before_trim_ws = before.trim_end_matches(' ');
+        let (sep_start, main_before) = if let Some(sep) = before_trim_ws
+            .chars()
+            .next_back()
+            .filter(|c| matches!(c, '，' | ',' | '、'))
+        {
+            let s = before_trim_ws.len() - sep.len_utf8();
+            (Some(s), &before_trim_ws[..s])
+        } else {
+            (None, before_trim_ws)
+        };
+
+        // Must attach to a real preceding clause within the same sentence (>= 4 chars with sep, >= 5 without).
+        let main_clause_start = main_before
+            .rfind(['。', '！', '？', '!', '?', '；', ';', '\n'])
+            .map(|i| i + main_before[i..].chars().next().map(char::len_utf8).unwrap_or(1))
+            .unwrap_or(0);
+        let main_clause = main_before[main_clause_start..].trim();
+        let min_main_len = if sep_start.is_some() { 4 } else { 5 };
+        if main_clause.chars().count() < min_main_len {
+            continue;
+        }
+        if main_before.ends_with(['：', ':', '（', '(', '“', '"', '「']) {
+            continue;
+        }
+        if sep_start.is_none()
+            && main_before
+                .chars()
+                .next_back()
+                .is_some_and(|c| matches!(c, '不' | '非' | '没' | '说' | '叫' | '打' | '写' | '加' | '删' | '的' | '在' | '对' | '向'))
+        {
+            continue;
+        }
+
+        // Locate end of the `特别是...` aside clause (stop at clause/sentence punctuation or newline).
+        let aside_rel_end = after
+            .find(['，', ',', '。', '！', '？', '!', '?', '；', ';', '\n', '）', ')'])
+            .unwrap_or(after.len());
+        let aside_end = kw_end + aside_rel_end;
+        let aside_body = after[..aside_rel_end].trim();
+        let body_chars = aside_body.chars().count();
+        if !(2..=45).contains(&body_chars)
+            || aside_body.contains(['（', '）', '(', ')', '“', '”', '"'])
+        {
+            continue;
+        }
+        // Guard against overlapping locked spans right across the boundary? Inside locked spans (e.g. a filename or number)
+        // is actually fine as long as the span lies wholly inside `kw_start..aside_end`.
+        let rep_start = sep_start.unwrap_or(kw_start);
+        if locked.iter().any(|r| {
+            (r.start < rep_start && rep_start < r.end) || (r.start < aside_end && aside_end < r.end)
+        }) {
+            continue;
+        }
+
+        let inner = text[kw_start..aside_end].trim();
+        let rep = format!("（{inner}）");
+        let old = text[rep_start..aside_end].to_string();
+        replacements.push((
+            rep_start,
+            aside_end,
+            rep.clone(),
+            AppliedEdit {
+                scenario_id: 14,
+                op: EditOpKind::Replace,
+                old_text: old,
+                new_text: rep,
+                reason: "scenario14:parenthetical_aside(特别是)".to_string(),
+            },
+        ));
+        scan = aside_end;
+    }
+
+    apply_replacements(text, locked, replacements)
+}
+
+/// Inserts a single space between CJK ideographs and multi-letter Latin words (`[A-Za-z]{2,}`),
+/// while strictly preserving locked identifiers (`v0.9.7`, `main.rs`, URLs, paths, quotes),
+/// digit-unit tokens (`1.7B模型`, `4B模型`, `16G内存`), and single-letter compounds (`A股`, `B站`).
+fn apply_cjk_latin_spacing(
+    text: &str,
+    locked: &[Range<usize>],
+) -> (String, Vec<Range<usize>>, Vec<AppliedEdit>) {
+    if text.is_ascii() {
+        return (text.to_string(), locked.to_vec(), Vec::new());
+    }
+    let touches_lock = |boundary: usize| -> bool {
+        locked
+            .iter()
+            .any(|r| r.start <= boundary && boundary <= r.end)
+    };
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
+    let mut insert_positions: Vec<usize> = Vec::new();
+
+    let mut i = 0usize;
+    while i < n {
+        if !chars[i].1.is_ascii_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let run_start = i;
+        while i < n && chars[i].1.is_ascii_alphabetic() {
+            i += 1;
+        }
+        let run_end = i;
+        let run_len = run_end - run_start;
+        // Require >= 2 contiguous ASCII letters so single-letter units (`1.7B模型`, `A股`, `B站`) stay untouched.
+        if run_len < 2 {
+            continue;
+        }
+        let start_byte = chars[run_start].0;
+        let end_byte = chars.get(run_end).map(|x| x.0).unwrap_or(text.len());
+
+        // Left boundary: CJK followed immediately by Latin word.
+        let prev_is_cjk_numeral = run_start > 0
+            && matches!(
+                chars[run_start - 1].1,
+                '零' | '〇' | '一' | '二' | '两' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十'
+            );
+        let starts_unit_upper = matches!(chars[run_start].1, 'T' | 'G' | 'M' | 'K' | 'B');
+        if run_start > 0
+            && is_cjk_ideograph(chars[run_start - 1].1)
+            && !(prev_is_cjk_numeral && starts_unit_upper)
+            && !touches_lock(start_byte)
+        {
+            insert_positions.push(start_byte);
+        }
+        // Right boundary: Latin word (not preceded by digit/dot like `v2.0rc`) followed immediately by CJK.
+        let preceded_by_digit_or_dot =
+            run_start > 0 && (chars[run_start - 1].1.is_ascii_digit() || chars[run_start - 1].1 == '.');
+        if !preceded_by_digit_or_dot
+            && run_end < n
+            && is_cjk_ideograph(chars[run_end].1)
+            && !touches_lock(end_byte)
+        {
+            insert_positions.push(end_byte);
+        }
+    }
+
+    if insert_positions.is_empty() {
+        return (text.to_string(), locked.to_vec(), Vec::new());
+    }
+
+    insert_positions.sort_unstable();
+    insert_positions.dedup();
+
+    let mut out = String::with_capacity(text.len() + insert_positions.len());
+    let mut cursor = 0usize;
+    let mut shifts: Vec<(usize, usize, String)> = Vec::with_capacity(insert_positions.len());
+    for pos in insert_positions {
+        out.push_str(&text[cursor..pos]);
+        out.push(' ');
+        cursor = pos;
+        shifts.push((pos, pos, " ".to_string()));
+    }
+    out.push_str(&text[cursor..]);
+    let next_locked = shift_locked_ranges(locked, &shifts);
+    let edits = vec![AppliedEdit {
+        scenario_id: 3,
+        op: EditOpKind::Insert,
+        old_text: String::new(),
+        new_text: " ".to_string(),
+        reason: "scenario03:cjk_latin_spacing".to_string(),
+    }];
+    (out, next_locked, edits)
 }
 
 fn tidy_dictation_punctuation(input: &str) -> String {

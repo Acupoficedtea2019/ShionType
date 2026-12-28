@@ -975,6 +975,493 @@ fn apply_fillers(
         cur = next;
     }
 
+    cur = apply_spoken_thinking_fillers(&cur, mask, edits);
+    cur
+}
+
+fn is_partitive_or_superlative_before_de_yige(before: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "其中", "唯一", "最后", "最大", "最小", "最好", "最差", "最强", "最重要", "最关键",
+        "剩下", "余下", "另外", "另一", "每个", "每", "哪", "任意", "任何", "某", "第一",
+        "第二", "第三", "唯独", "仅剩", "仅存", "仅有", "总共", "一共", "只有一个", "只剩",
+        "还有一个", "买", "拿", "送", "挑", "选", "借", "留", "剩", "多", "少",
+    ];
+    PREFIXES.iter().any(|p| before.ends_with(p))
+}
+
+fn is_concrete_countable_after_de_yige(after: &str) -> bool {
+    const NOUNS: &[&str] = &[
+        "人", "朋友", "同事", "同学", "客户", "老师", "学生", "工程师", "成员", "代表",
+        "领导", "老板", "医生", "司机", "小孩", "孩子", "苹果", "杯子", "房间", "箱子",
+        "包", "手机", "电脑", "耳机", "椅子", "桌子", "车", "店", "地方", "城市", "国家",
+        "例子", "案例", "故事", "笑话", "愿望", "秘密", "缺点", "优点", "习惯", "爱好",
+        "条件", "前提", "原因", "理由", "借口", "机会", "选择", "决定",
+    ];
+    NOUNS.iter().any(|n| after.starts_with(n))
+}
+
+fn is_possessive_pronoun_before_de(before: &str) -> bool {
+    ["我", "你", "他", "她", "咱们", "我们", "你们", "他们", "她们"]
+        .iter()
+        .any(|p| {
+            before.ends_with(p)
+                && before[..before.len() - p.len()]
+                    .chars()
+                    .next_back()
+                    .map(|c| !is_cjk_char(c))
+                    .unwrap_or(true)
+        })
+}
+
+fn has_abstract_noun_after_yige(after: &str) -> bool {
+    const ABSTRACT_HEADS: &[&str] = &[
+        "产品", "协作", "延伸", "整理", "场景", "转换", "范围", "功能", "模型", "方案",
+        "优化", "方式", "形式", "过程", "机制", "方向", "趋势", "设计", "架构", "模块",
+        "系统", "工具", "接口", "体验", "效果", "表现", "能力", "特点", "优势", "差异",
+        "逻辑", "思路", "想法", "建议", "话题", "内容", "结果", "状态", "阶段", "版本",
+        "流程", "细节", "指标", "目标", "规则", "策略", "原则", "方法", "技巧", "说话",
+        "纠偏", "纠错", "识别", "输出", "输入", "处理", "支持", "实现", "演示", "测试",
+        "问题", "扩展", "升级", "对比", "评估", "分析", "总结", "汇报", "说明", "解释",
+        "表现", "反馈", "交互", "排版", "格式", "规范", "保护", "边界", "限制", "现象",
+        "变化", "提升", "改进", "合并", "拆分", "匹配", "调度", "部署", "发布", "流程",
+    ];
+    ABSTRACT_HEADS.iter().any(|h| after.starts_with(h))
+}
+
+fn apply_spoken_thinking_fillers(
+    text: &str,
+    mask: &ProtectionMask,
+    edits: &mut Vec<AppliedEdit>,
+) -> String {
+    let mut cur = text.to_string();
+
+    // 1. Demonstrative echo across `就是`: `这个就是这个` -> `这个`, `那个就是那个` -> `那个`.
+    for (pat, rep) in [
+        ("这个就是这个", "这个"),
+        ("那个就是那个", "那个"),
+        ("这种就是这种", "这种"),
+        ("那种就是那种", "那种"),
+    ] {
+        if cur.contains(pat) {
+            let inline_locks = collect_inline_locked_ranges(&cur);
+            let mut next = String::with_capacity(cur.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = cur[cursor..].find(pat) {
+                let ps = cursor + rel;
+                let pe = ps + pat.len();
+                if is_locked(mask, &inline_locks, ps, pe, cur.len()) {
+                    next.push_str(&cur[cursor..pe]);
+                } else {
+                    next.push_str(&cur[cursor..ps]);
+                    next.push_str(rep);
+                    edits.push(AppliedEdit {
+                        scenario_id: 5,
+                        op: EditOpKind::Replace,
+                        old_text: pat.to_string(),
+                        new_text: rep.to_string(),
+                        reason: format!("scenario05:demonstrative_echo({pat})"),
+                    });
+                }
+                cursor = pe;
+            }
+            next.push_str(&cur[cursor..]);
+            cur = next;
+        }
+    }
+
+    // 2. Parallel `边X然后边Y` -> `边X边Y` (e.g., `边说话然后边思考` -> `边说话边思考`).
+    if cur.contains("然后边") && cur.contains('边') {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let mut next = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur[cursor..].find("然后边") {
+            let rs = cursor + rel;
+            let re = rs + "然后".len();
+            let before = &cur[..rs];
+            let has_matching_bian = before
+                .rfind('边')
+                .map(|bpos| {
+                    let span = &before[bpos + '边'.len_utf8()..];
+                    let cnt = span.chars().count();
+                    (1..=4).contains(&cnt) && span.chars().all(is_cjk_char)
+                })
+                .unwrap_or(false);
+            if has_matching_bian && !is_locked(mask, &inline_locks, rs, re, cur.len()) {
+                next.push_str(&cur[cursor..rs]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "然后".to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:parallel_bian_ranhou".to_string(),
+                });
+                cursor = re;
+            } else {
+                next.push_str(&cur[cursor..re]);
+                cursor = re;
+            }
+        }
+        next.push_str(&cur[cursor..]);
+        cur = next;
+    }
+
+    // 3. Redundant `然后` in thinking-while-speaking utterances:
+    //    - stacked conjunction (`然后并且` / `然后而且` / `然后但是` / `然后不过` / `然后所以` / `然后或者`)
+    //    - after temporal clause terminator (`之后，然后` / `以后，然后` / `的时候，然后` / `的话，然后`)
+    //    - high-density thinking-pause `然后` (>= 2 unlocked occurrences in one sentence without
+    //      chronological sequence markers `先`/`首先`/`接着`/`最后`), or `然后，这个` before conjunction.
+    if cur.contains("然后") {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        // Split into sentences preserving terminators so density checks stay sentence-local.
+        let mut sent_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut s_start = 0usize;
+        for (idx, ch) in cur.char_indices() {
+            if is_sentence_end(ch) {
+                let end = idx + ch.len_utf8();
+                sent_ranges.push((s_start, end));
+                s_start = end;
+            }
+        }
+        if s_start < cur.len() {
+            sent_ranges.push((s_start, cur.len()));
+        }
+
+        let mut next_full = String::with_capacity(cur.len());
+        for (ss, se) in sent_ranges {
+            let sent = &cur[ss..se];
+            if !sent.contains("然后") {
+                next_full.push_str(sent);
+                continue;
+            }
+            let has_chrono_seq = ["先", "首先", "第一步", "第二步", "接着", "最后"]
+                .iter()
+                .any(|m| sent.contains(m));
+
+            // Count unlocked `然后` occurrences in this sentence.
+            let mut unlocked_positions: Vec<(usize, usize)> = Vec::new();
+            let mut scan = 0usize;
+            while let Some(rel) = sent[scan..].find("然后") {
+                let ls = scan + rel;
+                let le = ls + "然后".len();
+                let gs = ss + ls;
+                let ge = ss + le;
+                if !is_locked(mask, &inline_locks, gs, ge, cur.len()) {
+                    // Do not touch `然后再` (e.g., `然后再进行打包`).
+                    if !sent[le..].starts_with('再') {
+                        unlocked_positions.push((ls, le));
+                    }
+                }
+                scan = le;
+            }
+
+            if unlocked_positions.is_empty() {
+                next_full.push_str(sent);
+                continue;
+            }
+
+            let high_density = unlocked_positions.len() >= 2 && !has_chrono_seq;
+            let mut out_sent = String::with_capacity(sent.len());
+            let mut cursor = 0usize;
+
+            for &(ls, le) in &unlocked_positions {
+                if ls < cursor {
+                    continue;
+                }
+                let before = &sent[..ls];
+                let after = &sent[le..];
+                let after_trim = after.trim_start_matches(['，', ',', '、', ' ']);
+
+                let stacked_conj = [
+                    "并且", "而且", "但是", "不过", "所以", "或者", "因为", "因此", "另外", "此外",
+                    "但是", "这个并且", "这个而且",
+                ]
+                .iter()
+                .any(|c| after_trim.starts_with(c));
+
+                let after_temporal = ["之后，", "以后，", "的时候，", "的话，", "嘛，", "吧，"]
+                    .iter()
+                    .any(|p| before.ends_with(p));
+
+                let sentence_initial_opinion = before.trim().is_empty()
+                    && after.starts_with(['，', ','])
+                    && ["我觉得", "我认为", "我发现", "我需要", "我想", "这个", "并且", "而且", "来表达"]
+                        .iter()
+                        .any(|p| after_trim.starts_with(p));
+
+                let mid_clause_break = before.ends_with(['，', ','])
+                    && (high_density
+                        || after_trim.starts_with("来表达")
+                        || after_trim.starts_with("并且")
+                        || after_trim.starts_with("而且")
+                        || (after_trim.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            && !has_chrono_seq));
+
+                let should_drop = stacked_conj
+                    || (after_temporal && !has_chrono_seq)
+                    || (sentence_initial_opinion && !has_chrono_seq)
+                    || (high_density && before.trim().is_empty())
+                    || mid_clause_break;
+
+                if !should_drop {
+                    continue;
+                }
+
+                let mut del_start = ls;
+                let mut del_end = le;
+
+                // Determine whether to drop surrounding comma cleanly.
+                let has_comma_before = before.ends_with(['，', ',']);
+                let has_comma_after = after.starts_with(['，', ',']);
+                let prev_before_comma = if has_comma_before {
+                    let c = before.chars().next_back().unwrap();
+                    &before[..before.len() - c.len_utf8()]
+                } else {
+                    before
+                };
+
+                if has_comma_before && has_comma_after {
+                    // `A，然后，B` -> keep single comma if A is clause, else drop both.
+                    let c_after = after.chars().next().unwrap();
+                    del_end += c_after.len_utf8();
+                } else if has_comma_after {
+                    let c_after = after.chars().next().unwrap();
+                    del_end += c_after.len_utf8();
+                } else if has_comma_before {
+                    // For tight intra-clause breaks like `问题，然后都可以`, `都可以，然后修正`,
+                    // `用模型，然后写出`, `超过，然后1.7B`, drop the comma too unless after temporal clause.
+                    let tight_join = !after_temporal
+                        && !stacked_conj
+                        && (["都可以", "可以", "修正", "写出", "来表达", "做到"]
+                            .iter()
+                            .any(|w| after.starts_with(w))
+                            || after.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || prev_before_comma.ends_with("都可以")
+                            || prev_before_comma.ends_with("超过"));
+                    if tight_join {
+                        let c_before = before.chars().next_back().unwrap();
+                        del_start -= c_before.len_utf8();
+                    }
+                }
+
+                out_sent.push_str(&sent[cursor..del_start]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: sent[del_start..del_end].to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:thinking_pause_ranhou".to_string(),
+                });
+                cursor = del_end;
+            }
+            out_sent.push_str(&sent[cursor..]);
+            next_full.push_str(&out_sent);
+        }
+        cur = next_full;
+    }
+
+    // 4. Filler `这个` immediately before a conjunction (`这个并且` / `这个而且` / `这个但是` / `这个所以`).
+    for conj in ["并且", "而且", "但是", "所以", "或者"] {
+        let pat = format!("这个{conj}");
+        if cur.contains(&pat) {
+            let inline_locks = collect_inline_locked_ranges(&cur);
+            let mut next = String::with_capacity(cur.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = cur[cursor..].find(&pat) {
+                let ps = cursor + rel;
+                let zs = ps;
+                let ze = ps + "这个".len();
+                let prev = cur[..zs].chars().next_back();
+                let at_clause_head = prev.is_none()
+                    || matches!(prev, Some('，' | ',' | '。' | '！' | '？' | '；' | '\n'));
+                if at_clause_head && !is_locked(mask, &inline_locks, zs, ze, cur.len()) {
+                    next.push_str(&cur[cursor..zs]);
+                    edits.push(AppliedEdit {
+                        scenario_id: 5,
+                        op: EditOpKind::Delete,
+                        old_text: "这个".to_string(),
+                        new_text: String::new(),
+                        reason: "scenario05:filler_zhege_before_conj".to_string(),
+                    });
+                    cursor = ze;
+                } else {
+                    next.push_str(&cur[cursor..ze]);
+                    cursor = ze;
+                }
+            }
+            next.push_str(&cur[cursor..]);
+            cur = next;
+        }
+    }
+
+    // 5. Mid-clause filler `，就是做到` / `就是做到` after subject (`让这个代码，就是做到` -> `让这个代码做到`).
+    if cur.contains("，就是做到") {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let mut next = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur[cursor..].find("，就是做到") {
+            let ps = cursor + rel;
+            let del_end = ps + "，就是".len();
+            if !is_locked(mask, &inline_locks, ps, del_end, cur.len()) {
+                next.push_str(&cur[cursor..ps]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "，就是".to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:mid_clause_jiushi".to_string(),
+                });
+                cursor = del_end;
+            } else {
+                next.push_str(&cur[cursor..del_end]);
+                cursor = del_end;
+            }
+        }
+        next.push_str(&cur[cursor..]);
+        cur = next;
+    }
+
+    // 6. Overused spoken filler `一个`:
+    //    6a. `这类的一个` / `那类的一个` / `这种的一个` / `那种的一个` -> `这类` / `那类` / `这种` / `那种`
+    for (pat, rep) in [
+        ("这类的一个", "这类"),
+        ("那类的一个", "那类"),
+        ("这种的一个", "这种"),
+        ("那种的一个", "那种"),
+    ] {
+        if cur.contains(pat) {
+            let inline_locks = collect_inline_locked_ranges(&cur);
+            let mut next = String::with_capacity(cur.len());
+            let mut cursor = 0usize;
+            while let Some(rel) = cur[cursor..].find(pat) {
+                let ps = cursor + rel;
+                let pe = ps + pat.len();
+                if !is_locked(mask, &inline_locks, ps, pe, cur.len()) {
+                    next.push_str(&cur[cursor..ps]);
+                    next.push_str(rep);
+                    edits.push(AppliedEdit {
+                        scenario_id: 5,
+                        op: EditOpKind::Replace,
+                        old_text: pat.to_string(),
+                        new_text: rep.to_string(),
+                        reason: format!("scenario05:filler_yige({pat})"),
+                    });
+                } else {
+                    next.push_str(&cur[cursor..pe]);
+                }
+                cursor = pe;
+            }
+            next.push_str(&cur[cursor..]);
+            cur = next;
+        }
+    }
+
+    //    6b. `了一个` directly before degree/plural modifiers (`支持了一个多` -> `支持了多`).
+    if cur.contains("了一个") {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let mut next = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur[cursor..].find("了一个") {
+            let ps = cursor + rel;
+            let yige_s = ps + '了'.len_utf8();
+            let yige_e = yige_s + "一个".len();
+            let after = &cur[yige_e..];
+            let before_plural_or_deg = ["多", "很", "非常", "比较", "更", "各种", "所有"]
+                .iter()
+                .any(|w| after.starts_with(w));
+            if before_plural_or_deg && !is_locked(mask, &inline_locks, yige_s, yige_e, cur.len()) {
+                next.push_str(&cur[cursor..yige_s]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "一个".to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:filler_le_yige_before_plural".to_string(),
+                });
+                cursor = yige_e;
+            } else {
+                next.push_str(&cur[cursor..yige_e]);
+                cursor = yige_e;
+            }
+        }
+        next.push_str(&cur[cursor..]);
+        cur = next;
+    }
+
+    //    6c. `或者说一个` before model spec (`或者说一个2B到4B` -> `或者说2B到4B`).
+    if cur.contains("或者说一个") {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let mut next = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur[cursor..].find("或者说一个") {
+            let ps = cursor + rel;
+            let yige_s = ps + "或者说".len();
+            let yige_e = yige_s + "一个".len();
+            let after = &cur[yige_e..];
+            let before_spec = after.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+            if before_spec && !is_locked(mask, &inline_locks, yige_s, yige_e, cur.len()) {
+                next.push_str(&cur[cursor..yige_s]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "一个".to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:filler_yige_before_spec".to_string(),
+                });
+                cursor = yige_e;
+            } else {
+                next.push_str(&cur[cursor..yige_e]);
+                cursor = yige_e;
+            }
+        }
+        next.push_str(&cur[cursor..]);
+        cur = next;
+    }
+
+    //    6d. `的一个` -> `的` for spoken filler nouns (`形式的一个整理`, `1.7B的一个整理模型`,
+    //        `以外的一个延伸`, `多Agent的一个协作`, `测试的一个转换的一个场景`, `它的一个说话转换`),
+    //        strictly preserving partitives (`其中一个`), superlatives (`最好的一个`), and concrete humans (`他的一个朋友`).
+    if cur.contains("的一个") {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let mut next = String::with_capacity(cur.len());
+        let mut cursor = 0usize;
+        while let Some(rel) = cur[cursor..].find("的一个") {
+            let ps = cursor + rel;
+            let yige_s = ps + '的'.len_utf8();
+            let yige_e = yige_s + "一个".len();
+            let before = &cur[..ps];
+            let after = &cur[yige_e..];
+            let after_has_content = after
+                .chars()
+                .next()
+                .is_some_and(|c| is_cjk_char(c) || c.is_ascii_alphanumeric())
+                && after.chars().take(2).count() >= 2;
+            let allowed_possessive = !is_possessive_pronoun_before_de(before)
+                || has_abstract_noun_after_yige(after);
+            let guarded = !after_has_content
+                || before.trim().is_empty()
+                || is_partitive_or_superlative_before_de_yige(before)
+                || is_concrete_countable_after_de_yige(after)
+                || !allowed_possessive
+                || is_locked(mask, &inline_locks, yige_s, yige_e, cur.len());
+            if !guarded && (has_abstract_noun_after_yige(after) || before.ends_with(['B', 'b']) || before.ends_with("以外") || before.ends_with("测试") || before.ends_with("转换") || before.ends_with("形式") || before.ends_with("Agent") || before.ends_with("它")) {
+                next.push_str(&cur[cursor..yige_s]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "一个".to_string(),
+                    new_text: String::new(),
+                    reason: "scenario05:filler_de_yige".to_string(),
+                });
+                cursor = yige_e;
+            } else {
+                next.push_str(&cur[cursor..yige_e]);
+                cursor = yige_e;
+            }
+        }
+        next.push_str(&cur[cursor..]);
+        cur = next;
+    }
+
     cur
 }
 
@@ -1180,7 +1667,102 @@ fn apply_stutters_and_repeats(
         }
     }
 
-    // 2. Single-character pause-separated stutters (`上、上班`, `我…我觉得`, `我，我觉得`).
+    // 1b. Prefix-truncated restart across comma (`你发，你会发现` -> `你会发现`, `我觉，我会觉得` -> `我会觉得`).
+    if cur.contains(['，', ',']) {
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let chars: Vec<(usize, char)> = cur.char_indices().collect();
+        let n = chars.len();
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        while i < n {
+            if i + 5 < n {
+                let a = chars[i].1;
+                let b = chars[i + 1].1;
+                let sep = chars[i + 2].1;
+                let at_clause_start = i == 0
+                    || is_sentence_end(chars[i - 1].1)
+                    || is_pause_punct(chars[i - 1].1);
+                let is_subject_a = matches!(a, '我' | '你' | '他' | '她' | '它' | '咱' | '这' | '那');
+                let is_modal_x = matches!(
+                    chars[i + 4].1,
+                    '会' | '要' | '想' | '能' | '可' | '也' | '都' | '就' | '还' | '正' | '在'
+                        | '很' | '挺' | '才' | '没' | '不' | '再'
+                );
+                if at_clause_start
+                    && is_subject_a
+                    && is_cjk_char(b)
+                    && matches!(sep, '，' | ',')
+                    && chars[i + 3].1 == a
+                    && is_modal_x
+                    && chars[i + 5].1 == b
+                {
+                    let sb = chars[i].0;
+                    let eb = chars[i + 3].0;
+                    if !is_locked(mask, &inline_locks, sb, chars[i + 5].0 + b.len_utf8(), cur.len()) {
+                        edits.push(AppliedEdit {
+                            scenario_id: 7,
+                            op: EditOpKind::Delete,
+                            old_text: cur[sb..eb].to_string(),
+                            new_text: String::new(),
+                            reason: "scenario07:prefix_truncated_restart".to_string(),
+                        });
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i].1);
+            i += 1;
+        }
+        cur = out;
+    }
+
+    // 1c. Spaced pronoun repeat across short temporal/epistemic adverb (`它目前它` -> `它目前`).
+    {
+        const MID_ADVS: &[&str] = &[
+            "目前", "现在", "其实", "已经", "大概", "好像", "应该", "基本", "本身", "本来",
+        ];
+        const PRONS: &[char] = &['它', '我', '你', '他', '她'];
+        let inline_locks = collect_inline_locked_ranges(&cur);
+        let chars: Vec<(usize, char)> = cur.char_indices().collect();
+        let n = chars.len();
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        while i < n {
+            let (sb, ch) = chars[i];
+            if PRONS.contains(&ch) && i + 3 < n {
+                let prev = if i > 0 { Some(chars[i - 1].1) } else { None };
+                let prev_blocks = matches!(prev, Some('给' | '让' | '把' | '跟' | '和' | '对' | '比'));
+                if !prev_blocks && chars[i + 3].1 == ch {
+                    let adv_s = chars[i + 1].0;
+                    let adv_e = chars[i + 3].0;
+                    let adv = &cur[adv_s..adv_e];
+                    let next_after = chars.get(i + 4).map(|x| x.1);
+                    if MID_ADVS.contains(&adv)
+                        && next_after != Some('们')
+                        && !is_locked(mask, &inline_locks, sb, chars[i + 3].0 + ch.len_utf8(), cur.len())
+                    {
+                        out.push(ch);
+                        out.push_str(adv);
+                        edits.push(AppliedEdit {
+                            scenario_id: 6,
+                            op: EditOpKind::Delete,
+                            old_text: ch.to_string(),
+                            new_text: String::new(),
+                            reason: format!("scenario06:spaced_pronoun_repeat({ch}{adv}{ch})"),
+                        });
+                        i += 4;
+                        continue;
+                    }
+                }
+            }
+            out.push(ch);
+            i += 1;
+        }
+        cur = out;
+    }
+
+    // 2. Single-character pause-separated stutters (`上、上班`, `我…我觉得`, `我，我觉得`, `多，多Agent`).
     if cur.contains(['、', '…', '，', ',']) {
         let inline_locks = collect_inline_locked_ranges(&cur);
         let chars: Vec<(usize, char)> = cur.char_indices().collect();
@@ -1196,10 +1778,27 @@ fn apply_stutters_and_repeats(
                 }
                 let sep_len = j - (i + 1);
                 let only_dunhao = sep_len == 1 && chars[i + 1].1 == '、';
+                let at_clause_start = i == 0
+                    || is_sentence_end(chars[i - 1].1)
+                    || is_pause_punct(chars[i - 1].1);
+                let continues_into_ascii =
+                    j + 1 < n && chars[j + 1].1.is_ascii_alphanumeric();
+                let continues_into_cjk = j + 1 < n && is_cjk_char(chars[j + 1].1);
+                let is_emphasis_interjection = matches!(
+                    ch,
+                    '对' | '好' | '是' | '行' | '嗯' | '啊' | '哦' | '喂' | '来' | '走'
+                        | '快' | '慢' | '等' | '停' | '看' | '听' | '谢' | '别' | '不' | '没'
+                );
                 let allow_sep = only_dunhao
                     || (sep_len >= 1
                         && (chars[i + 1].1 == '…'
                             || (is_non_aa_stutter_char(ch)
+                                && !matches!(ch, '的' | '了' | '在' | '把' | '才' | '都'))
+                            || (sep_len == 1
+                                && matches!(chars[i + 1].1, '，' | ',')
+                                && (continues_into_ascii
+                                    || (at_clause_start && continues_into_cjk))
+                                && !is_emphasis_interjection
                                 && !matches!(ch, '的' | '了' | '在' | '把' | '才' | '都'))));
                 if sep_len >= 1
                     && allow_sep
@@ -1225,7 +1824,7 @@ fn apply_stutters_and_repeats(
         cur = out;
     }
 
-    // 3. Single-character stutters (`我我我觉得` -> `我觉得`, `他他他` -> `他`, `重重新` -> `重新`).
+    // 3. Single-character stutters (`我我我觉得` -> `我觉得`, `他他他` -> `他`, `重重新` -> `重新`, `做做一个` -> `做一个`).
     let inline_locks = collect_inline_locked_ranges(&cur);
     let chars: Vec<(usize, char)> = cur.char_indices().collect();
     let n = chars.len();
@@ -1263,18 +1862,29 @@ fn apply_stutters_and_repeats(
         let prev_ch = if i > 0 { Some(chars[i - 1].1) } else { None };
         let next_ch = chars.get(run_end).map(|x| x.1);
 
+        let is_verb_quantifier_stutter = run_len == 2
+            && matches!(
+                ch,
+                '做' | '写' | '看' | '说' | '搞' | '弄' | '加' | '改' | '跑' | '测' | '发' | '打'
+                    | '买' | '用' | '找' | '查' | '走' | '来' | '去' | '拿' | '给' | '开' | '关'
+                    | '换' | '试'
+            )
+            && ["一个", "一下", "一遍", "一次", "一点", "一些", "完", "好", "成", "到", "过", "出", "起"]
+                .iter()
+                .any(|s| cur[eb..].starts_with(s));
+
         let should_collapse = if ch == '两' {
             next_ch == Some('三') && prev_ch != Some('三')
         } else if run_len >= 3 {
             !is_protected_single_3plus_char(ch)
         } else {
-            // run_len == 2: guard AABB words first, then check polysyllabic AAB prefix stutter
-            // table, then strictly non-AA stutter-prone chars with morphological guards.
+            // run_len == 2: guard AABB words first, then check verb+quantifier stutter,
+            // polysyllabic AAB prefix stutter table, then strictly non-AA stutter-prone chars.
             let is_aabb_head =
                 run_end + 1 < n && chars[run_end].1 == chars[run_end + 1].1 && chars[run_end].1 != ch;
             if is_aabb_head {
                 false
-            } else if is_aab_word_stutter(ch, prev_ch, &cur[chars[i + 1].0..]) {
+            } else if is_verb_quantifier_stutter || is_aab_word_stutter(ch, prev_ch, &cur[chars[i + 1].0..]) {
                 true
             } else if !is_non_aa_stutter_char(ch) {
                 false
@@ -1328,6 +1938,131 @@ fn apply_stutters_and_repeats(
         i = run_end;
     }
 
+    out
+}
+
+/// Repairs obvious mid-sentence full-stop periods inserted by ASR on brief pauses
+/// (e.g., `目前的。这个`, `一个。整理`, `我觉得。这个事情吧。应该`, `像Codex。或者像`, `像微信。微信的话`).
+fn repair_asr_pause_periods(
+    text: &str,
+    mask: &ProtectionMask,
+    edits: &mut Vec<AppliedEdit>,
+) -> String {
+    if !text.contains('。') {
+        return text.to_string();
+    }
+    let inline_locks = collect_inline_locked_ranges(text);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while let Some(rel) = text[cursor..].find('。') {
+        let ps = cursor + rel;
+        let pe = ps + '。'.len_utf8();
+        let before = &text[..ps];
+        let after = &text[pe..];
+
+        if after.trim().is_empty() || is_locked(mask, &inline_locks, ps, pe, text.len()) {
+            out.push_str(&text[cursor..pe]);
+            cursor = pe;
+            continue;
+        }
+
+        let clause_start = before
+            .rfind(['。', '！', '？', '!', '?', '；', ';', '，', ',', '\n'])
+            .map(|i| i + before[i..].chars().next().map(char::len_utf8).unwrap_or(1))
+            .unwrap_or(0);
+        let clause = before[clause_start..].trim();
+        let clause_len = clause.chars().count();
+        let after_trim = after.trim_start();
+
+        // Rule A: delete stray `。` splitting a modifier from its head noun (`目前的。这个`, `一个。整理`).
+        const PRENOMINAL_DE: &[&str] = &[
+            "目前的", "现在的", "之前的", "原来的", "主要的", "具体的", "相关的", "对应的",
+            "通用的", "本地的", "云端的", "纯代码的", "形式的",
+        ];
+        let after_starts_content = after_trim
+            .chars()
+            .next()
+            .is_some_and(|c| is_cjk_char(c) || c.is_ascii_alphanumeric());
+        let split_yige_head = before.ends_with("一个")
+            && !["只剩一个", "最后一个", "就这一个", "只有一个", "还有一个", "买了一个", "加一个", "打一个"]
+                .iter()
+                .any(|g| before.ends_with(g))
+            && after_starts_content
+            && !["然后", "所以", "但是", "因为", "如果", "我", "你", "他", "这", "那"]
+                .iter()
+                .any(|p| after_trim.starts_with(p));
+        let split_modifier_de = PRENOMINAL_DE.iter().any(|m| before.ends_with(m))
+            && after_starts_content
+            && !after_trim.starts_with("话");
+
+        if split_yige_head || split_modifier_de {
+            out.push_str(&text[cursor..ps]);
+            edits.push(AppliedEdit {
+                scenario_id: 5,
+                op: EditOpKind::Delete,
+                old_text: "。".to_string(),
+                new_text: String::new(),
+                reason: "scenario05:asr_pause_period_join".to_string(),
+            });
+            cursor = pe;
+            continue;
+        }
+
+        // Rule B: downgrade stray `。` -> `，` before continuation conjunctions or after short discourse openers.
+        let after_continuation = [
+            "或者", "而且", "并且", "以及", "而是", "乃至", "来表达", "来说", "来讲", "的话",
+            "说的", "指的", "讲的", "就是做到", "然后。来表达", "然后，来表达",
+        ]
+        .iter()
+        .any(|p| after_trim.starts_with(p));
+
+        const SHORT_OPENERS: &[&str] = &[
+            "我觉得", "我认为", "我发现", "我想", "比如说", "比如", "就是", "就是说", "然后",
+            "并且", "而且", "或者", "但是", "不过", "因为", "所以", "其实", "另外", "首先", "其次",
+        ];
+        let before_short_opener =
+            clause_len <= 5 && SHORT_OPENERS.iter().any(|o| clause.ends_with(o));
+
+        let before_topic_ba = clause_len <= 8
+            && clause.ends_with('吧')
+            && ["应该", "可以", "可能", "需要", "其实", "还是", "就是", "主要", "大概", "我们", "它", "我"]
+                .iter()
+                .any(|p| after_trim.starts_with(p));
+
+        let topic_echo_across_period = {
+            let bchars: Vec<char> = clause.chars().collect();
+            (2..=4).any(|k| {
+                bchars.len() >= k && {
+                    let tail: String = bchars[bchars.len() - k..].iter().collect();
+                    after_trim.starts_with(&format!("{tail}的话"))
+                        || after_trim.starts_with(&format!("{tail}呢"))
+                }
+            })
+        };
+
+        if after_continuation
+            || before_short_opener
+            || before_topic_ba
+            || topic_echo_across_period
+        {
+            out.push_str(&text[cursor..ps]);
+            out.push('，');
+            edits.push(AppliedEdit {
+                scenario_id: 5,
+                op: EditOpKind::Replace,
+                old_text: "。".to_string(),
+                new_text: "，".to_string(),
+                reason: "scenario05:asr_pause_period_to_comma".to_string(),
+            });
+            cursor = pe;
+            continue;
+        }
+
+        out.push_str(&text[cursor..pe]);
+        cursor = pe;
+    }
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -1393,7 +2128,8 @@ pub fn apply_disfluency_cleanup(
     }
 
     let mut edits = Vec::new();
-    let after_abort = apply_half_sentence_abort_and_refinement(raw, mask, &mut edits);
+    let after_periods = repair_asr_pause_periods(raw, mask, &mut edits);
+    let after_abort = apply_half_sentence_abort_and_refinement(&after_periods, mask, &mut edits);
     let after_fillers = apply_fillers(&after_abort, mask, &mut edits);
     let after_stutters = apply_stutters_and_repeats(&after_fillers, mask, &mut edits);
 

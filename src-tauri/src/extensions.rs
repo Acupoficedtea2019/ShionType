@@ -99,23 +99,45 @@ fn parse_chinese_integer(s: &str) -> Option<f64> {
     Some((total.checked_add(section)?) as f64)
 }
 
-fn parse_operand_chunk(chunk: &str) -> Option<(String, CalcToken)> {
+fn parse_operand_chunk(chunk: &str, preceded_by_binary_op: bool) -> Option<(String, CalcToken)> {
     let trimmed = chunk.trim();
     if trimmed.is_empty() {
         return None;
     }
 
+    let (is_negative, unsigned_raw) = if let Some(rest) = trimmed.strip_prefix('负') {
+        (true, rest.trim())
+    } else {
+        (false, trimmed)
+    };
+    if unsigned_raw.is_empty() {
+        return None;
+    }
+
     let mut pct_prefix = false;
-    let core = if let Some(rest) = trimmed.strip_prefix("百分之") {
+    let core = if let Some(rest) = unsigned_raw.strip_prefix("百分之") {
         pct_prefix = true;
         rest.trim()
     } else {
-        trimmed
+        unsigned_raw
     };
 
     if core.is_empty() {
         return None;
     }
+
+    let wrap_neg = |piece: String, v: f64| -> (String, CalcToken) {
+        if is_negative {
+            let formatted = if preceded_by_binary_op {
+                format!("(-{piece})")
+            } else {
+                format!("-{piece}")
+            };
+            (formatted, CalcToken::Num(-v))
+        } else {
+            (piece, CalcToken::Num(v))
+        }
+    };
 
     if let Ok(v) = core.parse::<f64>() {
         if v.is_finite() {
@@ -124,7 +146,7 @@ fn parse_operand_chunk(chunk: &str) -> Option<(String, CalcToken)> {
             } else {
                 core.to_string()
             };
-            return Some((norm, CalcToken::Num(v)));
+            return Some(wrap_neg(norm, v));
         }
     }
 
@@ -137,7 +159,7 @@ fn parse_operand_chunk(chunk: &str) -> Option<(String, CalcToken)> {
             } else {
                 dotted
             };
-            return Some((norm, CalcToken::Num(v)));
+            return Some(wrap_neg(norm, v));
         }
     }
 
@@ -169,7 +191,7 @@ fn parse_operand_chunk(chunk: &str) -> Option<(String, CalcToken)> {
         } else {
             dec_str
         };
-        return Some((norm, CalcToken::Num(v)));
+        return Some(wrap_neg(norm, v));
     }
 
     let int_val = parse_chinese_integer(core)?;
@@ -179,7 +201,7 @@ fn parse_operand_chunk(chunk: &str) -> Option<(String, CalcToken)> {
     } else {
         num_str
     };
-    Some((norm, CalcToken::Num(int_val)))
+    Some(wrap_neg(norm, int_val))
 }
 
 fn is_calc_char(ch: char) -> bool {
@@ -188,12 +210,13 @@ fn is_calc_char(ch: char) -> bool {
             ch,
             '.' | '+' | '-' | '*' | '/' | '(' | ')' | '%' | ' ' | '\t' | '×' | '÷' | '（' | '）'
         )
-        || "加加上减减去乘乘以除除以括号点百分之零〇一壹二两贰三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万亿"
+        || "加加上减减去乘乘以除除以括号点负百分之零〇一壹二两贰三叁四肆五伍六陆七柒八捌九玖十拾百佰千仟万亿"
             .contains(ch)
 }
 
 fn preprocess_operators(raw: &str) -> String {
-    raw.replace('×', "*")
+    raw.replace(['，', ',', '。', '、', '\n', '\r'], " ")
+        .replace('×', "*")
         .replace('÷', "/")
         .replace('（', "(")
         .replace('）', ")")
@@ -224,8 +247,12 @@ fn tokenize_math(expr: &str) -> Option<(String, Vec<CalcToken>)> {
             chunk.clear();
             return Some(());
         }
-        let had_pct_prefix = trimmed.starts_with("百分之");
-        let (piece, tok) = parse_operand_chunk(trimmed)?;
+        let preceded_by_binary_op = matches!(
+            toks.last(),
+            Some(CalcToken::Plus | CalcToken::Minus | CalcToken::Mul | CalcToken::Div)
+        );
+        let had_pct_prefix = trimmed.starts_with("百分之") || trimmed.starts_with("负百分之");
+        let (piece, tok) = parse_operand_chunk(trimmed, preceded_by_binary_op)?;
         norm.push_str(&piece);
         toks.push(tok);
         if had_pct_prefix {
@@ -405,10 +432,27 @@ pub fn try_evaluate_trailing_calc(text: &str) -> Option<String> {
         return None;
     }
 
+    let chars: Vec<(usize, char)> = before_eq.char_indices().collect();
     let mut expr_start = before_eq.len();
-    for (idx, ch) in before_eq.char_indices().rev() {
+    let mut pos = chars.len();
+    while pos > 0 {
+        let (idx, ch) = chars[pos - 1];
         if is_calc_char(ch) {
             expr_start = idx;
+            pos -= 1;
+        } else if matches!(ch, '，' | ',' | '。' | '、' | '\n' | '\r')
+            && pos >= 2
+            && is_calc_char(chars[pos - 2].1)
+            && !chars[pos - 2].1.is_whitespace()
+            && expr_start < before_eq.len()
+            && before_eq[expr_start..]
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(is_calc_char)
+        {
+            expr_start = idx;
+            pos -= 1;
         } else {
             break;
         }
@@ -416,7 +460,7 @@ pub fn try_evaluate_trailing_calc(text: &str) -> Option<String> {
 
     while expr_start < before_eq.len() {
         let ch = before_eq[expr_start..].chars().next().unwrap();
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || matches!(ch, '，' | ',' | '。' | '、') {
             expr_start += ch.len_utf8();
         } else {
             break;
@@ -601,12 +645,20 @@ pub fn try_builtin_dynamic_command(
             ))
         }
         "现在时间"
+        | "现在时间是"
+        | "现在的时间"
+        | "现在的时间是"
         | "当前时间"
+        | "当前时间是"
+        | "当前的时间"
+        | "当前的时间是"
         | "插入时间"
         | "填入时间"
         | "现在几点"
         | "现在几点了"
-        | "现在是几点" => {
+        | "现在是几点"
+        | "现在几点钟"
+        | "现在是几点钟" => {
             Some((expand_dynamic_variables("{{time}}", weather), "动态时间"))
         }
         "插入天气" | "当前天气" | "填入天气" => {
@@ -1292,7 +1344,21 @@ mod tests {
             Some((expected_tomorrow_weekday.to_string(), "动态星期"))
         );
         assert!(try_builtin_dynamic_command("现在时间。", false, None).is_some());
+        assert!(try_builtin_dynamic_command("现在的时间是。", false, None).is_some());
+        assert!(try_builtin_dynamic_command("当前的时间", false, None).is_some());
         assert!(try_builtin_dynamic_command("现在几点？", false, None).is_some());
+        assert_eq!(
+            try_evaluate_trailing_calc("37加64加59减四减二。加负一等于多少？"),
+            Some("37+64+59-4-2+(-1)=153".to_string())
+        );
+        assert_eq!(
+            try_evaluate_trailing_calc("十加负三等于几？"),
+            Some("10+(-3)=7".to_string())
+        );
+        assert_eq!(
+            try_evaluate_trailing_calc("今天很开心。一加一等于几？"),
+            Some("今天很开心。1+1=2".to_string())
+        );
         assert!(try_builtin_dynamic_command("今天天气怎么样？", true, None).is_none());
 
         let snap = WeatherSnapshot {

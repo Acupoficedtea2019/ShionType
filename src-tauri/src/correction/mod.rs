@@ -235,4 +235,67 @@ mod tests {
         assert!(!out.fact_guard_revoked, "edits={:?}", out.edits);
         assert_eq!(out.text, "成本从0.22下降到0.18，人数不超过150人");
     }
+
+    #[test]
+    fn engine_handles_real_user_spontaneous_speech_and_parenthetical_aside() {
+        // 1. AI Agent sentence: CodeX -> Codex, Chemical -> Kimi Code, pause period `。或者` -> `，或者`,
+        //    `这类的一个产品` -> `这类产品`, `了一个多，多Agent的一个协作` -> `了多 Agent 的协作`, CJK-Latin spacing.
+        let s1 = "我觉得像市面上通用的AI Agent的产品，比如说像Claude Code，或者说像CodeX。或者像Chemical，这类的一个产品，它目前都支持了一个多，多Agent的一个协作。";
+        let o1 = CorrectionEngine::run(&CorrectionInput::for_dictation(s1, true, None, &[], None));
+        assert!(!o1.fact_guard_revoked, "s1 revoked: {:?}", o1.edits);
+        assert_eq!(
+            o1.text,
+            "我觉得像市面上通用的 AI Agent 的产品，比如说像 Claude Code，或者说像 Codex，或者像 Kimi Code，这类产品，它目前都支持了多 Agent 的协作。"
+        );
+
+        // 2. Chemistry context and meta-explanation must NOT turn `Chemical` into `Kimi Code`.
+        let chem = "这个chemical实验的反应很剧烈。";
+        let o_chem = CorrectionEngine::run(&CorrectionInput::for_dictation(chem, true, None, &[], None));
+        assert!(o_chem.text.contains("chemical"), "got {}", o_chem.text);
+        let meta_chem = "我上面那句Chemical。说的其实是“kimi Code”。";
+        let o_meta_chem =
+            CorrectionEngine::run(&CorrectionInput::for_dictation(meta_chem, true, None, &[], None));
+        assert!(o_meta_chem.text.contains("Chemical，说的其实是“kimi Code”"), "got {}", o_meta_chem.text);
+
+        // 3. Pause periods + thinking-while-speaking `然后`/`一个` + stutters (`你发，你会发现`, `做做一个合并`, `它目前它`).
+        let s2 = "我觉得。这个事情吧。应该说在元旦节来讨论。";
+        let o2 = CorrectionEngine::run(&CorrectionInput::for_dictation(s2, true, None, &[], None));
+        assert_eq!(o2.text, "我觉得，这个事情吧，应该说在元旦节来讨论。");
+
+        let s3 = "目前速度看起来还是可以的。首先第一点，然后目前的。这个纯代码形式的一个。整理它目前它大概改写的一个范围是在哪里。";
+        let o3 = CorrectionEngine::run(&CorrectionInput::for_dictation(s3, true, None, &[], None));
+        assert!(!o3.fact_guard_revoked);
+        assert!(!o3.text.contains("目前的。"), "got {}", o3.text);
+        assert!(!o3.text.contains("一个。整理"), "got {}", o3.text);
+        assert!(!o3.text.contains("它目前它"), "got {}", o3.text);
+
+        let s4 = "你发，你会发现上面这一段话好像也会有一些重复的字。因为我的口头禅就是因为我喜欢边说话然后边思考嘛，然后我会说“然后”还有“一个”这个字说的比较多，但是它并没有做做一个合并。";
+        let o4 = CorrectionEngine::run(&CorrectionInput::for_dictation(s4, true, None, &[], None));
+        assert!(!o4.fact_guard_revoked);
+        assert!(o4.text.starts_with("你会发现"), "got {}", o4.text);
+        assert!(o4.text.contains("边说话边思考嘛"), "got {}", o4.text);
+        assert!(o4.text.contains("“然后”还有“一个”"), "quotes must be locked: {}", o4.text);
+        assert!(o4.text.contains("做一个合并"), "got {}", o4.text);
+        assert!(!o4.text.contains("做做一个"), "got {}", o4.text);
+
+        let s5 = "然后做完这些优化之后，然后我需要你再告诉我一下，然后并且需要全面的阐述一下，你是怎么样通过H L启发式学习，然后用模型，然后写出这些代码来的。";
+        let o5 = CorrectionEngine::run(&CorrectionInput::for_dictation(s5, true, None, &[], None));
+        assert!(!o5.fact_guard_revoked);
+        assert!(o5.text.contains("HL 启发式学习"), "got {}", o5.text);
+        assert!(!o5.text.contains("然后"), "excessive thinking-pause 然后 should be cleaned: {}", o5.text);
+
+        // 4. WeChat-style parenthetical aside for `特别是` + strict meta/quote protection.
+        let a1 = "今天要把核心接口测完，特别是登录和支付这两块，明天直接上线。";
+        let oa1 = CorrectionEngine::run(&CorrectionInput::for_dictation(a1, true, None, &[], None));
+        assert_eq!(oa1.text, "今天要把核心接口测完（特别是登录和支付这2块），明天直接上线。");
+
+        let a2 = "这个纯代码引擎速度很快，特别是离线模式下。";
+        let oa2 = CorrectionEngine::run(&CorrectionInput::for_dictation(a2, true, None, &[], None));
+        assert_eq!(oa2.text, "这个纯代码引擎速度很快（特别是离线模式下）。");
+
+        let a_meta = "我在说“特别是”这3个字的时候，它会自动给我打一个括号。然后。来表达这个就是这个话题以外的一个延伸。";
+        let oa_meta = CorrectionEngine::run(&CorrectionInput::for_dictation(a_meta, true, None, &[], None));
+        assert!(oa_meta.text.contains("“特别是”这3个字的时候"), "meta quote must stay untouched: {}", oa_meta.text);
+        assert!(oa_meta.text.contains("打一个括号，来表达这个话题以外的延伸。"), "got {}", oa_meta.text);
+    }
 }
