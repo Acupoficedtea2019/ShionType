@@ -612,6 +612,14 @@ fn is_common_intent_swap(wrong: &str, right: &str) -> bool {
     (STOP_WORDS.contains(&w) || STOP_WORDS.contains(&r)) && pinyin_similarity(w, r) < 0.7
 }
 
+fn contains_self_repair_marker(s: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "不对", "说错了", "打错了", "搞错了", "口误", "更正一下", "重说一下", "重新说",
+        "前面不算", "改成", "换成", "改到", "算了",
+    ];
+    MARKERS.iter().any(|m| s.contains(m))
+}
+
 fn is_proper_or_english_fix(
     wrong: &str,
     right: &str,
@@ -791,6 +799,8 @@ pub fn extract_external_corrections(
             || is_numeric_or_temporal_token(&wrong)
             || is_numeric_or_temporal_token(&right)
             || is_common_intent_swap(&wrong, &right)
+            || contains_self_repair_marker(&wrong)
+            || contains_self_repair_marker(&right)
         {
             continue;
         }

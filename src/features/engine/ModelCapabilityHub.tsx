@@ -179,6 +179,8 @@ export function ModelCapabilityHub({
     setQwen3InstallingVariant,
     setQwen3Progress,
     whisperProgress,
+    engineSource,
+    isPureCodeEngine,
     isCloudEngine,
     cloudHasKey,
     llmOnline,
@@ -213,7 +215,8 @@ export function ModelCapabilityHub({
   const hasLocalModelPath = Boolean(cfg?.llm_model_path?.trim()) && !snapshot?.setup_required;
   const hasCloudReady = Boolean(isCloudEngine && cloudHasKey && cfg?.cloud_privacy_acknowledged);
   const hasAsrReady = Boolean(asrStatus?.ready && !snapshot?.setup_required);
-  const isFullyConfigured = hasAsrReady && (hasLocalModelPath || hasCloudReady || llmOnline);
+  const isFullyConfigured =
+    hasAsrReady && (isPureCodeEngine || hasLocalModelPath || hasCloudReady || llmOnline);
 
   useEffect(() => {
     if (userToggledRef.current) return;
@@ -379,7 +382,7 @@ export function ModelCapabilityHub({
         backend: options.backend,
         mirror: targetMirror,
         custom_mirror_base: customMirrorBase.trim(),
-        engine_source: "local",
+        engine_source: options.asrOnly ? "pure_code" : "local",
         install_virtual_audio: false,
         asr_only: options.asrOnly,
         paraformer_only_asr: options.paraformerOnlyAsr,
@@ -1161,6 +1164,31 @@ export function ModelCapabilityHub({
                 </div>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <button
+                  type="button"
+                  style={CAP_ACTION_BTN}
+                  onClick={() => {
+                    if (!isPureCodeEngine) {
+                      void persistConfigPatch(
+                        {
+                          engine_source: "pure_code",
+                          ...(cfg?.bidirectional_translate_enabled
+                            ? { bidirectional_translate_enabled: false }
+                            : {}),
+                        },
+                        wt.toasts.pureCodeSwitched,
+                      ).then(() => refreshEngines());
+                    }
+                  }}
+                >
+                  <span style={{ ...CAP_ACTION_TEXT, display: "flex", flexDirection: "column", gap: 1 }}>
+                    <span style={{ fontWeight: 600 }}>{hub.capPolishPureCodeBtn}</span>
+                    <span style={{ fontSize: 11, color: "var(--muted)" }}>{hub.capPolishPureCodeSub}</span>
+                  </span>
+                  <span style={{ ...(isPureCodeEngine ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
+                    {isPureCodeEngine ? hub.badgeActive : hub.badgeReady}
+                  </span>
+                </button>
                 <button type="button" style={CAP_ACTION_BTN} onClick={onJumpToCloud}>
                   <span style={{ ...CAP_ACTION_TEXT, fontWeight: 600 }}>
                     {hasCloudReady ? hub.capPolishCloudManageBtn : hub.capPolishCloudBtn}
@@ -1189,8 +1217,8 @@ export function ModelCapabilityHub({
                     {has2bInstalled ? hub.capPolishLocalActiveBtn : hub.capPolishLocalBtn}
                   </span>
                   {has2bInstalled ? (
-                    <span style={{ ...(!isCloudEngine ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
-                      {!isCloudEngine ? hub.badgeActive : hub.badgeReady}
+                    <span style={{ ...(engineSource === "local" ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
+                      {engineSource === "local" ? hub.badgeActive : hub.badgeReady}
                     </span>
                   ) : hardwareTier === "capable_local" ? (
                     <span style={{ ...REC_PILL, ...CAP_BADGE_HOLD }}>{hub.badgeRecommended}</span>
@@ -1299,8 +1327,8 @@ export function ModelCapabilityHub({
                     <span style={{ fontSize: 11, color: "var(--muted)" }}>{hub.capRewrite4bSub}</span>
                   </span>
                   {has4bInstalled ? (
-                    <span style={{ ...(!isCloudEngine ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
-                      {!isCloudEngine ? hub.badgeActive : hub.badgeReady}
+                    <span style={{ ...(engineSource === "local" ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
+                      {engineSource === "local" ? hub.badgeActive : hub.badgeReady}
                     </span>
                   ) : maxLlmTier === "4b" && hardwareTier === "capable_local" ? (
                     <span style={{ ...REC_PILL, ...CAP_BADGE_HOLD }}>{hub.badgeRecommended}</span>
@@ -1319,8 +1347,8 @@ export function ModelCapabilityHub({
                     <span style={{ fontSize: 11, color: "var(--muted)" }}>{hub.capRewrite9bSub}</span>
                   </span>
                   {has9bInstalled ? (
-                    <span style={{ ...(!isCloudEngine ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
-                      {!isCloudEngine ? hub.badgeActive : hub.badgeReady}
+                    <span style={{ ...(engineSource === "local" ? ACTIVE_PILL : READY_PILL), ...CAP_BADGE_HOLD }}>
+                      {engineSource === "local" ? hub.badgeActive : hub.badgeReady}
                     </span>
                   ) : maxLlmTier === "9b" && hardwareTier === "capable_local" ? (
                     <span style={{ ...REC_PILL, ...CAP_BADGE_HOLD }}>{hub.badgeRecommended}</span>

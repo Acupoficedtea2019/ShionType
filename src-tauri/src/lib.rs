@@ -3,6 +3,7 @@ mod audio;
 mod bootstrap;
 mod cloud_usage;
 mod commands;
+pub mod correction;
 pub mod domain;
 mod extensions;
 pub mod fact_guard;

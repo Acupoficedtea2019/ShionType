@@ -1831,7 +1831,12 @@ async fn verify_setup_and_persist(
                     || (!rt.config.llm_model_path.trim().is_empty()
                         && infra::paths::resolve_workspace_or_exe_path(&rt.config.llm_model_path)
                             .is_file());
-                rt.config.engine_source = EngineSource::Local;
+                rt.config.engine_source =
+                    if request.engine_source == EngineSource::PureCode || !keep_existing_llm {
+                        EngineSource::PureCode
+                    } else {
+                        EngineSource::Local
+                    };
                 rt.config.asr_engine_mode = if include_qwen3_06b {
                     AsrEngineMode::Qwen3Asr06B
                 } else {
@@ -1847,7 +1852,7 @@ async fn verify_setup_and_persist(
                 }
                 rt.config.setup_completed = true;
                 rt.asr_loaded = false;
-                rt.llm_ready = false;
+                rt.llm_ready = rt.config.engine_source == EngineSource::PureCode;
                 rt.llm_server_running = false;
                 storage::save_config(st.bus.data_dir(), &rt.config)
                     .map_err(|e| format!("保存配置失败: {e}"))?;

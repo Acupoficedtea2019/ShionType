@@ -22,6 +22,7 @@ pub enum AsrEngineMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineSource {
+    PureCode,
     #[default]
     Local,
     Cloud,
@@ -38,7 +39,7 @@ pub enum RecordScope {
 impl RecordScope {
     pub fn from_engine_source(src: EngineSource) -> Self {
         match src {
-            EngineSource::Local => Self::Local,
+            EngineSource::PureCode | EngineSource::Local => Self::Local,
             EngineSource::Cloud => Self::Cloud,
         }
     }

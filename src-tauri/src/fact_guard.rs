@@ -223,7 +223,53 @@ fn extract_simple_values_or_terms(text: &str) -> Vec<String> {
 }
 
 fn parse_self_corrections(raw: &str) -> (String, Vec<SelfCorrectionInfo>) {
-    // Handle explicit "把 X 改成/换成 Y"
+    let structured = crate::correction::self_repair::extract_structured_repairs(raw, true, true);
+    if !structured.is_empty() {
+        let mut repair_input =
+            crate::correction::CorrectionInput::for_dictation(raw, true, None, &[], None);
+        repair_input.enable_itn = false;
+        repair_input.enable_thousands_sep = false;
+        repair_input.enable_24h_time = false;
+        repair_input.enable_spoken_punct = false;
+        repair_input.enable_structured_list = false;
+        let repaired = crate::correction::self_repair::apply_self_repairs(raw, &repair_input);
+        let effective_text = if repaired.deferred || repaired.text.trim().is_empty() {
+            raw.to_string()
+        } else {
+            repaired.text
+        };
+
+        let infos = structured
+            .into_iter()
+            .map(|r| {
+                let auth_tokens = extract_simple_values_or_terms(&r.new_text);
+                let mut retracted_tokens = Vec::new();
+                for tok in extract_simple_values_or_terms(&r.old_text) {
+                    if !r.new_text.contains(&tok) && !auth_tokens.contains(&tok) {
+                        retracted_tokens.push(tok);
+                    }
+                }
+                if retracted_tokens.is_empty() && r.old_text != r.new_text {
+                    retracted_tokens.push(r.old_text.clone());
+                }
+                let final_auth_tokens = if auth_tokens.is_empty() {
+                    vec![r.new_text.clone()]
+                } else {
+                    auth_tokens
+                };
+                SelfCorrectionInfo {
+                    marker: r.marker,
+                    retracted_part: r.old_text,
+                    authoritative_part: r.new_text,
+                    retracted_tokens,
+                    authoritative_tokens: final_auth_tokens,
+                }
+            })
+            .collect();
+        return (effective_text, infos);
+    }
+
+    // Fallback for multi-cue chained or English self-correction markers.
     let lower = raw.to_ascii_lowercase();
     for marker in CORRECTION_MARKERS {
         let hit = raw
@@ -1424,5 +1470,17 @@ mod tests {
             safe_fallback("language Chinese<asr_text>先看下日志。", &ProtectedFacts::default(), PunctuationStyle::Smart),
             "先看下日志。"
         );
+    }
+
+    #[test]
+    fn preserves_unchanged_facts_alongside_self_repair() {
+        let raw = "明天安排150人处理800件，不对，改成180人";
+        let facts = extract_protected_facts(raw);
+        assert!(facts.effective_text.contains("180人"), "got {}", facts.effective_text);
+        assert!(facts.effective_text.contains("800件"), "got {}", facts.effective_text);
+        assert!(!facts.effective_text.contains("150人"), "got {}", facts.effective_text);
+        assert!(verify_output(&facts, "明天安排180人处理800件。").is_ok());
+        assert!(!verify_output(&facts, "明天安排180人。").is_ok());
+        assert!(!verify_output(&facts, "明天安排150人处理800件。").is_ok());
     }
 }

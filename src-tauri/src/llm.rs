@@ -429,7 +429,21 @@ pub fn resolve_cloud_only_endpoint(cfg: &AppConfig) -> Option<LlmEndpoint> {
     })
 }
 
+pub const PURE_CODE_PROVIDER_LABEL: &str = "纯代码极速引擎";
+
 pub fn resolve_active_endpoint(cfg: &AppConfig) -> LlmEndpoint {
+    if cfg.engine_source == EngineSource::PureCode {
+        return LlmEndpoint {
+            is_cloud: false,
+            provider_label: PURE_CODE_PROVIDER_LABEL.to_string(),
+            api_format: CloudApiFormat::Openai,
+            base_url: cfg.llm_base_url.clone(),
+            model: String::new(),
+            api_key: None,
+            fallback_local: None,
+        };
+    }
+
     if cfg.engine_source == EngineSource::Cloud
         && cfg.cloud_privacy_acknowledged
         && !cfg.cloud_api.api_key.trim().is_empty()

@@ -3229,6 +3229,33 @@ body.overlay-mode #root {
   }
 }
 
+.wx-engine-triple-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.wx-engine-triple-grid .wx-engine-mode-card {
+  padding: 13px 13px;
+  gap: 8px;
+}
+
+.wx-engine-triple-grid .wx-engine-mode-title {
+  font-size: 14px;
+}
+
+.wx-engine-triple-grid .wx-engine-mode-art {
+  width: 54px;
+  height: 54px;
+}
+
+@media (max-width: 820px) {
+  .wx-engine-triple-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .wx-engine-mode-card {
   position: relative;
   text-align: left;

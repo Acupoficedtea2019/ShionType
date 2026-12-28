@@ -1496,52 +1496,16 @@ fn extract_ordered_ascii_words(text: &str, min_len: usize) -> Vec<String> {
 
 /// Deterministic lightweight dictation cleanup used as a safe fallback when LLM polishing fails.
 pub fn deterministic_clean_dictation(raw: &str) -> String {
-    let mut s = sanitize_asr_raw_output(raw);
+    let s = sanitize_asr_raw_output(raw);
     if s.is_empty() {
         return s;
     }
-    const LEADING_FILLERS: &[&str] = &[
-        "就是说",
-        "然后呢",
-        "怎么说呢",
-        "这个吧",
-        "那个",
-        "这个",
-        "就是",
-        "嗯",
-        "啊",
-        "呃",
-        "额",
-        "哦",
-        "哎",
-    ];
-    loop {
-        let mut stripped_any = false;
-        let trimmed = s.trim_start();
-        for filler in LEADING_FILLERS {
-            if let Some(rest) = trimmed.strip_prefix(filler) {
-                let next_ch = rest.chars().next();
-                if next_ch.is_none()
-                    || next_ch.is_some_and(|c| {
-                        c.is_whitespace() || matches!(c, '，' | ',' | '。' | '、' | '！' | '？')
-                    })
-                {
-                    let rest_clean = rest
-                        .trim_start_matches(|c: char| {
-                            c.is_whitespace() || matches!(c, '，' | ',' | '、')
-                        })
-                        .to_string();
-                    s = rest_clean;
-                    stripped_any = true;
-                    break;
-                }
-            }
-        }
-        if !stripped_any {
-            break;
-        }
+    let input = crate::correction::CorrectionInput::for_dictation(&s, true, None, &[], None);
+    let outcome = crate::correction::CorrectionEngine::run(&input);
+    if outcome.deferred || outcome.fact_guard_revoked {
+        return outcome.text;
     }
-    post_clean_dictation_output(s.trim())
+    outcome.text.trim().to_string()
 }
 
 fn is_faithfulness_filler_char(ch: char) -> bool {

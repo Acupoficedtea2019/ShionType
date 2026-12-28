@@ -316,6 +316,31 @@ pub fn compose_live_overlay_preview(
     out
 }
 
+/// Composes the overlay preview and applies stateless pure-code self-repair/disfluency cleanup
+/// strictly for display (`rt.partial_text`), never mutating raw segments or `typed_in_dialog`.
+pub fn compose_live_overlay_preview_with_hl(
+    polished_prefix: &str,
+    consumed_seg_count: usize,
+    pipelined_segments: &[String],
+    live_draft: &str,
+    app_context: Option<&str>,
+    user_hotwords: &[String],
+    memory: Option<&crate::personal_memory::PersonalMemoryStore>,
+) -> String {
+    let composed = compose_live_overlay_preview(
+        polished_prefix,
+        consumed_seg_count,
+        pipelined_segments,
+        live_draft,
+    );
+    crate::correction::CorrectionEngine::preview_streaming_draft(
+        &composed,
+        app_context,
+        user_hotwords,
+        memory,
+    )
+}
+
 fn record_seen_raw(seen_raw: &mut Vec<String>, idx: usize, seg_text: &str) {
     if seen_raw.len() <= idx {
         seen_raw.resize(idx + 1, String::new());
@@ -694,6 +719,36 @@ mod tests {
         assert_eq!(
             compose_live_overlay_preview("", 0, &[], "原始草稿"),
             "原始草稿"
+        );
+    }
+
+    #[test]
+    fn compose_live_overlay_preview_with_hl_handles_streaming_repairs_and_defers() {
+        // Incomplete cue defers safely without dropping 150人.
+        assert_eq!(
+            compose_live_overlay_preview_with_hl(
+                "",
+                0,
+                &[],
+                "明天安排150人处理800件，不对",
+                None,
+                &[],
+                None,
+            ),
+            "明天安排150人处理800件，不对"
+        );
+        // Complete self-repair previews cleanly without ITN flicker.
+        assert_eq!(
+            compose_live_overlay_preview_with_hl(
+                "",
+                0,
+                &[],
+                "明天安排150人处理800件，不对，180人",
+                None,
+                &[],
+                None,
+            ),
+            "明天安排180人处理800件"
         );
     }
 

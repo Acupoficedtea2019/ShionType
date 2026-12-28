@@ -8,9 +8,9 @@ use crate::domain::{
 };
 use crate::llm::PolishResult;
 use crate::pipeline::live_polish::{
-    compose_live_overlay_preview, extract_reclean_boundary, has_cross_chunk_self_correction,
-    run_live_polish_loop, trailing_chars, LivePolishChunkResult, LivePolishState,
-    OnChunkPolished,
+    compose_live_overlay_preview_with_hl, extract_reclean_boundary,
+    has_cross_chunk_self_correction, run_live_polish_loop, trailing_chars, LivePolishChunkResult,
+    LivePolishState, OnChunkPolished,
 };
 pub(crate) use crate::pipeline::live_polish::stitch_polished_chunks;
 use crate::pipeline::{PipelineMode, PipelineOutcome, TextPipeline, UtteranceCtx};
@@ -540,6 +540,18 @@ impl DictationService {
                     });
                 });
 
+                let preview_memory = st_eng
+                    .bus
+                    .read_runtime(|rt| {
+                        let ep = resolve_dictation_endpoint(&rt.config);
+                        let scope = RecordScope::from_engine_source(if ep.is_cloud {
+                            EngineSource::Cloud
+                        } else {
+                            EngineSource::Local
+                        });
+                        st_eng.repo.snapshot_personal_memory(scope)
+                    })
+                    .ok();
                 let mut session = asr_eng.create_continuous_session_with_options(
                     whisper_pass2.clone(),
                     qwen3_hw_csv.clone(),
@@ -560,10 +572,17 @@ impl DictationService {
                     }
                     if step.live_draft != last_emitted {
                         last_emitted = step.live_draft.clone();
+                        let overlay_preview =
+                            crate::correction::CorrectionEngine::preview_streaming_draft(
+                                &step.live_draft,
+                                initial_app_context.as_deref(),
+                                &hotwords,
+                                preview_memory.as_ref(),
+                            );
                         let st = app_clone.state::<super::AppState>();
                         st.dictation.operations.update_if_active(&token_for_asr, || {
                             let _ = st.bus.write_runtime(|rt| {
-                                rt.partial_text = step.live_draft;
+                                rt.partial_text = overlay_preview;
                             });
                             st.bus.emit_snapshot(&app_clone);
                         });
@@ -630,6 +649,11 @@ impl DictationService {
                     })
                     .ok();
                 let release_signaled = Arc::new(AtomicBool::new(false));
+                let quick_preview_hw = pre_polish_cfg
+                    .as_ref()
+                    .map(|c| c.2.clone())
+                    .unwrap_or_else(|| hotwords.clone());
+                let quick_preview_mem = pre_polish_cfg.as_ref().map(|c| c.6.clone());
                 let (live_seg_tx, pre_polish_handle) = if whisper_pass2.is_none() {
                     let (raw_tx, mut raw_rx) =
                         tokio::sync::mpsc::unbounded_channel::<(usize, String)>();
@@ -644,16 +668,22 @@ impl DictationService {
                         let app_for_preview = app_clone.clone();
                         let progress_for_preview = Arc::clone(&progress_for_worker);
                         let token_for_preview = token_for_asr.clone();
+                        let preview_ctx_for_cb = initial_app_context.clone();
+                        let preview_hw_for_cb = quick_preview_hw.clone();
+                        let preview_mem_for_cb = cfg.6.clone();
                         let on_chunk_polished: OnChunkPolished =
                             Arc::new(move |joined_prefix, consumed_count| {
                                 let preview = if let Ok(mut g) = progress_for_preview.lock() {
                                     g.live_polished_prefix = joined_prefix;
                                     g.live_polished_seg_count = consumed_count;
-                                    compose_live_overlay_preview(
+                                    compose_live_overlay_preview_with_hl(
                                         &g.live_polished_prefix,
                                         g.live_polished_seg_count,
                                         &g.pipelined_segments,
                                         &g.live_draft,
+                                        preview_ctx_for_cb.as_deref(),
+                                        &preview_hw_for_cb,
+                                        Some(&preview_mem_for_cb),
                                     )
                                 } else {
                                     String::new()
@@ -748,14 +778,22 @@ impl DictationService {
                         let overlay_preview = if let Ok(mut g) = progress_for_worker.lock() {
                             g.live_draft = draft.clone();
                             g.typed_in_dialog = typed_in_dialog.clone();
-                            compose_live_overlay_preview(
+                            compose_live_overlay_preview_with_hl(
                                 &g.live_polished_prefix,
                                 g.live_polished_seg_count,
                                 &g.pipelined_segments,
                                 &g.live_draft,
+                                initial_app_context.as_deref(),
+                                &quick_preview_hw,
+                                quick_preview_mem.as_ref(),
                             )
                         } else {
-                            draft
+                            crate::correction::CorrectionEngine::preview_streaming_draft(
+                                &draft,
+                                initial_app_context.as_deref(),
+                                &quick_preview_hw,
+                                quick_preview_mem.as_ref(),
+                            )
                         };
 
                         let st = app_clone.state::<super::AppState>();
@@ -784,17 +822,30 @@ impl DictationService {
                             g.live_draft = pass2.full_text.clone();
                         }
                         if pass2.from_pipelined_vad && g.live_polished_seg_count > 0 {
-                            compose_live_overlay_preview(
+                            compose_live_overlay_preview_with_hl(
                                 &g.live_polished_prefix,
                                 g.live_polished_seg_count,
                                 &pass2.segments,
                                 &g.live_draft,
+                                initial_app_context.as_deref(),
+                                &quick_preview_hw,
+                                quick_preview_mem.as_ref(),
                             )
                         } else {
-                            pass2.full_text.clone()
+                            crate::correction::CorrectionEngine::preview_streaming_draft(
+                                &pass2.full_text,
+                                initial_app_context.as_deref(),
+                                &quick_preview_hw,
+                                quick_preview_mem.as_ref(),
+                            )
                         }
                     } else {
-                        pass2.full_text.clone()
+                        crate::correction::CorrectionEngine::preview_streaming_draft(
+                            &pass2.full_text,
+                            initial_app_context.as_deref(),
+                            &quick_preview_hw,
+                            quick_preview_mem.as_ref(),
+                        )
                     };
                     let st = app_clone.state::<super::AppState>();
                     st.dictation.operations.update_if_active(&token_for_asr, || {

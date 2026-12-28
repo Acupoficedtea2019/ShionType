@@ -52,6 +52,7 @@ export function EngineTab() {
     setRecordingTarget,
     recordingPreview,
     clearHotkey,
+    isPureCodeEngine,
     isCloudEngine,
     cloudKeyEncrypted,
     cloudHasKey,
@@ -116,16 +117,23 @@ export function EngineTab() {
         : asrEngineMode === "whisper_turbo"
           ? "Whisper Turbo"
           : asrStatus?.active_engine_label?.trim() || "SenseVoice-Small";
-  const llmSummaryLabel = isCloudEngine
-    ? cloudHasKey
-      ? `${cfg.cloud_api?.provider_name || detectedCloud?.provider_name || "Cloud"} · ${cfg.cloud_api?.model || detectedCloud?.model || "deepseek-chat"}`
-      : wt.engine.cloudStatusNoKey
-    : cfg.llm_model.trim()
-      ? `${cfg.llm_model} · ${cfg.llm_backend.toUpperCase()}`
-      : cfg.llm_backend.toUpperCase();
+  const llmSummaryLabel = isPureCodeEngine
+    ? wt.engine.pureCodeSummaryLabel
+    : isCloudEngine
+      ? cloudHasKey
+        ? `${cfg.cloud_api?.provider_name || detectedCloud?.provider_name || "Cloud"} · ${cfg.cloud_api?.model || detectedCloud?.model || "deepseek-chat"}`
+        : wt.engine.cloudStatusNoKey
+      : cfg.llm_model.trim()
+        ? `${cfg.llm_model} · ${cfg.llm_backend.toUpperCase()}`
+        : cfg.llm_backend.toUpperCase();
 
   const riskAlreadyAcked = Boolean(cfg.cloud_privacy_acknowledged);
   const showCloudPanel = isCloudEngine || cloudEditorOpen;
+  const activePanel: "pure_code" | "local" | "cloud" = showCloudPanel
+    ? "cloud"
+    : isPureCodeEngine
+      ? "pure_code"
+      : "local";
   const hasTypedNewKey = draftCloudApi.api_key.trim().length > 0;
   const hasUnsavedCloudChanges =
     hasTypedNewKey ||
@@ -164,18 +172,20 @@ export function EngineTab() {
                 borderColor: "transparent",
               }}
             >
-              {isCloudEngine
-                ? cloudHasKey
-                  ? wt.engine.cloudStatusReady(
-                      cfg.cloud_api?.provider_name || "DeepSeek",
-                      cfg.cloud_api?.model || "deepseek-chat",
-                    )
-                  : wt.engine.cloudStatusNoKey
-                : llmOnline
-                  ? wt.engine.llmReadyBadge
-                  : snapshot?.llm_server_running
-                    ? wt.engine.llmLoadingBadge
-                    : wt.engine.llmOfflineBadge}
+              {isPureCodeEngine
+                ? wt.engine.pureCodeReadyBadge
+                : isCloudEngine
+                  ? cloudHasKey
+                    ? wt.engine.cloudStatusReady(
+                        cfg.cloud_api?.provider_name || "DeepSeek",
+                        cfg.cloud_api?.model || "deepseek-chat",
+                      )
+                    : wt.engine.cloudStatusNoKey
+                  : llmOnline
+                    ? wt.engine.llmReadyBadge
+                    : snapshot?.llm_server_running
+                      ? wt.engine.llmLoadingBadge
+                      : wt.engine.llmOfflineBadge}
             </span>
           </div>
         </div>
@@ -194,8 +204,10 @@ export function EngineTab() {
         onJumpToLocalLlm={() => {
           setStep2Open(true);
           setCloudEditorOpen(false);
-          if (isCloudEngine) {
-            void persistConfigPatch({ engine_source: "local" }, wt.toasts.localSwitched);
+          if (isCloudEngine || isPureCodeEngine) {
+            void persistConfigPatch({ engine_source: "local" }, wt.toasts.localSwitched).then(
+              () => refreshEngines(),
+            );
           }
           window.setTimeout(() => {
             llmSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -640,7 +652,10 @@ export function EngineTab() {
         >
           <div className="wx-collapsible-head-left">
             <div className="wx-iconbox">
-              <AppIcon name={isCloudEngine ? "spark" : "engine"} size={18} />
+              <AppIcon
+                name={isCloudEngine ? "spark" : isPureCodeEngine ? "shield" : "engine"}
+                size={18}
+              />
             </div>
             <div className="wx-row-text">
               <div className="wx-collapsible-title-row">
@@ -650,11 +665,14 @@ export function EngineTab() {
                   {!isCloudEngine && (
                     <span
                       className={`wx-llm-signal ${
-                        localLlmAction !== null || (!llmOnline && snapshot?.llm_server_running)
-                          ? "yellow"
-                          : llmOnline
-                            ? "green"
-                            : "red"
+                        isPureCodeEngine
+                          ? "green"
+                          : localLlmAction !== null ||
+                              (!llmOnline && snapshot?.llm_server_running)
+                            ? "yellow"
+                            : llmOnline
+                              ? "green"
+                              : "red"
                       }`}
                       style={{ width: 7, height: 7 }}
                     />
@@ -682,25 +700,62 @@ export function EngineTab() {
               gap: 12,
             }}
           >
-      <div className="wx-engine-pair-grid">
+      <div className="wx-engine-triple-grid">
         <button
           type="button"
-          className={`wx-engine-mode-card ${!showCloudPanel ? "selected" : ""}`}
+          className={`wx-engine-mode-card ${activePanel === "pure_code" ? "selected" : ""}`}
           onClick={() => {
             setCloudEditorOpen(false);
-            if (isCloudEngine) {
+            if (!isPureCodeEngine) {
               void persistConfigPatch(
-                { engine_source: "local" },
-                wt.toasts.localSwitched,
-              );
+                {
+                  engine_source: "pure_code",
+                  ...(cfg.bidirectional_translate_enabled
+                    ? { bidirectional_translate_enabled: false }
+                    : {}),
+                },
+                wt.toasts.pureCodeSwitched,
+              ).then(() => refreshEngines());
             }
           }}
         >
           <div className="wx-engine-mode-body">
             <div className="wx-engine-mode-head">
-              <AppIcon name="engine" size={18} />
+              <AppIcon name="shield" size={16} />
+              <span className="wx-engine-mode-title">{wt.engine.pureCodeCardTitle}</span>
+              <span className="wx-tier-badge">
+                {isPureCodeEngine && !cloudEditorOpen
+                  ? wt.engine.activeBadge
+                  : wt.engine.pureCodeCardBadge}
+              </span>
+            </div>
+            <div className="wx-engine-mode-meta">{wt.engine.pureCodeCardMeta}</div>
+          </div>
+          <img
+            src={SHION_POSES.vibeCode}
+            alt="Shion Pure-Code"
+            className="wx-engine-mode-art"
+          />
+        </button>
+
+        <button
+          type="button"
+          className={`wx-engine-mode-card ${activePanel === "local" ? "selected" : ""}`}
+          onClick={() => {
+            setCloudEditorOpen(false);
+            if (isCloudEngine || isPureCodeEngine) {
+              void persistConfigPatch(
+                { engine_source: "local" },
+                wt.toasts.localSwitched,
+              ).then(() => refreshEngines());
+            }
+          }}
+        >
+          <div className="wx-engine-mode-body">
+            <div className="wx-engine-mode-head">
+              <AppIcon name="engine" size={16} />
               <span className="wx-engine-mode-title">{wt.engine.localCardTitle}</span>
-              {!isCloudEngine && (
+              {!isCloudEngine && !isPureCodeEngine && !cloudEditorOpen && (
                 <span className="wx-tier-badge">{wt.engine.activeBadge}</span>
               )}
             </div>
@@ -719,7 +774,7 @@ export function EngineTab() {
 
         <button
           type="button"
-          className={`wx-engine-mode-card ${showCloudPanel ? "selected" : ""}`}
+          className={`wx-engine-mode-card ${activePanel === "cloud" ? "selected" : ""}`}
           onClick={() => {
             if (cloudHasKey && riskAlreadyAcked) {
               setCloudEditorOpen(false);
@@ -736,7 +791,7 @@ export function EngineTab() {
         >
           <div className="wx-engine-mode-body">
             <div className="wx-engine-mode-head">
-              <AppIcon name="spark" size={18} />
+              <AppIcon name="spark" size={16} />
               <span className="wx-engine-mode-title">{wt.engine.cloudCardTitle}</span>
               <span className="wx-tier-badge">
                 {isCloudEngine && cloudHasKey && riskAlreadyAcked
@@ -760,7 +815,7 @@ export function EngineTab() {
         </button>
       </div>
 
-      {showCloudPanel ? (
+      {activePanel === "cloud" ? (
         <div className="wx-engine-nested-card" ref={cloudSectionRef}>
           <div className="wx-card-pad">
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1315,6 +1370,60 @@ export function EngineTab() {
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      ) : activePanel === "pure_code" ? (
+        <div
+          className="wx-engine-nested-card"
+          style={{ padding: "16px 20px", display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+              <div className="wx-iconbox">
+                <AppIcon name="shield" size={18} />
+              </div>
+              <span className="wx-row-title">{wt.engine.pureCodePanelTitle}</span>
+            </div>
+            <span
+              className="worker-pill"
+              style={{
+                background: "#e7f8f4",
+                color: "#106e5d",
+                borderColor: "transparent",
+                fontWeight: 600,
+              }}
+            >
+              {wt.engine.pureCodeCardBadge}
+            </span>
+          </div>
+          <div className="wx-row-desc" style={{ marginTop: 0, lineHeight: 1.6 }}>
+            {wt.engine.pureCodePanelDesc}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            {wt.engine.pureCodePanelTags.map((tag) => (
+              <span key={tag} className="wx-summary-chip">
+                {tag}
+              </span>
+            ))}
+          </div>
+          <div
+            className="wx-row-desc"
+            style={{
+              marginTop: 2,
+              paddingTop: 10,
+              borderTop: "1px dashed var(--border)",
+              fontSize: 12,
+            }}
+          >
+            {wt.engine.pureCodePanelBoundaryNote}
           </div>
         </div>
       ) : (

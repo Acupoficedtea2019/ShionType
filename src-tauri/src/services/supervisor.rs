@@ -378,6 +378,26 @@ impl EngineSupervisor {
             )
         })?;
 
+        if engine_source == EngineSource::PureCode {
+            let status = llm::LlmHealthStatus {
+                reachable: true,
+                status_code: Some(200),
+                message: "内置纯代码极速引擎已就绪（<1ms · 0 显存 · 16 场景启发式纠偏）".to_string(),
+                base_url: "builtin://shion-hl-pure-code".to_string(),
+                model: "Shion-HL-PureCode".to_string(),
+            };
+            let changed = bus.write_runtime(|rt| {
+                let prev = rt.llm_ready;
+                rt.llm_ready = true;
+                rt.llm_server_running = false;
+                prev != rt.llm_ready
+            })?;
+            if changed {
+                bus.emit_snapshot(app);
+            }
+            return Ok(status);
+        }
+
         if engine_source == EngineSource::Cloud {
             let detected = llm::detect_cloud_api(
                 &cloud_api.api_key,
@@ -747,7 +767,13 @@ impl EngineSupervisor {
                 }
             }
 
-            if warmup_cfg.engine_source == EngineSource::Cloud {
+            if warmup_cfg.engine_source == EngineSource::PureCode {
+                let _ = st.bus.write_runtime(|rt| {
+                    rt.llm_ready = true;
+                    rt.llm_server_running = false;
+                });
+                st.bus.emit_snapshot(&app);
+            } else if warmup_cfg.engine_source == EngineSource::Cloud {
                 let cloud_ready = !warmup_cfg.cloud_api.api_key.trim().is_empty();
                 let _ = st.bus.write_runtime(|rt| {
                     rt.llm_ready = cloud_ready;

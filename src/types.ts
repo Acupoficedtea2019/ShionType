@@ -30,7 +30,7 @@ export type BidirectionalTranslatePair =
   | "zh_de"
   | "zh_fr";
 export type OverlayStyle = "shion" | "minimal";
-export type EngineSource = "local" | "cloud";
+export type EngineSource = "pure_code" | "local" | "cloud";
 export type RecordScope = "local" | "cloud";
 export type AsrEngineMode =
   | "sense_voice"

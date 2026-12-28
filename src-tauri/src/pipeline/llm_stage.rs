@@ -14,15 +14,52 @@ fn is_local_llm_unconfigured(endpoint: &crate::llm::LlmEndpoint) -> bool {
     model.is_empty()
 }
 
+fn is_pure_code_endpoint(endpoint: &crate::llm::LlmEndpoint) -> bool {
+    !endpoint.is_cloud && endpoint.provider_label == llm::PURE_CODE_PROVIDER_LABEL
+}
+
 pub(super) fn activate_asr_only_passthrough(ctx: &mut UtteranceCtx) {
-    ctx.diag_notes
-        .push("[dictation] asr_only_passthrough (local LLM unconfigured)".to_string());
+    let pure_code = is_pure_code_endpoint(&ctx.endpoint);
+    if pure_code {
+        ctx.diag_notes
+            .push("[dictation] pure_code_engine (<1ms 16-scenario HL)".to_string());
+    } else {
+        ctx.diag_notes
+            .push("[dictation] asr_only_passthrough (local LLM unconfigured)".to_string());
+    }
     ctx.is_local_fallback = true;
     ctx.bypass_fact_guard = true;
-    ctx.draft_text = crate::domain::deterministic_clean_dictation(&ctx.pre_corrected);
+    let sanitized = crate::domain::sanitize_asr_raw_output(&ctx.pre_corrected);
+    ctx.draft_text = if sanitized.is_empty() {
+        String::new()
+    } else {
+        let mut input = crate::correction::CorrectionInput::for_dictation(
+            &sanitized,
+            true,
+            ctx.app_context.as_deref(),
+            &ctx.hotwords,
+            Some(&ctx.memory_snapshot),
+        );
+        input.punctuation_style = ctx.punctuation_style;
+        let outcome = crate::correction::CorrectionEngine::run(&input);
+        ctx.diag_notes.push(format!(
+            "[correction] {} elapsed_us={} edits={} deferred={} revoked={}",
+            if pure_code { "pure_code" } else { "asr_only" },
+            outcome.elapsed_us,
+            outcome.edits.len(),
+            outcome.deferred,
+            outcome.fact_guard_revoked
+        ));
+        outcome.text
+    };
     ctx.duration_ms = Some(0);
-    ctx.model_used = "离线语音直出 (Paraformer)".to_string();
-    ctx.template_label = "语音整理（直出）".to_string();
+    if pure_code {
+        ctx.model_used = "内置纯代码纠偏引擎 (<1ms)".to_string();
+        ctx.template_label = "纯代码 16 场景纠偏".to_string();
+    } else {
+        ctx.model_used = "离线语音直出 (Paraformer)".to_string();
+        ctx.template_label = "语音整理（直出）".to_string();
+    }
     ctx.local_fallback_notice = None;
 }
 
@@ -34,7 +71,32 @@ pub(super) fn activate_local_fallback(ctx: &mut UtteranceCtx, reason: String, di
     }
     ctx.is_local_fallback = true;
     ctx.bypass_fact_guard = true;
-    ctx.draft_text = ctx.pre_corrected.clone();
+    let sanitized = crate::domain::sanitize_asr_raw_output(&ctx.pre_corrected);
+    ctx.draft_text = if sanitized.is_empty() {
+        ctx.pre_corrected.clone()
+    } else {
+        let mut input = crate::correction::CorrectionInput::for_dictation(
+            &sanitized,
+            true,
+            ctx.app_context.as_deref(),
+            &ctx.hotwords,
+            Some(&ctx.memory_snapshot),
+        );
+        input.punctuation_style = ctx.punctuation_style;
+        let outcome = crate::correction::CorrectionEngine::run(&input);
+        ctx.diag_notes.push(format!(
+            "[correction] fallback elapsed_us={} edits={} deferred={} revoked={}",
+            outcome.elapsed_us,
+            outcome.edits.len(),
+            outcome.deferred,
+            outcome.fact_guard_revoked
+        ));
+        if outcome.text.trim().is_empty() {
+            ctx.pre_corrected.clone()
+        } else {
+            outcome.text
+        }
+    };
     ctx.duration_ms = Some(0);
     ctx.model_used = "ASR 直出（本地整理跳过）".to_string();
     ctx.template_label = "语音整理（直出）".to_string();
@@ -96,8 +158,9 @@ pub struct FastPathOrLlmStage;
 
 impl FastPathOrLlmStage {
     pub async fn process(&self, ctx: &mut UtteranceCtx) -> StageFlow {
-        if ctx.mode == PipelineMode::QuickDictation && ctx.voice_transform_cmd.is_none() {
-            if ctx.punctuation_style == PunctuationStyle::RawNoPunct
+        if ctx.mode == PipelineMode::QuickDictation {
+            if ctx.voice_transform_cmd.is_none()
+                && ctx.punctuation_style == PunctuationStyle::RawNoPunct
                 && ctx.effective_template == PolishTemplate::QuickClean
             {
                 ctx.draft_text = ctx.pre_corrected.clone();
@@ -109,23 +172,39 @@ impl FastPathOrLlmStage {
                 return StageFlow::Continue;
             }
 
-            let prompt_active = !ctx.system_prompts.quick_clean.trim().is_empty();
-            if !prompt_active && ctx.effective_template == PolishTemplate::QuickClean {
-                if let Some(fast_cleaned) = llm::try_fast_path_quick_clean_with_context(
-                    &ctx.pre_corrected,
-                    ctx.punctuation_style,
-                    ctx.prev_context.as_deref(),
-                    ctx.app_context.as_deref(),
-                ) {
-                    return StageFlow::ShortCircuit(PipelineOutcome::Completed {
-                        cleaned_text: fast_cleaned,
-                        duration_ms: Some(0),
-                        model_used: "极速零模型直出 (<1ms)".to_string(),
-                        template_label: "零延迟快路径".to_string(),
-                        snippet_used: false,
-                        local_fallback_notice: None,
-                        diag_notes: std::mem::take(&mut ctx.diag_notes),
-                    });
+            if is_pure_code_endpoint(&ctx.endpoint) {
+                activate_asr_only_passthrough(ctx);
+                let draft = ctx.draft_text.clone();
+                let model = ctx.model_used.clone();
+                if let Some(short) = check_post_llm_quick_shortcuts(ctx, &draft, 0, &model) {
+                    return StageFlow::ShortCircuit(short);
+                }
+                return StageFlow::Continue;
+            }
+
+            if ctx.voice_transform_cmd.is_none() {
+                let prompt_active = !ctx.system_prompts.quick_clean.trim().is_empty();
+                if !prompt_active && ctx.effective_template == PolishTemplate::QuickClean {
+                    if is_local_llm_unconfigured(&ctx.endpoint) {
+                        activate_asr_only_passthrough(ctx);
+                        return StageFlow::Continue;
+                    }
+                    if let Some(fast_cleaned) = llm::try_fast_path_quick_clean_with_context(
+                        &ctx.pre_corrected,
+                        ctx.punctuation_style,
+                        ctx.prev_context.as_deref(),
+                        ctx.app_context.as_deref(),
+                    ) {
+                        return StageFlow::ShortCircuit(PipelineOutcome::Completed {
+                            cleaned_text: fast_cleaned,
+                            duration_ms: Some(0),
+                            model_used: "极速零模型直出 (<1ms)".to_string(),
+                            template_label: "零延迟快路径".to_string(),
+                            snippet_used: false,
+                            local_fallback_notice: None,
+                            diag_notes: std::mem::take(&mut ctx.diag_notes),
+                        });
+                    }
                 }
             }
         }
@@ -214,6 +293,22 @@ impl FastPathOrLlmStage {
                         diag_notes: std::mem::take(&mut ctx.diag_notes),
                     });
                 }
+            }
+        }
+
+        if let PipelineMode::WorkbenchPolish { template } = ctx.mode {
+            if is_pure_code_endpoint(&ctx.endpoint) || is_local_llm_unconfigured(&ctx.endpoint) {
+                if template == PolishTemplate::QuickClean {
+                    activate_asr_only_passthrough(ctx);
+                    return StageFlow::Continue;
+                }
+                return StageFlow::ShortCircuit(PipelineOutcome::Failed {
+                    error: "当前处于「内置纯代码极速引擎」模式；长文改写或纪要整理请先在「模型引擎」切换为本地大模型或云端 API。"
+                        .to_string(),
+                    model_attempted: ctx.endpoint.provider_label.clone(),
+                    template_label: llm::template_label(template).to_string(),
+                    diag_notes: std::mem::take(&mut ctx.diag_notes),
+                });
             }
         }
 
@@ -408,5 +503,91 @@ mod tests {
             fallback_local: None,
         };
         assert!(!is_local_llm_unconfigured(&qnn_ep));
+    }
+
+    #[tokio::test]
+    async fn pure_code_mode_runs_16_scenario_engine_even_with_personal_memory_and_custom_prompt() {
+        use crate::domain::{AppConfig, EngineSource};
+        use crate::personal_memory::{LearnedCorrectionRule, MemoryItemStatus};
+
+        let mut cfg = AppConfig::default();
+        cfg.engine_source = EngineSource::PureCode;
+        cfg.llm_base_url = "http://127.0.0.1:1".to_string();
+        cfg.llm_model = "Qwen3.5-4B".to_string();
+        let endpoint = llm::resolve_active_endpoint(&cfg);
+        assert!(!endpoint.is_cloud);
+        assert_eq!(endpoint.provider_label, llm::PURE_CODE_PROVIDER_LABEL);
+        assert!(endpoint.model.is_empty());
+
+        let mut memory = PersonalMemoryStore::default();
+        memory.correction_rules.push(LearnedCorrectionRule {
+            id: "r1".to_string(),
+            wrong: "西欧太普".to_string(),
+            right: "ShionType".to_string(),
+            occurrences: 4,
+            confidence: 0.99,
+            source: "manual_add".to_string(),
+            app_context_hint: None,
+            status: MemoryItemStatus::Active,
+            updated_at: String::new(),
+            captured_date: None,
+            auto_approve_eligible: false,
+            auto_approved: false,
+        });
+
+        let mut prompts = SystemPromptConfig::default();
+        prompts.quick_clean = "custom prompt should not bypass pure_code".to_string();
+
+        let mut ctx = UtteranceCtx::new(
+            PipelineMode::QuickDictation,
+            "呃我们明天不对后天上午九点一起测试西欧太普".to_string(),
+            endpoint,
+            prompts,
+            vec!["ShionType".to_string()],
+            Vec::new(),
+            PunctuationStyle::Smart,
+            PolishTemplate::QuickClean,
+            true,
+            true,
+            false,
+            None,
+            None,
+            None,
+            memory,
+        );
+
+        let started = Instant::now();
+        match TextPipeline::run(&mut ctx).await {
+            PipelineOutcome::Completed {
+                cleaned_text,
+                duration_ms,
+                model_used,
+                template_label,
+                local_fallback_notice,
+                ..
+            } => {
+                assert!(started.elapsed() < Duration::from_millis(50));
+                assert_eq!(duration_ms, Some(0));
+                assert_eq!(model_used, "内置纯代码纠偏引擎 (<1ms)");
+                assert_eq!(template_label, "纯代码 16 场景纠偏");
+                assert!(local_fallback_notice.is_none());
+                assert!(cleaned_text.contains("后天"), "got {cleaned_text}");
+                assert!(cleaned_text.contains("ShionType"), "got {cleaned_text}");
+            }
+            other => panic!("expected Completed pure_code outcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn engine_source_pure_code_serde_roundtrip() {
+        use crate::domain::EngineSource;
+
+        let encoded = serde_json::to_string(&EngineSource::PureCode).unwrap();
+        assert_eq!(encoded, "\"pure_code\"");
+        let decoded: EngineSource = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, EngineSource::PureCode);
+        assert_eq!(EngineSource::default(), EngineSource::Local);
+        let legacy: EngineSource = serde_json::from_str("\"local\"").unwrap();
+        assert_eq!(legacy, EngineSource::Local);
     }
 }

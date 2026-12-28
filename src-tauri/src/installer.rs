@@ -175,6 +175,9 @@ pub fn are_configured_assets_ready(cfg: &AppConfig) -> bool {
     if cfg.setup_completed {
         return true;
     }
+    if cfg.engine_source == EngineSource::PureCode {
+        return true;
+    }
     if cfg.engine_source == EngineSource::Cloud {
         return !cfg.cloud_api.api_key.trim().is_empty();
     }

@@ -673,6 +673,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
   }, [snapshot?.phase]);
 
   const engineSource: EngineSource = snapshot?.config.engine_source ?? "local";
+  const isPureCodeEngine = engineSource === "pure_code";
   const isCloudEngine = engineSource === "cloud";
   const cloudKeyEncrypted = Boolean(snapshot?.cloud_api_key_encrypted);
   const cloudHasKey = Boolean(
@@ -683,9 +684,11 @@ function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
   const cloudPrivacyAck = Boolean(snapshot?.config.cloud_privacy_acknowledged);
   const effectiveCloudApiKey =
     draftCloudApi.api_key.trim() || (cloudKeyEncrypted ? MASKED_KEY_SENTINEL : "");
-  const llmOnline = isCloudEngine
-    ? cloudHasKey && cloudPrivacyAck
-    : Boolean(llmHealth?.reachable || snapshot?.llm_ready);
+  const llmOnline = isPureCodeEngine
+    ? true
+    : isCloudEngine
+      ? cloudHasKey && cloudPrivacyAck
+      : Boolean(llmHealth?.reachable || snapshot?.llm_ready);
   const asrEngineMode: AsrEngineMode = snapshot?.config.asr_engine_mode ?? "sense_voice";
   const whisperOnline = Boolean(whisperStatus?.server_reachable || snapshot?.whisper_ready);
 
@@ -705,7 +708,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
   }, [effectiveCloudApiKey, draftCloudApi.base_url, draftCloudApi.api_format, draftCloudApi.model]);
 
   useEffect(() => {
-    if (isCloudEngine || !snapshot?.llm_server_running || llmOnline) {
+    if (isPureCodeEngine || isCloudEngine || !snapshot?.llm_server_running || llmOnline) {
       if (llmOnline && localLlmAction === "starting") {
         setLocalLlmAction(null);
         setTimedLocalBanner("ok", wt.engine.bottomStatusOnline, 5000);
@@ -724,6 +727,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
       window.clearInterval(timer);
     };
   }, [
+    isPureCodeEngine,
     isCloudEngine,
     snapshot?.llm_server_running,
     llmOnline,
@@ -1152,6 +1156,7 @@ function useCreateAppStore(systemLang: ResolvedLanguage, initialTab?: NavTab) {
     activePromptKey,
     setActivePromptKey,
     engineSource,
+    isPureCodeEngine,
     isCloudEngine,
     cloudKeyEncrypted,
     cloudHasKey,

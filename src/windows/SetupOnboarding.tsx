@@ -108,7 +108,7 @@ export function SetupOnboarding({ snapshot, systemLang, onComplete }: SetupOnboa
   const [macPerm, setMacPerm] = useState<MacosPermissionStatus | null>(null);
 
   const [includeQwen06b, setIncludeQwen06b] = useState<boolean>(true);
-  const [includeLlm17b, setIncludeLlm17b] = useState<boolean>(true);
+  const [includeLlm17b, setIncludeLlm17b] = useState<boolean>(false);
   const defaultsAppliedRef = useRef<boolean>(false);
 
   const [modelsDir, setModelsDir] = useState<string>(() => snapshot.config.models_root_dir || "");
@@ -131,7 +131,7 @@ export function SetupOnboarding({ snapshot, systemLang, onComplete }: SetupOnboa
   const lastLaunchRef = useRef<(() => void) | null>(null);
   const installedStackRef = useRef<{ qwen06b: boolean; llm17b: boolean }>({
     qwen06b: true,
-    llm17b: true,
+    llm17b: false,
   });
 
   const isMac = hw?.os === "macos" || /Mac/i.test(navigator.userAgent);
@@ -156,13 +156,8 @@ export function SetupOnboarding({ snapshot, systemLang, onComplete }: SetupOnboa
         if (!defaultsAppliedRef.current) {
           defaultsAppliedRef.current = true;
           const tier: HardwareTier = info.hardware_tier ?? "capable_local";
-          if (tier === "capable_local") {
-            setIncludeQwen06b(true);
-            setIncludeLlm17b(true);
-          } else {
-            setIncludeQwen06b(false);
-            setIncludeLlm17b(false);
-          }
+          setIncludeQwen06b(tier === "capable_local");
+          setIncludeLlm17b(false);
         }
         if (info.os === "macos") {
           void refreshMacPerm();
@@ -333,7 +328,7 @@ export function SetupOnboarding({ snapshot, systemLang, onComplete }: SetupOnboa
         backend: effectiveBackend,
         mirror: targetMirror,
         custom_mirror_base: customMirrorBase.trim(),
-        engine_source: "local",
+        engine_source: options.useLlm17b ? "local" : "pure_code",
         install_virtual_audio: false,
         asr_only: !options.useLlm17b,
         paraformer_only_asr: options.paraformerOnlyAsr,

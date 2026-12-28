@@ -425,7 +425,9 @@ export function VoiceTab() {
                   const hasLlm =
                     cfg.engine_source === "cloud"
                       ? Boolean(snapshot?.cloud_api_key_encrypted || cfg.cloud_api?.api_key?.trim())
-                      : Boolean(cfg.llm_model?.trim());
+                      : cfg.engine_source === "local"
+                        ? Boolean(cfg.llm_model?.trim())
+                        : false;
                   if (next && !hasLlm) {
                     showToast(wt.toasts.biTranslateNeedLlm);
                     return;

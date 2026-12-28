@@ -1025,14 +1025,25 @@ impl VaultRepositoryService {
             let new_asr_mode = config.asr_engine_mode;
             let asr_dir = config.asr_model_dir.clone();
             let asr_lang = config.asr_language.clone();
-            let is_cloud = config.engine_source == EngineSource::Cloud;
+            let next_source = config.engine_source;
             let has_cloud_key = !config.cloud_api.api_key.trim().is_empty();
             guard.config = config;
             if need_reload_asr {
                 guard.asr_loaded = false;
             }
-            if is_cloud {
-                guard.llm_ready = has_cloud_key;
+            match next_source {
+                EngineSource::PureCode => {
+                    guard.llm_ready = true;
+                    guard.llm_server_running = false;
+                }
+                EngineSource::Cloud => {
+                    guard.llm_ready = has_cloud_key;
+                }
+                EngineSource::Local => {
+                    if engine_source_changed {
+                        guard.llm_ready = false;
+                    }
+                }
             }
             ConfigUpdatePlan {
                 snapshot: guard.snapshot(),
@@ -1057,6 +1068,13 @@ impl VaultRepositoryService {
         let st = app.state::<super::AppState>();
         if plan.engine_source_changed {
             st.dictation.clear_transient_context();
+            if plan.cfg_snapshot.engine_source == EngineSource::PureCode {
+                st.engines.stop_llm_sidecar();
+                let _ = st.bus.write_runtime(|rt| {
+                    rt.llm_server_running = false;
+                    rt.llm_ready = true;
+                });
+            }
         }
         if plan.startup_sync_changed {
             let auto_start = plan.cfg_snapshot.auto_start_on_login;
