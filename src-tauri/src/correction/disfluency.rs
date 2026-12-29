@@ -1,6 +1,12 @@
 use std::ops::Range;
 
+use crate::correction::mode_a_scorer::{
+    extract_period_features, extract_ranhou_features, extract_yige_features,
+    has_directional_chrono_seq, is_stacked_conj_after_ranhou,
+    is_temporal_or_particle_before_ranhou, PeriodAction,
+};
 use crate::correction::types::{AppliedEdit, CorrectionInput, EditOpKind, ProtectionMask};
+use crate::correction::unicode_pack::active_lexicon;
 
 fn is_cjk_char(ch: char) -> bool {
     matches!(
@@ -979,61 +985,13 @@ fn apply_fillers(
     cur
 }
 
-fn is_partitive_or_superlative_before_de_yige(before: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "其中", "唯一", "最后", "最大", "最小", "最好", "最差", "最强", "最重要", "最关键",
-        "剩下", "余下", "另外", "另一", "每个", "每", "哪", "任意", "任何", "某", "第一",
-        "第二", "第三", "唯独", "仅剩", "仅存", "仅有", "总共", "一共", "只有一个", "只剩",
-        "还有一个", "买", "拿", "送", "挑", "选", "借", "留", "剩", "多", "少",
-    ];
-    PREFIXES.iter().any(|p| before.ends_with(p))
-}
-
-fn is_concrete_countable_after_de_yige(after: &str) -> bool {
-    const NOUNS: &[&str] = &[
-        "人", "朋友", "同事", "同学", "客户", "老师", "学生", "工程师", "成员", "代表",
-        "领导", "老板", "医生", "司机", "小孩", "孩子", "苹果", "杯子", "房间", "箱子",
-        "包", "手机", "电脑", "耳机", "椅子", "桌子", "车", "店", "地方", "城市", "国家",
-        "例子", "案例", "故事", "笑话", "愿望", "秘密", "缺点", "优点", "习惯", "爱好",
-        "条件", "前提", "原因", "理由", "借口", "机会", "选择", "决定",
-    ];
-    NOUNS.iter().any(|n| after.starts_with(n))
-}
-
-fn is_possessive_pronoun_before_de(before: &str) -> bool {
-    ["我", "你", "他", "她", "咱们", "我们", "你们", "他们", "她们"]
-        .iter()
-        .any(|p| {
-            before.ends_with(p)
-                && before[..before.len() - p.len()]
-                    .chars()
-                    .next_back()
-                    .map(|c| !is_cjk_char(c))
-                    .unwrap_or(true)
-        })
-}
-
-fn has_abstract_noun_after_yige(after: &str) -> bool {
-    const ABSTRACT_HEADS: &[&str] = &[
-        "产品", "协作", "延伸", "整理", "场景", "转换", "范围", "功能", "模型", "方案",
-        "优化", "方式", "形式", "过程", "机制", "方向", "趋势", "设计", "架构", "模块",
-        "系统", "工具", "接口", "体验", "效果", "表现", "能力", "特点", "优势", "差异",
-        "逻辑", "思路", "想法", "建议", "话题", "内容", "结果", "状态", "阶段", "版本",
-        "流程", "细节", "指标", "目标", "规则", "策略", "原则", "方法", "技巧", "说话",
-        "纠偏", "纠错", "识别", "输出", "输入", "处理", "支持", "实现", "演示", "测试",
-        "问题", "扩展", "升级", "对比", "评估", "分析", "总结", "汇报", "说明", "解释",
-        "表现", "反馈", "交互", "排版", "格式", "规范", "保护", "边界", "限制", "现象",
-        "变化", "提升", "改进", "合并", "拆分", "匹配", "调度", "部署", "发布", "流程",
-    ];
-    ABSTRACT_HEADS.iter().any(|h| after.starts_with(h))
-}
-
 fn apply_spoken_thinking_fillers(
     text: &str,
     mask: &ProtectionMask,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
     let mut cur = text.to_string();
+    let mode_a = active_lexicon().disfluency_weights;
 
     // 1. Demonstrative echo across `就是`: `这个就是这个` -> `这个`, `那个就是那个` -> `那个`.
     for (pat, rep) in [
@@ -1105,11 +1063,7 @@ fn apply_spoken_thinking_fillers(
         cur = next;
     }
 
-    // 3. Redundant `然后` in thinking-while-speaking utterances:
-    //    - stacked conjunction (`然后并且` / `然后而且` / `然后但是` / `然后不过` / `然后所以` / `然后或者`)
-    //    - after temporal clause terminator (`之后，然后` / `以后，然后` / `的时候，然后` / `的话，然后`)
-    //    - high-density thinking-pause `然后` (>= 2 unlocked occurrences in one sentence without
-    //      chronological sequence markers `先`/`首先`/`接着`/`最后`), or `然后，这个` before conjunction.
+    // 3. Redundant `然后` scored by Mode-A direct-read Unicode linear weights (`ranhou_drop_w`).
     if cur.contains("然后") {
         let inline_locks = collect_inline_locked_ranges(&cur);
         // Split into sentences preserving terminators so density checks stay sentence-local.
@@ -1133,9 +1087,6 @@ fn apply_spoken_thinking_fillers(
                 next_full.push_str(sent);
                 continue;
             }
-            let has_chrono_seq = ["先", "首先", "第一步", "第二步", "接着", "最后"]
-                .iter()
-                .any(|m| sent.contains(m));
 
             // Count unlocked `然后` occurrences in this sentence.
             let mut unlocked_positions: Vec<(usize, usize)> = Vec::new();
@@ -1145,11 +1096,10 @@ fn apply_spoken_thinking_fillers(
                 let le = ls + "然后".len();
                 let gs = ss + ls;
                 let ge = ss + le;
-                if !is_locked(mask, &inline_locks, gs, ge, cur.len()) {
-                    // Do not touch `然后再` (e.g., `然后再进行打包`).
-                    if !sent[le..].starts_with('再') {
-                        unlocked_positions.push((ls, le));
-                    }
+                if !is_locked(mask, &inline_locks, gs, ge, cur.len())
+                    && !sent[le..].starts_with('再')
+                {
+                    unlocked_positions.push((ls, le));
                 }
                 scan = le;
             }
@@ -1159,7 +1109,7 @@ fn apply_spoken_thinking_fillers(
                 continue;
             }
 
-            let high_density = unlocked_positions.len() >= 2 && !has_chrono_seq;
+            let unlocked_count = unlocked_positions.len();
             let mut out_sent = String::with_capacity(sent.len());
             let mut cursor = 0usize;
 
@@ -1167,44 +1117,19 @@ fn apply_spoken_thinking_fillers(
                 if ls < cursor {
                     continue;
                 }
+                let has_chrono_seq = has_directional_chrono_seq(sent, ls, le);
+                let feats =
+                    extract_ranhou_features(sent, ls, le, unlocked_count, has_chrono_seq);
+                let score = mode_a.score_ranhou(&feats);
+                if score <= 0.0 {
+                    continue;
+                }
+
                 let before = &sent[..ls];
                 let after = &sent[le..];
                 let after_trim = after.trim_start_matches(['，', ',', '、', ' ']);
-
-                let stacked_conj = [
-                    "并且", "而且", "但是", "不过", "所以", "或者", "因为", "因此", "另外", "此外",
-                    "但是", "这个并且", "这个而且",
-                ]
-                .iter()
-                .any(|c| after_trim.starts_with(c));
-
-                let after_temporal = ["之后，", "以后，", "的时候，", "的话，", "嘛，", "吧，"]
-                    .iter()
-                    .any(|p| before.ends_with(p));
-
-                let sentence_initial_opinion = before.trim().is_empty()
-                    && after.starts_with(['，', ','])
-                    && ["我觉得", "我认为", "我发现", "我需要", "我想", "这个", "并且", "而且", "来表达"]
-                        .iter()
-                        .any(|p| after_trim.starts_with(p));
-
-                let mid_clause_break = before.ends_with(['，', ','])
-                    && (high_density
-                        || after_trim.starts_with("来表达")
-                        || after_trim.starts_with("并且")
-                        || after_trim.starts_with("而且")
-                        || (after_trim.chars().next().is_some_and(|c| c.is_ascii_digit())
-                            && !has_chrono_seq));
-
-                let should_drop = stacked_conj
-                    || (after_temporal && !has_chrono_seq)
-                    || (sentence_initial_opinion && !has_chrono_seq)
-                    || (high_density && before.trim().is_empty())
-                    || mid_clause_break;
-
-                if !should_drop {
-                    continue;
-                }
+                let stacked_conj = is_stacked_conj_after_ranhou(after_trim);
+                let after_temporal = is_temporal_or_particle_before_ranhou(before);
 
                 let mut del_start = ls;
                 let mut del_end = le;
@@ -1220,15 +1145,12 @@ fn apply_spoken_thinking_fillers(
                 };
 
                 if has_comma_before && has_comma_after {
-                    // `A，然后，B` -> keep single comma if A is clause, else drop both.
                     let c_after = after.chars().next().unwrap();
                     del_end += c_after.len_utf8();
                 } else if has_comma_after {
                     let c_after = after.chars().next().unwrap();
                     del_end += c_after.len_utf8();
                 } else if has_comma_before {
-                    // For tight intra-clause breaks like `问题，然后都可以`, `都可以，然后修正`,
-                    // `用模型，然后写出`, `超过，然后1.7B`, drop the comma too unless after temporal clause.
                     let tight_join = !after_temporal
                         && !stacked_conj
                         && (["都可以", "可以", "修正", "写出", "来表达", "做到"]
@@ -1249,7 +1171,7 @@ fn apply_spoken_thinking_fillers(
                     op: EditOpKind::Delete,
                     old_text: sent[del_start..del_end].to_string(),
                     new_text: String::new(),
-                    reason: "scenario05:thinking_pause_ranhou".to_string(),
+                    reason: format!("scenario05:mode_a_ranhou(score={score:.1})"),
                 });
                 cursor = del_end;
             }
@@ -1417,9 +1339,7 @@ fn apply_spoken_thinking_fillers(
         cur = next;
     }
 
-    //    6d. `的一个` -> `的` for spoken filler nouns (`形式的一个整理`, `1.7B的一个整理模型`,
-    //        `以外的一个延伸`, `多Agent的一个协作`, `测试的一个转换的一个场景`, `它的一个说话转换`),
-    //        strictly preserving partitives (`其中一个`), superlatives (`最好的一个`), and concrete humans (`他的一个朋友`).
+    //    6d. `的一个` -> `的` scored by Mode-A direct-read Unicode linear weights (`yige_drop_w`).
     if cur.contains("的一个") {
         let inline_locks = collect_inline_locked_ranges(&cur);
         let mut next = String::with_capacity(cur.len());
@@ -1428,29 +1348,33 @@ fn apply_spoken_thinking_fillers(
             let ps = cursor + rel;
             let yige_s = ps + '的'.len_utf8();
             let yige_e = yige_s + "一个".len();
-            let before = &cur[..ps];
-            let after = &cur[yige_e..];
-            let after_has_content = after
-                .chars()
-                .next()
-                .is_some_and(|c| is_cjk_char(c) || c.is_ascii_alphanumeric())
-                && after.chars().take(2).count() >= 2;
-            let allowed_possessive = !is_possessive_pronoun_before_de(before)
-                || has_abstract_noun_after_yige(after);
-            let guarded = !after_has_content
-                || before.trim().is_empty()
-                || is_partitive_or_superlative_before_de_yige(before)
-                || is_concrete_countable_after_de_yige(after)
-                || !allowed_possessive
-                || is_locked(mask, &inline_locks, yige_s, yige_e, cur.len());
-            if !guarded && (has_abstract_noun_after_yige(after) || before.ends_with(['B', 'b']) || before.ends_with("以外") || before.ends_with("测试") || before.ends_with("转换") || before.ends_with("形式") || before.ends_with("Agent") || before.ends_with("它")) {
+            let locked = is_locked(mask, &inline_locks, yige_s, yige_e, cur.len());
+            let score = if locked {
+                -10.0
+            } else {
+                // Use local sentence slice for density feature parity with offline trainer.
+                let sent_start = cur[..ps]
+                    .rfind(is_sentence_end)
+                    .map(|i| i + cur[i..].chars().next().map(char::len_utf8).unwrap_or(1))
+                    .unwrap_or(0);
+                let sent_end = cur[yige_e..]
+                    .find(is_sentence_end)
+                    .map(|rel_e| yige_e + rel_e)
+                    .unwrap_or(cur.len());
+                let sent = &cur[sent_start..sent_end];
+                let before = &cur[sent_start..ps];
+                let after = &cur[yige_e..sent_end];
+                let feats = extract_yige_features(sent, before, after);
+                mode_a.score_yige(&feats)
+            };
+            if score > 0.0 {
                 next.push_str(&cur[cursor..yige_s]);
                 edits.push(AppliedEdit {
                     scenario_id: 5,
                     op: EditOpKind::Delete,
                     old_text: "一个".to_string(),
                     new_text: String::new(),
-                    reason: "scenario05:filler_de_yige".to_string(),
+                    reason: format!("scenario05:mode_a_de_yige(score={score:.1})"),
                 });
                 cursor = yige_e;
             } else {
@@ -1941,8 +1865,9 @@ fn apply_stutters_and_repeats(
     out
 }
 
-/// Repairs obvious mid-sentence full-stop periods inserted by ASR on brief pauses
-/// (e.g., `目前的。这个`, `一个。整理`, `我觉得。这个事情吧。应该`, `像Codex。或者像`, `像微信。微信的话`).
+/// Repairs mid-utterance ASR pause periods via the Mode-A direct-read 3-class linear scorer
+/// (`period_join_w` vs `period_comma_w` vs `KEEP = 0.0`), handling modifier splits
+/// (`目前的。这个`, `一个。整理`) and spoken clause pauses (`我觉得。这个事情吧。应该`, `像微信。微信的话`).
 fn repair_asr_pause_periods(
     text: &str,
     mask: &ProtectionMask,
@@ -1951,6 +1876,7 @@ fn repair_asr_pause_periods(
     if !text.contains('。') {
         return text.to_string();
     }
+    let mode_a = active_lexicon().disfluency_weights;
     let inline_locks = collect_inline_locked_ranges(text);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -1967,99 +1893,34 @@ fn repair_asr_pause_periods(
             continue;
         }
 
-        let clause_start = before
-            .rfind(['。', '！', '？', '!', '?', '；', ';', '，', ',', '\n'])
-            .map(|i| i + before[i..].chars().next().map(char::len_utf8).unwrap_or(1))
-            .unwrap_or(0);
-        let clause = before[clause_start..].trim();
-        let clause_len = clause.chars().count();
-        let after_trim = after.trim_start();
-
-        // Rule A: delete stray `。` splitting a modifier from its head noun (`目前的。这个`, `一个。整理`).
-        const PRENOMINAL_DE: &[&str] = &[
-            "目前的", "现在的", "之前的", "原来的", "主要的", "具体的", "相关的", "对应的",
-            "通用的", "本地的", "云端的", "纯代码的", "形式的",
-        ];
-        let after_starts_content = after_trim
-            .chars()
-            .next()
-            .is_some_and(|c| is_cjk_char(c) || c.is_ascii_alphanumeric());
-        let split_yige_head = before.ends_with("一个")
-            && !["只剩一个", "最后一个", "就这一个", "只有一个", "还有一个", "买了一个", "加一个", "打一个"]
-                .iter()
-                .any(|g| before.ends_with(g))
-            && after_starts_content
-            && !["然后", "所以", "但是", "因为", "如果", "我", "你", "他", "这", "那"]
-                .iter()
-                .any(|p| after_trim.starts_with(p));
-        let split_modifier_de = PRENOMINAL_DE.iter().any(|m| before.ends_with(m))
-            && after_starts_content
-            && !after_trim.starts_with("话");
-
-        if split_yige_head || split_modifier_de {
-            out.push_str(&text[cursor..ps]);
-            edits.push(AppliedEdit {
-                scenario_id: 5,
-                op: EditOpKind::Delete,
-                old_text: "。".to_string(),
-                new_text: String::new(),
-                reason: "scenario05:asr_pause_period_join".to_string(),
-            });
-            cursor = pe;
-            continue;
+        let feats = extract_period_features(before, after);
+        let (action, s_join, s_comma) = mode_a.classify_period(&feats);
+        match action {
+            PeriodAction::DeleteJoin => {
+                out.push_str(&text[cursor..ps]);
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Delete,
+                    old_text: "。".to_string(),
+                    new_text: String::new(),
+                    reason: format!("scenario05:mode_a_period_join(score={s_join:.1})"),
+                });
+            }
+            PeriodAction::DowngradeToComma => {
+                out.push_str(&text[cursor..ps]);
+                out.push('，');
+                edits.push(AppliedEdit {
+                    scenario_id: 5,
+                    op: EditOpKind::Replace,
+                    old_text: "。".to_string(),
+                    new_text: "，".to_string(),
+                    reason: format!("scenario05:mode_a_period_to_comma(score={s_comma:.1})"),
+                });
+            }
+            PeriodAction::Keep => {
+                out.push_str(&text[cursor..pe]);
+            }
         }
-
-        // Rule B: downgrade stray `。` -> `，` before continuation conjunctions or after short discourse openers.
-        let after_continuation = [
-            "或者", "而且", "并且", "以及", "而是", "乃至", "来表达", "来说", "来讲", "的话",
-            "说的", "指的", "讲的", "就是做到", "然后。来表达", "然后，来表达",
-        ]
-        .iter()
-        .any(|p| after_trim.starts_with(p));
-
-        const SHORT_OPENERS: &[&str] = &[
-            "我觉得", "我认为", "我发现", "我想", "比如说", "比如", "就是", "就是说", "然后",
-            "并且", "而且", "或者", "但是", "不过", "因为", "所以", "其实", "另外", "首先", "其次",
-        ];
-        let before_short_opener =
-            clause_len <= 5 && SHORT_OPENERS.iter().any(|o| clause.ends_with(o));
-
-        let before_topic_ba = clause_len <= 8
-            && clause.ends_with('吧')
-            && ["应该", "可以", "可能", "需要", "其实", "还是", "就是", "主要", "大概", "我们", "它", "我"]
-                .iter()
-                .any(|p| after_trim.starts_with(p));
-
-        let topic_echo_across_period = {
-            let bchars: Vec<char> = clause.chars().collect();
-            (2..=4).any(|k| {
-                bchars.len() >= k && {
-                    let tail: String = bchars[bchars.len() - k..].iter().collect();
-                    after_trim.starts_with(&format!("{tail}的话"))
-                        || after_trim.starts_with(&format!("{tail}呢"))
-                }
-            })
-        };
-
-        if after_continuation
-            || before_short_opener
-            || before_topic_ba
-            || topic_echo_across_period
-        {
-            out.push_str(&text[cursor..ps]);
-            out.push('，');
-            edits.push(AppliedEdit {
-                scenario_id: 5,
-                op: EditOpKind::Replace,
-                old_text: "。".to_string(),
-                new_text: "，".to_string(),
-                reason: "scenario05:asr_pause_period_to_comma".to_string(),
-            });
-            cursor = pe;
-            continue;
-        }
-
-        out.push_str(&text[cursor..pe]);
         cursor = pe;
     }
     out.push_str(&text[cursor..]);

@@ -2012,8 +2012,12 @@ fn emit_rust_u14_module(
         SHION_U14_PREFIX.len() * 2 + u14_chars * 2,
     ));
     rust.push_str(&format!(
-        "//! Mode-A ScoringWeights U14: `{}` | SHA-256: `{}`\n\n",
-        scoring_u14, sha256_hex
+        "//! Mode-A ScoringWeights U14: `{}` | Mode-A Disfluency U14 (64w=32c): `{}`\n//! SHA-256: `{}`\n\n",
+        scoring_u14,
+        spec.disfluency_weights_u14
+            .as_deref()
+            .unwrap_or(shion_type_lib::correction::mode_a_scorer::DEFAULT_DISFLUENCY_WEIGHTS_U14),
+        sha256_hex
     ));
     rust.push_str("pub const BUILTIN_LEXICON_U14: &str = concat!(\n");
     for line in wrapped_u14.lines() {
@@ -2147,10 +2151,10 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         report.u14_utf16_bytes
     );
     println!(
-        "mode-A weights: global=`{}` | homophone_ribbon={} chars (`{}...`)",
+        "mode-A weights: lexicon=`{}` | disfluency(64w=32c)=`{}` | homophone_ribbon={} chars",
         report.scoring_weights_u14,
-        report.homophone_weights_ribbon_chars,
-        report.homophone_weights_ribbon_preview
+        report.disfluency_weights_u14,
+        report.homophone_weights_ribbon_chars
     );
     if verify_roundtrip {
         println!("round-trip check: PASS (100% lossless exact spec match)");

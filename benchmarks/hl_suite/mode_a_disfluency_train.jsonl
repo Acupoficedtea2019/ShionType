@@ -1,0 +1,185 @@
+{"task":"ranhou","label":1,"sent":"我觉得你说的问题，然后都可以，然后修正。","occ":0,"note":"high-density thinking-pause ranhou before action"}
+{"task":"ranhou","label":1,"sent":"我觉得你说的问题，然后都可以，然后修正。","occ":1,"note":"high-density thinking-pause ranhou before verb"}
+{"task":"ranhou","label":1,"sent":"然后做完这些优化之后，然后我需要你再告诉我一下，然后并且需要全面的阐述一下。","occ":0,"note":"high-density sentence-initial ranhou"}
+{"task":"ranhou","label":1,"sent":"然后做完这些优化之后，然后我需要你再告诉我一下，然后并且需要全面的阐述一下。","occ":1,"note":"after temporal clause 之后，然后"}
+{"task":"ranhou","label":1,"sent":"然后做完这些优化之后，然后我需要你再告诉我一下，然后并且需要全面的阐述一下。","occ":2,"note":"stacked conjunction 然后并且"}
+{"task":"ranhou","label":1,"sent":"你是怎么样通过HL启发式学习，然后用模型，然后写出这些代码来的。","occ":0,"note":"high-density mid-clause ranhou"}
+{"task":"ranhou","label":1,"sent":"你是怎么样通过HL启发式学习，然后用模型，然后写出这些代码来的。","occ":1,"note":"high-density mid-clause ranhou before 写出"}
+{"task":"ranhou","label":1,"sent":"就是做到接近或者超过，然后1.7B的一个整理模型。","occ":0,"note":"single ranhou immediately before model digit spec"}
+{"task":"ranhou","label":1,"sent":"然后，来表达这个话题以外的延伸。","occ":0,"note":"sentence-initial ranhou before purpose 来表达"}
+{"task":"ranhou","label":1,"sent":"然后，我觉得你应该加一个功能。","occ":0,"note":"sentence-initial ranhou before opinion 我觉得"}
+{"task":"ranhou","label":1,"sent":"然后，我认为这个方案已经很清楚了。","occ":0,"note":"sentence-initial ranhou before opinion 我认为"}
+{"task":"ranhou","label":1,"sent":"然后，我发现它速度确实快了很多。","occ":0,"note":"sentence-initial ranhou before opinion 我发现"}
+{"task":"ranhou","label":1,"sent":"然后，我想先跑一遍评测看看效果。","occ":0,"note":"sentence-initial ranhou before opinion 我想"}
+{"task":"ranhou","label":1,"sent":"做完测试之后，然后把报告发到群里。","occ":0,"note":"after temporal 之后，然后"}
+{"task":"ranhou","label":1,"sent":"上线以后，然后持续观察延迟指标。","occ":0,"note":"after temporal 以后，然后"}
+{"task":"ranhou","label":1,"sent":"开会的时候，然后把需求再对齐一下。","occ":0,"note":"after temporal 的时候，然后"}
+{"task":"ranhou","label":1,"sent":"如果没问题的话，然后直接合并分支。","occ":0,"note":"after particle 的话，然后"}
+{"task":"ranhou","label":1,"sent":"因为我喜欢边说话边思考嘛，然后我会说很多口头禅。","occ":0,"note":"after modal particle 嘛，然后"}
+{"task":"ranhou","label":1,"sent":"这个事情吧，然后我们明天再讨论。","occ":0,"note":"after particle 吧，然后"}
+{"task":"ranhou","label":1,"sent":"这里优化一下，然后并且补充单元测试。","occ":0,"note":"stacked conj 然后并且"}
+{"task":"ranhou","label":1,"sent":"速度很快，然后而且内存占用极低。","occ":0,"note":"stacked conj 然后而且"}
+{"task":"ranhou","label":1,"sent":"思路很对，然后但是边界情况要注意。","occ":0,"note":"stacked conj 然后但是"}
+{"task":"ranhou","label":1,"sent":"逻辑挺清晰，然后不过实现还要验证。","occ":0,"note":"stacked conj 然后不过"}
+{"task":"ranhou","label":1,"sent":"因为时间紧张，然后所以先做核心模块。","occ":0,"note":"stacked conj 然后所以"}
+{"task":"ranhou","label":1,"sent":"可以用JSON，然后或者直接用Unicode打包。","occ":0,"note":"stacked conj 然后或者"}
+{"task":"ranhou","label":1,"sent":"先检查一下配置，然后并且记录日志，最后重启服务。","occ":0,"note":"stacked conj drops even with chrono markers"}
+{"task":"ranhou","label":1,"sent":"打一个括号，然后来表达这个话题以外的延伸。","occ":0,"note":"mid-clause ranhou before purpose 来表达"}
+{"task":"ranhou","label":1,"sent":"把参数整理好，然后，然后直接发给端侧。","occ":0,"note":"high-density ranhou 1"}
+{"task":"ranhou","label":1,"sent":"把参数整理好，然后，然后直接发给端侧。","occ":1,"note":"high-density ranhou 2"}
+{"task":"ranhou","label":1,"sent":"我们把词表抽出来，然后压成汉字，然后做个热加载。","occ":0,"note":"high-density 2x ranhou without chrono markers"}
+{"task":"ranhou","label":1,"sent":"我们把词表抽出来，然后压成汉字，然后做个热加载。","occ":1,"note":"high-density 2x ranhou without chrono markers"}
+{"task":"ranhou","label":1,"sent":"延迟大概在，然后50微秒以内完成。","occ":0,"note":"single ranhou immediately before digit spec"}
+{"task":"ranhou","label":1,"sent":"体积压到了，然后16KB左右。","occ":0,"note":"single ranhou immediately before digit spec"}
+{"task":"ranhou","label":1,"sent":"加一个括号，然后来表达补充说明。","occ":0,"note":"mid-clause ranhou before purpose 来表达"}
+{"task":"ranhou","label":1,"sent":"用权重打分，然后来表达上下文倾向。","occ":0,"note":"mid-clause ranhou before purpose 来表达"}
+{"task":"ranhou","label":1,"sent":"然后今天把架构理一遍，然后顺便把单测补全，然后直接发一版。","occ":0,"note":"high-density sentence-initial ranhou"}
+{"task":"ranhou","label":1,"sent":"然后这个词表精简之后，然后内存占用更小，然后速度也更快。","occ":0,"note":"high-density sentence-initial ranhou"}
+{"task":"ranhou","label":0,"sent":"先检查日志，然后确认配置，最后重启服务。","occ":0,"note":"NEG: chronological sequence 先...然后...最后"}
+{"task":"ranhou","label":0,"sent":"首先安装依赖，然后运行编译，最后执行测试。","occ":0,"note":"NEG: chronological 首先...然后...最后"}
+{"task":"ranhou","label":0,"sent":"第一步提取特征，然后求解岭回归，第二步量化编码。","occ":0,"note":"NEG: chronological 第一步...然后...第二步"}
+{"task":"ranhou","label":0,"sent":"先清洗数据，然后训练模型，接着评估盲测集，然后导出权重。","occ":0,"note":"NEG: multi-step chronological sequence with 先/接着"}
+{"task":"ranhou","label":0,"sent":"先清洗数据，然后训练模型，接着评估盲测集，然后导出权重。","occ":1,"note":"NEG: second ranhou in explicit chronological sequence"}
+{"task":"ranhou","label":0,"sent":"然后再进行打包。","occ":0,"note":"NEG: 然后再 must stay"}
+{"task":"ranhou","label":0,"sent":"我们先把分支合并，然后再触发云端构建。","occ":0,"note":"NEG: 然后再 must stay"}
+{"task":"ranhou","label":0,"sent":"明天上午开会，然后下午去客户现场。","occ":0,"note":"NEG: natural single chronological ranhou"}
+{"task":"ranhou","label":0,"sent":"我吃过午饭，然后去图书馆看书。","occ":0,"note":"NEG: natural single chronological ranhou"}
+{"task":"ranhou","label":0,"sent":"先把环境配好，然后跑一下基准测试。","occ":0,"note":"NEG: chronological 先...然后"}
+{"task":"ranhou","label":0,"sent":"点击保存按钮，然后等待页面刷新。","occ":0,"note":"NEG: single procedural step ranhou"}
+{"task":"ranhou","label":0,"sent":"打开设置页面，然后选择纯代码极速引擎。","occ":0,"note":"NEG: single procedural step ranhou"}
+{"task":"ranhou","label":0,"sent":"他先解释了原理，然后演示了代码效果。","occ":0,"note":"NEG: chronological 先...然后"}
+{"task":"ranhou","label":0,"sent":"把文件复制到目标目录，然后重新启动应用。","occ":0,"note":"NEG: single procedural step ranhou"}
+{"task":"ranhou","label":0,"sent":"然后呢？","occ":0,"note":"NEG: standalone question ranhou"}
+{"task":"ranhou","label":0,"sent":"然后就没有然后了。","occ":0,"note":"NEG: idiomatic ranhou 1"}
+{"task":"ranhou","label":0,"sent":"然后就没有然后了。","occ":1,"note":"NEG: idiomatic ranhou 2"}
+{"task":"ranhou","label":0,"sent":"先备份旧配置，之后，然后恢复新配置，最后检查日志。","occ":0,"note":"NEG: chrono marker 先/最后 protects temporal sequence"}
+{"task":"ranhou","label":0,"sent":"先听完汇报，然后，我觉得大家再投票表决。","occ":0,"note":"NEG: chrono marker 先 protects"}
+{"task":"ranhou","label":0,"sent":"首先把接口定下来，然后前端和后端并行开发。","occ":0,"note":"NEG: chrono marker 首先 protects"}
+{"task":"ranhou","label":0,"sent":"等编译完成，然后把安装包发给测试同学。","occ":0,"note":"NEG: natural single temporal transition"}
+{"task":"ranhou","label":0,"sent":"写完文档，然后提交代码评审。","occ":0,"note":"NEG: natural single action transition"}
+{"task":"ranhou","label":0,"sent":"首先确认版本号，然后核对校验和，最后上线。","occ":0,"note":"NEG: chrono sequence"}
+{"task":"ranhou","label":0,"sent":"重启服务以后，然后检查一下端口状态，最后记录结果。","occ":0,"note":"NEG: chrono 最后 protects"}
+{"task":"ranhou","label":0,"sent":"明天上午开会，然后我想顺便演示一下新版本。","occ":0,"note":"NEG: single mid-clause ranhou before opinion"}
+{"task":"ranhou","label":0,"sent":"吃完晚饭，然后我觉得我们去散散步。","occ":0,"note":"NEG: single mid-clause ranhou before opinion"}
+
+{"task":"yige","label":1,"sent":"这个纯代码形式的一个整理速度很快。","occ":0,"note":"POS: 形式的一个整理"}
+{"task":"yige","label":1,"sent":"目前大概改写的一个范围是在哪里。","occ":0,"note":"POS: 改写的一个范围"}
+{"task":"yige","label":1,"sent":"目前都支持了多Agent的一个协作。","occ":0,"note":"POS: 多Agent的一个协作"}
+{"task":"yige","label":1,"sent":"来表达这个话题以外的一个延伸。","occ":0,"note":"POS: 以外的一个延伸"}
+{"task":"yige","label":1,"sent":"上面这些是我测试的一个转换的一个场景。","occ":0,"note":"POS: 测试的一个转换"}
+{"task":"yige","label":1,"sent":"上面这些是我测试的一个转换的一个场景。","occ":1,"note":"POS: 转换的一个场景"}
+{"task":"yige","label":1,"sent":"做到接近或者超过1.7B的一个整理模型。","occ":0,"note":"POS: 1.7B的一个整理模型"}
+{"task":"yige","label":1,"sent":"做到接近2B到4B的一个整理模型的效果。","occ":0,"note":"POS: 4B的一个整理模型"}
+{"task":"yige","label":1,"sent":"微信会有它的一个说话转换功能。","occ":0,"note":"POS: 它的一个说话转换"}
+{"task":"yige","label":1,"sent":"它会有它的一个功能就是自动加括号。","occ":0,"note":"POS: 它的一个功能"}
+{"task":"yige","label":1,"sent":"体现出本地的一个优势。","occ":0,"note":"POS: 本地的一个优势"}
+{"task":"yige","label":1,"sent":"看看它的一个纠正的一个效果。","occ":0,"note":"POS: 它的一个纠正"}
+{"task":"yige","label":1,"sent":"看看它的一个纠正的一个效果。","occ":1,"note":"POS: 纠正的一个效果"}
+{"task":"yige","label":1,"sent":"这个纠偏引擎目前的一个大小是多少。","occ":0,"note":"POS: 目前的一个大小 -> abstract? wait 大小 not in ABSTRACT_HEADS, before 目前 is domain modifier!"}
+{"task":"yige","label":1,"sent":"这是一个本地的一个架构设计方案。","occ":0,"note":"POS: 本地的一个架构"}
+{"task":"yige","label":1,"sent":"市面上通用的AI Agent的一个产品。","occ":0,"note":"POS: Agent的一个产品"}
+{"task":"yige","label":1,"sent":"这是我们离线训练的一个策略优化过程。","occ":0,"note":"POS: 训练的一个策略"}
+{"task":"yige","label":1,"sent":"看下这个模块的一个接口定义。","occ":0,"note":"POS: 模块的一个接口"}
+{"task":"yige","label":1,"sent":"它实现了一个端云协同的一个机制。","occ":0,"note":"POS: 协同的一个机制"}
+{"task":"yige","label":1,"sent":"这是云端大模型的一个输出逻辑。","occ":0,"note":"POS: 大模型的一个输出"}
+{"task":"yige","label":1,"sent":"这个参数表的一个压缩方式很简洁。","occ":0,"note":"POS: 参数表的一个压缩方式 -> wait 压缩 not in head? let's add 压缩/大小 or check"}
+{"task":"yige","label":1,"sent":"我的一个建议是先跑通闭环。","occ":0,"note":"POS: possessive + abstract 建议"}
+{"task":"yige","label":1,"sent":"我的一个想法是用Unicode存权重。","occ":0,"note":"POS: possessive + abstract 想法"}
+{"task":"yige","label":1,"sent":"他的一个方案已经通过了压测。","occ":0,"note":"POS: possessive + abstract 方案"}
+{"task":"yige","label":0,"sent":"这是其中的一个关键环节。","occ":0,"note":"NEG: partitive 其中的一个"}
+{"task":"yige","label":0,"sent":"这是目前最好的一个版本。","occ":0,"note":"NEG: superlative 最好的一个"}
+{"task":"yige","label":0,"sent":"这是最大的一个瓶颈。","occ":0,"note":"NEG: superlative 最大的一个"}
+{"task":"yige","label":0,"sent":"这是唯一的一个离线入口。","occ":0,"note":"NEG: partitive 唯一的一个"}
+{"task":"yige","label":0,"sent":"这是最后的一个测试案例。","occ":0,"note":"NEG: partitive 最后的一个"}
+{"task":"yige","label":0,"sent":"这是最重要的一个指标。","occ":0,"note":"NEG: superlative 最重要的一个"}
+{"task":"yige","label":0,"sent":"他是我认识的一个朋友。","occ":0,"note":"NEG: concrete human 朋友"}
+{"task":"yige","label":0,"sent":"这是我的一个同事介绍的工具。","occ":0,"note":"NEG: possessive + concrete 同事"}
+{"task":"yige","label":0,"sent":"我买的一个手机昨天到了。","occ":0,"note":"NEG: verb 买 + concrete 手机"}
+{"task":"yige","label":0,"sent":"他讲的一个故事很有意思。","occ":0,"note":"NEG: concrete 故事"}
+{"task":"yige","label":0,"sent":"这是一个很好的一个例子。","occ":0,"note":"NEG: concrete 例子"}
+{"task":"yige","label":0,"sent":"这是剩下的一个包裹。","occ":0,"note":"NEG: partitive 剩下的一个"}
+{"task":"yige","label":0,"sent":"这是另外的一个房间。","occ":0,"note":"NEG: partitive 另外的一个 + 房间"}
+{"task":"yige","label":0,"sent":"这是第一的一个步骤。","occ":0,"note":"NEG: ordinal 第一的一个"}
+{"task":"yige","label":0,"sent":"这是仅存的一个备份。","occ":0,"note":"NEG: partitive 仅存的一个"}
+{"task":"yige","label":0,"sent":"这是你留的一个苹果。","occ":0,"note":"NEG: verb 留 + concrete 苹果"}
+{"task":"yige","label":0,"sent":"这是我挑的一个杯子。","occ":0,"note":"NEG: verb 挑 + concrete 杯子"}
+{"task":"yige","label":0,"sent":"这是一个难得的一个机会。","occ":0,"note":"NEG: concrete 机会"}
+{"task":"yige","label":0,"sent":"他说的一个字都没漏。","occ":0,"note":"NEG: 1-char noun + particle 字"}
+{"task":"yige","label":0,"sent":"这是我今天见的一个客户。","occ":0,"note":"NEG: concrete 客户"}
+{"task":"yige","label":0,"sent":"这是团队里最年轻的一个工程师。","occ":0,"note":"NEG: concrete 工程师"}
+{"task":"yige","label":0,"sent":"这是我最喜欢的一个城市。","occ":0,"note":"NEG: concrete 城市"}
+{"task":"yige","label":0,"sent":"这是我的一个秘密。","occ":0,"note":"NEG: possessive + concrete 秘密"}
+{"task":"yige","label":0,"sent":"这是其中的一个产品。","occ":0,"note":"NEG: partitive overrides abstract 产品"}
+{"task":"yige","label":0,"sent":"这是最好的一个模型。","occ":0,"note":"NEG: superlative overrides abstract 模型"}
+{"task":"yige","label":0,"sent":"这是唯一的一个方案。","occ":0,"note":"NEG: partitive overrides abstract 方案"}
+{"task":"yige","label":0,"sent":"这是我的一个耳机。","occ":0,"note":"NEG: possessive + non-abstract 耳机"}
+{"task":"yige","label":0,"sent":"这是他的一个电脑。","occ":0,"note":"NEG: possessive + non-abstract 电脑"}
+{"task":"yige","label":0,"sent":"这是我借的一个箱子。","occ":0,"note":"NEG: verb 借 + concrete 箱子"}
+{"task":"yige","label":0,"sent":"这是她买的一个包。","occ":0,"note":"NEG: verb 买 + concrete 包"}
+
+{"task":"period","label":2,"sent":"目前速度看起来还是可以的。首先第一点，然后目前的。这个纯代码形式的一个。整理范围在哪里。","occ":1,"note":"JOIN: 目前的。这个"}
+{"task":"period","label":2,"sent":"目前速度看起来还是可以的。首先第一点，然后目前的。这个纯代码形式的一个。整理范围在哪里。","occ":2,"note":"JOIN: 一个。整理"}
+{"task":"period","label":2,"sent":"现在的。识别准确率比之前高多了。","occ":0,"note":"JOIN: 现在的。识别"}
+{"task":"period","label":2,"sent":"之前的。本地方案内存占用有点大。","occ":0,"note":"JOIN: 之前的。本地"}
+{"task":"period","label":2,"sent":"原来的。规则表太长了不好维护。","occ":0,"note":"JOIN: 原来的。规则"}
+{"task":"period","label":2,"sent":"主要的。难点在于误伤率要归零。","occ":0,"note":"JOIN: 主要的。难点"}
+{"task":"period","label":2,"sent":"具体的。实现细节我们待会再看。","occ":0,"note":"JOIN: 具体的。实现"}
+{"task":"period","label":2,"sent":"相关的。单元测试已经全部跑通了。","occ":0,"note":"JOIN: 相关的。单元"}
+{"task":"period","label":2,"sent":"通用的。AI Agent产品都支持多代理。","occ":0,"note":"JOIN: 通用的。AI"}
+{"task":"period","label":2,"sent":"本地的。纯代码引擎延迟不到一毫秒。","occ":0,"note":"JOIN: 本地的。纯代码"}
+{"task":"period","label":2,"sent":"云端的。大模型负责慢循环演化策略。","occ":0,"note":"JOIN: 云端的。大模型"}
+{"task":"period","label":2,"sent":"纯代码的。版本体积只有几十KB。","occ":0,"note":"JOIN: 纯代码的。版本"}
+{"task":"period","label":2,"sent":"这是一个。轻量级的语音纠偏引擎。","occ":0,"note":"JOIN: 一个。轻量级"}
+{"task":"period","label":2,"sent":"我们做了一个。Unicode权重编码方案。","occ":0,"note":"JOIN: 一个。Unicode"}
+{"task":"period","label":2,"sent":"它提供了一个。热加载的策略接口。","occ":0,"note":"JOIN: 一个。热加载"}
+{"task":"period","label":2,"sent":"这是对应的。离线岭回归训练脚本。","occ":0,"note":"JOIN: 对应的。离线"}
+{"task":"period","label":1,"sent":"我觉得。这个事情吧。应该说在元旦节来讨论。","occ":0,"note":"COMMA: short opener 我觉得。"}
+{"task":"period","label":1,"sent":"我觉得。这个事情吧。应该说在元旦节来讨论。","occ":1,"note":"COMMA: topic 吧。+ modal 应该"}
+{"task":"period","label":1,"sent":"像Claude Code，或者说像CodeX。或者像Chemical。","occ":0,"note":"COMMA: before continuation 或者"}
+{"task":"period","label":1,"sent":"我上面那句Chemical。说的其实是Kimi Code。","occ":0,"note":"COMMA: before continuation 说的"}
+{"task":"period","label":1,"sent":"像微信。微信的话它会自动打括号。","occ":0,"note":"COMMA: topic echo 微信。微信的话"}
+{"task":"period","label":1,"sent":"它会自动给我打一个括号。然后。来表达这个话题以外的延伸。","occ":0,"note":"COMMA: before continuation 然后。来表达"}
+{"task":"period","label":1,"sent":"它会自动给我打一个括号，然后。来表达这个话题以外的延伸。","occ":0,"note":"COMMA: short opener 然后。+ continuation 来表达"}
+{"task":"period","label":1,"sent":"我认为。这个方向非常值得推进。","occ":0,"note":"COMMA: short opener 我认为。"}
+{"task":"period","label":1,"sent":"我发现。它在离线模式下跑得特别稳。","occ":0,"note":"COMMA: short opener 我发现。"}
+{"task":"period","label":1,"sent":"我想。先用小数据集验证一下效果。","occ":0,"note":"COMMA: short opener 我想。"}
+{"task":"period","label":1,"sent":"比如说。把权重直接编成常用汉字。","occ":0,"note":"COMMA: short opener 比如说。"}
+{"task":"period","label":1,"sent":"就是说。端侧只留固定骨架和查表。","occ":0,"note":"COMMA: short opener 就是说。"}
+{"task":"period","label":1,"sent":"这个模型体积很小。而且延迟都在微秒级。","occ":0,"note":"COMMA: before continuation 而且"}
+{"task":"period","label":1,"sent":"我们已经跑通了单测。并且通过了盲测门禁。","occ":0,"note":"COMMA: before continuation 并且"}
+{"task":"period","label":1,"sent":"这不仅提升了速度。以及降低了内存占用。","occ":0,"note":"COMMA: before continuation 以及"}
+{"task":"period","label":1,"sent":"这方案吧。主要胜在零依赖和跨端一致。","occ":0,"note":"COMMA: topic 吧。+ 主要"}
+{"task":"period","label":1,"sent":"本地推理吧。可以完全不依赖显卡。","occ":0,"note":"COMMA: topic 吧。+ 可以"}
+{"task":"period","label":1,"sent":"说到本地引擎。本地引擎的话延迟只有几十微秒。","occ":0,"note":"COMMA: topic echo 本地引擎。本地引擎的话"}
+{"task":"period","label":1,"sent":"至于慢循环。慢循环呢由云端强模型定期运行。","occ":0,"note":"COMMA: topic echo 慢循环。慢循环呢"}
+{"task":"period","label":1,"sent":"这里提到的权重。指的是量化后的七比特系数。","occ":0,"note":"COMMA: before continuation 指的"}
+{"task":"period","label":1,"sent":"按目前进度。来说下周就能发布内测版。","occ":0,"note":"COMMA: before continuation 来说"}
+{"task":"period","label":0,"sent":"目前速度看起来还是可以的。首先第一点，这个范围在哪里。","occ":0,"note":"KEEP: complete sentence ending in 的。+ 首先"}
+{"task":"period","label":0,"sent":"今天的工作已经全部完成了。明天我们再继续推进下一阶段。","occ":0,"note":"KEEP: complete sentence ending in 了。"}
+{"task":"period","label":0,"sent":"库存只剩一个。明天早上需要立刻补货。","occ":0,"note":"KEEP: terminal 只剩一个。"}
+{"task":"period","label":0,"sent":"这是最后一个。大家看完就准备散会。","occ":0,"note":"KEEP: terminal 最后一个。"}
+{"task":"period","label":0,"sent":"桌子上就这一个。其他的都已经打包发走了。","occ":0,"note":"KEEP: terminal 就这一个。"}
+{"task":"period","label":0,"sent":"我刚刚买了一个。用起来感觉还挺顺手的。","occ":0,"note":"KEEP: terminal 买了一个。"}
+{"task":"period","label":0,"sent":"明天上午九点召开部门会议，主要讨论新人产能爬坡的问题。哦对了，九点改成十点。","occ":0,"note":"KEEP: long complete sentence"}
+{"task":"period","label":0,"sent":"帮我做一个 HTML 工具，支持 Excel 导入和数据筛选。刚刚说的工具改成桌面端。","occ":0,"note":"KEEP: long complete sentence"}
+{"task":"period","label":0,"sent":"这个版本可以直接上线。等一下，先不要上线，还需要测试。","occ":0,"note":"KEEP: complete sentence before 等一下"}
+{"task":"period","label":0,"sent":"帮我生成一份 Excel 表格。算了，这个要求取消。","occ":0,"note":"KEEP: complete sentence before 算了"}
+{"task":"period","label":0,"sent":"清单包括导出、打印、分享。分享不要了，其他保留。","occ":0,"note":"KEEP: complete sentence before 分享不要了"}
+{"task":"period","label":0,"sent":"下午两点开始压测，需要记录 CPU 和内存占用。刚才说的两点换成三点。","occ":0,"note":"KEEP: long complete sentence"}
+{"task":"period","label":0,"sent":"今天天气不错。我们去公园散步吧。","occ":0,"note":"KEEP: normal two sentences"}
+{"task":"period","label":0,"sent":"方案已经确定了。大家按照排期各自推进。","occ":0,"note":"KEEP: complete sentence ending in 了。"}
+{"task":"period","label":0,"sent":"你听明白了吗。明白的话我们就直接开始。","occ":0,"note":"KEEP: sentence ending in 吗。"}
+{"task":"period","label":0,"sent":"这确实是个好办法。不过实施成本需要再评估一下。","occ":0,"note":"KEEP: complete sentence before 不过"}
+{"task":"period","label":0,"sent":"第一阶段已经验收通过。但是第二阶段还需要补充压测。","occ":0,"note":"KEEP: complete sentence before 但是"}
+{"task":"period","label":0,"sent":"性能指标全部达标了。另外文档也要同步更新。","occ":0,"note":"KEEP: complete sentence before 另外"}
+{"task":"period","label":0,"sent":"先这样定下来吧。明天上午十点准时评审。","occ":0,"note":"KEEP: 吧。NOT followed by modal predicate"}
+{"task":"period","label":0,"sent":"今天先休息吧。大家辛苦一天了。","occ":0,"note":"KEEP: 吧。followed by 大家 (not modal pred)"}
+{"task":"period","label":0,"sent":"这里已经加了一个。然后我再去检查一下日志。","occ":0,"note":"KEEP: 加了一个。+ 然后"}
+{"task":"period","label":0,"sent":"你看看目前的。话虽然不多但句句在理。","occ":0,"note":"KEEP: 目前的。话 guarded"}
+{"task":"period","label":0,"sent":"我觉得现在的。话不能说得太绝对。","occ":0,"note":"KEEP: 现在的。话 guarded"}
+{"task":"period","label":0,"sent":"现在的时间是。星期二。","occ":0,"note":"KEEP: short non-opener non-prenominal clause"}
+{"task":"period","label":0,"sent":"这个功能非常好用。我每天都在用它写文档。","occ":0,"note":"KEEP: normal complete sentence"}
+{"task":"period","label":0,"sent":"刚才那段录音转写得很准确。几乎没有错别字。","occ":0,"note":"KEEP: normal complete sentence"}
+{"task":"period","label":0,"sent":"这个参数表体积特别小。放进单文件毫无压力。","occ":0,"note":"KEEP: normal complete sentence"}
+{"task":"period","label":0,"sent":"整个流程耗时不到一毫秒。用户完全感知不到卡顿。","occ":0,"note":"KEEP: normal complete sentence"}
+{"task":"period","label":0,"sent":"本地模型作为过渡已经完成使命了。接下来全力迭代纯代码引擎。","occ":0,"note":"KEEP: complete sentence ending in 了。"}

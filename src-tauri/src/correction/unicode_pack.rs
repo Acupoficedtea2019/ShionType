@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::correction::builtin_lexicon_u14::BUILTIN_LEXICON_U14;
+use crate::correction::mode_a_scorer::ModeADisfluencyWeights;
 
 /// Safe BMP CJK Unified Ideographs block (`U+4E00..=U+8DFF`, 16,384 printable characters).
 /// Each character encodes exactly 14 bits with zero escape/surrogate/whitespace issues.
@@ -20,7 +21,7 @@ pub const UNICODE_RADIX: u32 = 16_384; // 2^14
 pub const SHION_U14_PREFIX: &str = "SHION1:";
 
 const ENVELOPE_MAGIC: [u8; 4] = *b"SHU1";
-const FORMAT_VERSION: u8 = 1;
+const FORMAT_VERSION: u8 = 2;
 const FLAG_DEFLATE: u8 = 0x01;
 const FLAG_HMAC_SHA256: u8 = 0x02;
 const MAX_U14_CHARS: usize = 200_000;
@@ -265,6 +266,10 @@ pub struct HlLexiconPackSpec {
     pub created_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scoring_weights: Option<ScoringWeights>,
+    /// Optional 32-character Mode-A direct-read CJK weight string for spoken disfluency
+    /// (`ranhou_drop`, `yige_drop`, `period_join`, `period_comma`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disfluency_weights_u14: Option<String>,
     #[serde(default)]
     pub homophone_rules: Vec<HomophoneRuleSpec>,
     #[serde(default)]
@@ -327,6 +332,8 @@ pub struct PackInspectReport {
     pub signed: bool,
     pub scoring_weights_u14: String,
     pub has_custom_scoring_weights: bool,
+    pub disfluency_weights_u14: String,
+    pub has_custom_disfluency_weights: bool,
     pub homophone_rule_count: usize,
     pub translit_rule_count: usize,
     pub spaced_acronym_count: usize,
@@ -469,6 +476,14 @@ fn serialize_spec_binary(spec: &HlLexiconPackSpec) -> Result<(Vec<u8>, usize), S
         Some(sw) => (1u8, pool.intern(&sw.to_unicode_u14())?),
         None => (0u8, pool.intern("")?),
     };
+    let (has_disfluency, disfluency_idx) = match &spec.disfluency_weights_u14 {
+        Some(dw_str) => {
+            // Validate strictly before packing so corrupt Mode-A weight strings can never enter a pack.
+            let canonical = ModeADisfluencyWeights::from_unicode_u14(dw_str)?.to_unicode_u14();
+            (1u8, pool.intern(&canonical)?)
+        }
+        None => (0u8, pool.intern("")?),
+    };
 
     let mut body = Vec::with_capacity(8192);
 
@@ -554,12 +569,14 @@ fn serialize_spec_binary(spec: &HlLexiconPackSpec) -> Result<(Vec<u8>, usize), S
 
     // Assemble final binary: header + string pool + body
     let unique_strings = pool.strings.len();
-    let mut raw = Vec::with_capacity(body.len() + unique_strings * 10 + 32);
+    let mut raw = Vec::with_capacity(body.len() + unique_strings * 10 + 36);
     push_u16(&mut raw, spec.pack_version);
     push_u64(&mut raw, spec.created_at_unix);
     push_u16(&mut raw, pack_id_idx);
     raw.push(has_scoring);
     push_u16(&mut raw, scoring_idx);
+    raw.push(has_disfluency);
+    push_u16(&mut raw, disfluency_idx);
     push_u32(&mut raw, unique_strings as u32);
     for s in &pool.strings {
         let bytes = s.as_bytes();
@@ -654,13 +671,21 @@ fn pool_get(pool: &[String], idx: u16) -> Result<String, String> {
         .ok_or_else(|| format!("string pool index {idx} out of bounds"))
 }
 
-fn deserialize_spec_binary(raw: &[u8]) -> Result<(HlLexiconPackSpec, usize), String> {
+fn deserialize_spec_binary(
+    raw: &[u8],
+    format_version: u8,
+) -> Result<(HlLexiconPackSpec, usize), String> {
     let mut r = BinReader::new(raw);
     let pack_version = r.read_u16()?;
     let created_at_unix = r.read_u64()?;
     let pack_id_idx = r.read_u16()?;
     let has_scoring = r.read_u8()?;
     let scoring_idx = r.read_u16()?;
+    let (has_disfluency, disfluency_idx) = if format_version >= 2 {
+        (r.read_u8()?, r.read_u16()?)
+    } else {
+        (0u8, 0u16)
+    };
 
     let pool_count = r.read_u32()? as usize;
     if pool_count > 65_535 {
@@ -676,6 +701,14 @@ fn deserialize_spec_binary(raw: &[u8]) -> Result<(HlLexiconPackSpec, usize), Str
     let scoring_weights = if has_scoring != 0 {
         let sw_str = pool_get(&pool, scoring_idx)?;
         Some(ScoringWeights::from_unicode_u14(&sw_str)?)
+    } else {
+        None
+    };
+    let disfluency_weights_u14 = if has_disfluency != 0 {
+        let dw_str = pool_get(&pool, disfluency_idx)?;
+        // Validate strictly on decode.
+        let canonical = ModeADisfluencyWeights::from_unicode_u14(&dw_str)?.to_unicode_u14();
+        Some(canonical)
     } else {
         None
     };
@@ -759,6 +792,7 @@ fn deserialize_spec_binary(raw: &[u8]) -> Result<(HlLexiconPackSpec, usize), Str
             pack_id,
             created_at_unix,
             scoring_weights,
+            disfluency_weights_u14,
             homophone_rules,
             translit_rules,
             spaced_acronyms,
@@ -857,7 +891,7 @@ pub fn decode_pack_u14_verified(
         return Err("invalid SHION-U14 magic bytes".to_string());
     }
     let version = envelope[4];
-    if version != FORMAT_VERSION {
+    if version != 1 && version != FORMAT_VERSION {
         return Err(format!("unsupported SHION-U14 format version {version}"));
     }
     let flags = envelope[5];
@@ -918,7 +952,7 @@ pub fn decode_pack_u14_verified(
         return Err("SHION-U14 SHA-256 checksum verification failed (pack corrupted or tampered)".to_string());
     }
 
-    let (spec, unique_strings) = deserialize_spec_binary(&raw)?;
+    let (spec, unique_strings) = deserialize_spec_binary(&raw, version)?;
     let u14_utf8_bytes = SHION_U14_PREFIX.len() + u14_chars * 3;
     Ok(DecodedPack {
         spec,
@@ -953,6 +987,12 @@ pub fn wrap_u14_lines(u14_text: &str, width: usize) -> String {
 pub fn inspect_pack_u14(u14_text: &str) -> Result<PackInspectReport, String> {
     let decoded = decode_pack_u14(u14_text)?;
     let sw = decoded.spec.scoring_weights.unwrap_or_default();
+    let dw = decoded
+        .spec
+        .disfluency_weights_u14
+        .as_deref()
+        .and_then(|s| ModeADisfluencyWeights::from_unicode_u14(s).ok())
+        .unwrap_or_default();
     let ribbon = decoded.spec.homophone_weights_ribbon();
     let ribbon_chars = ribbon.chars().count();
     let preview: String = ribbon.chars().take(32).collect();
@@ -964,6 +1004,8 @@ pub fn inspect_pack_u14(u14_text: &str) -> Result<PackInspectReport, String> {
         signed: decoded.signed,
         scoring_weights_u14: sw.to_unicode_u14(),
         has_custom_scoring_weights: decoded.spec.scoring_weights.is_some(),
+        disfluency_weights_u14: dw.to_unicode_u14(),
+        has_custom_disfluency_weights: decoded.spec.disfluency_weights_u14.is_some(),
         homophone_rule_count: decoded.spec.homophone_rules.len(),
         translit_rule_count: decoded.spec.translit_rules.len(),
         spaced_acronym_count: decoded.spec.spaced_acronyms.len(),
@@ -986,7 +1028,7 @@ pub fn inspect_pack_u14(u14_text: &str) -> Result<PackInspectReport, String> {
 /// Merges a personal/overlay pack on top of a base pack.
 /// - `disabled: true` removes matching rules (by `(wrong, right)` or all rules matching `wrong` when `right` is empty; same for `(alias, canonical)` case-insensitively).
 /// - Active overlay rules replace matching base rules in-place or append if new.
-/// - `scoring_weights` in `overlay` overrides base weights when present.
+/// - `scoring_weights` and `disfluency_weights_u14` in `overlay` override base weights when present.
 pub fn merge_packs(base: &HlLexiconPackSpec, overlay: &HlLexiconPackSpec) -> HlLexiconPackSpec {
     let mut homophone_rules = base.homophone_rules.clone();
     for rule in &overlay.homophone_rules {
@@ -1056,6 +1098,10 @@ pub fn merge_packs(base: &HlLexiconPackSpec, overlay: &HlLexiconPackSpec) -> HlL
         pack_id: base.pack_id.clone(),
         created_at_unix: base.created_at_unix.max(overlay.created_at_unix),
         scoring_weights: overlay.scoring_weights.or(base.scoring_weights),
+        disfluency_weights_u14: overlay
+            .disfluency_weights_u14
+            .clone()
+            .or_else(|| base.disfluency_weights_u14.clone()),
         homophone_rules,
         translit_rules,
         spaced_acronyms,
@@ -1118,12 +1164,14 @@ pub struct HlPackRuntimeStatus {
     pub builtin_u14_utf8_bytes: usize,
     pub active_sha256_hex: String,
     pub scoring_weights_u14: String,
+    pub disfluency_weights_u14: String,
     pub last_warning: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedLexiconPack {
     pub scoring: ScoringWeights,
+    pub disfluency_weights: ModeADisfluencyWeights,
     pub homophone_rules: Vec<RuntimeHomophoneRule>,
     pub translit_rules: Vec<RuntimeTranslitRule>,
     pub spaced_acronyms: HashSet<String>,
@@ -1145,6 +1193,11 @@ impl LoadedLexiconPack {
             None => base.clone(),
         };
         let scoring = merged.scoring_weights.unwrap_or_default();
+        let disfluency_weights = merged
+            .disfluency_weights_u14
+            .as_deref()
+            .and_then(|s| ModeADisfluencyWeights::from_unicode_u14(s).ok())
+            .unwrap_or_default();
 
         let homophone_rules = merged
             .homophone_rules
@@ -1232,11 +1285,13 @@ impl LoadedLexiconPack {
             builtin_u14_utf8_bytes: SHION_U14_PREFIX.len() + builtin_u14_chars * 3,
             active_sha256_hex,
             scoring_weights_u14: scoring.to_unicode_u14(),
+            disfluency_weights_u14: disfluency_weights.to_unicode_u14(),
             last_warning,
         };
 
         Self {
             scoring,
+            disfluency_weights,
             homophone_rules,
             translit_rules,
             spaced_acronyms,
@@ -1493,6 +1548,9 @@ mod tests {
             pack_id: "test-pack".to_string(),
             created_at_unix: 1_767_014_400,
             scoring_weights: Some(ScoringWeights::default()),
+            disfluency_weights_u14: Some(
+                crate::correction::mode_a_scorer::DEFAULT_DISFLUENCY_WEIGHTS_U14.to_string(),
+            ),
             homophone_rules: vec![HomophoneRuleSpec {
                 wrong: "旧片".to_string(),
                 right: "纠偏".to_string(),
@@ -1579,11 +1637,14 @@ mod tests {
 
     #[test]
     fn personal_u14_tombstone_and_scoring_override_affect_live_engine_isolated() {
+        let mut conservative_dw = ModeADisfluencyWeights::default();
+        conservative_dw.ranhou_drop_w[0] = -5.0; // ultra-conservative: keep `然后` even after `之后，`
         let overlay = HlLexiconPackSpec {
             pack_version: 2,
             pack_id: "isolated-tombstone-test".to_string(),
             created_at_unix: 1_767_014_500,
             scoring_weights: None,
+            disfluency_weights_u14: Some(conservative_dw.to_unicode_u14()),
             homophone_rules: vec![
                 HomophoneRuleSpec {
                     wrong: "旧片".to_string(),
@@ -1623,7 +1684,7 @@ mod tests {
             jinbu_verbs: vec![],
         };
 
-        // Baseline: built-in leaves `旧片引擎` alone and repairs `人员排版`.
+        // Baseline: built-in leaves `旧片引擎` alone, repairs `人员排版`, and cleans `之后，然后`.
         let before = CorrectionEngine::run(&CorrectionInput::for_dictation(
             "告诉下我这个旧片引擎目前的大小是多少？",
             true,
@@ -1632,6 +1693,15 @@ mod tests {
             None,
         ));
         assert!(before.text.contains("旧片引擎"), "got {}", before.text);
+
+        let before_ranhou = CorrectionEngine::run(&CorrectionInput::for_dictation(
+            "做完测试之后，然后把报告发到群里。",
+            true,
+            None,
+            &[],
+            None,
+        ));
+        assert!(!before_ranhou.text.contains("然后"), "got {}", before_ranhou.text);
 
         with_thread_local_overlay(&overlay, || {
             let after = CorrectionEngine::run(&CorrectionInput::for_dictation(
@@ -1642,6 +1712,20 @@ mod tests {
                 None,
             ));
             assert!(after.text.contains("纠偏引擎"), "got {}", after.text);
+
+            // Mode-A conservative weight override keeps `之后，然后` live with zero restart!
+            let after_ranhou = CorrectionEngine::run(&CorrectionInput::for_dictation(
+                "做完测试之后，然后把报告发到群里。",
+                true,
+                None,
+                &[],
+                None,
+            ));
+            assert!(
+                after_ranhou.text.contains("然后"),
+                "Mode-A hot-reloaded bias shift should preserve 然后: {}",
+                after_ranhou.text
+            );
 
             // Negative guard still protects `看旧片电影`.
             let neg = CorrectionEngine::run(&CorrectionInput::for_dictation(
@@ -1684,6 +1768,7 @@ mod tests {
             pack_id: "user-personal-disk".to_string(),
             created_at_unix: 1_767_014_600,
             scoring_weights: None,
+            disfluency_weights_u14: None,
             homophone_rules: vec![HomophoneRuleSpec {
                 wrong: "旧片".to_string(),
                 right: "纠偏".to_string(),

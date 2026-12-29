@@ -1,5 +1,6 @@
 mod builtin_lexicon_u14;
 pub mod disfluency;
+pub mod mode_a_scorer;
 pub mod normalize_format;
 pub mod phonetic_lexicon;
 pub mod protection;
