@@ -97,7 +97,7 @@ struct CueHit {
 }
 
 // All 22 Stage-3 self-repair wordlists (`repair.*`) and the Mode-A `budui_eval` linear head
-// live in the unified SHION-U14 Unicode brain (`shion_brain_u14.rs`) via `active_brain()`.
+// live in `assets/shion_brain.json` (compiled into `OUT_DIR/shion_brain.bin`) via `active_brain()`.
 
 fn is_clause_sep(ch: char) -> bool {
     matches!(ch, '，' | ',' | '。' | '！' | '!' | '？' | '?' | '；' | ';' | '\n')

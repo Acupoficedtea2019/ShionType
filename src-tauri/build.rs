@@ -1,5 +1,37 @@
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[allow(dead_code)]
+#[path = "src/correction/brain_codec.rs"]
+mod brain_codec;
+
+fn build_embedded_shion_brain_bin() {
+    let json_rel = "assets/shion_brain.json";
+    println!("cargo:rerun-if-changed={json_rel}");
+    println!("cargo:rerun-if-changed=src/correction/brain_codec.rs");
+
+    let json_text = std::fs::read_to_string(json_rel)
+        .unwrap_or_else(|e| panic!("failed to read {json_rel}: {e}"));
+    let spec: brain_codec::ShionBrainSpec = serde_json::from_str(&json_text)
+        .unwrap_or_else(|e| panic!("failed to parse {json_rel}: {e}"));
+    let canonical = spec
+        .canonicalized()
+        .unwrap_or_else(|e| panic!("invalid weights in {json_rel}: {e}"));
+    let bin = brain_codec::encode_pack_bin(&canonical)
+        .unwrap_or_else(|e| panic!("failed to pack {json_rel} into SHU1 binary: {e}"));
+    let decoded = brain_codec::decode_pack_bin(&bin)
+        .unwrap_or_else(|e| panic!("round-trip decode failed for compiled shion_brain.bin: {e}"));
+    assert_eq!(
+        decoded.spec, canonical,
+        "round-trip spec mismatch when compiling {json_rel} -> shion_brain.bin"
+    );
+
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set by Cargo");
+    let out_path = Path::new(&out_dir).join("shion_brain.bin");
+    std::fs::write(&out_path, &bin)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
+}
 
 fn format_utc_timestamp(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
@@ -80,6 +112,8 @@ const WINDOWS_APP_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-com
 </assembly>"#;
 
 fn main() {
+    build_embedded_shion_brain_bin();
+
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
     println!("cargo:rerun-if-env-changed=SHION_GIT_SHA");
     println!("cargo:rerun-if-env-changed=SHION_BUILD_TIME");

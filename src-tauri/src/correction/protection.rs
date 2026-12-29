@@ -36,8 +36,8 @@ pub struct DirectionPair {
     pub to_num: String,
 }
 
-// All 7 Stage-1/Stage-6 protection wordlists (`protection.*`) are stored in the unified
-// SHION-U14 Unicode brain (`shion_brain_u14.rs`) and accessed via `active_brain().protection`.
+// All 7 Stage-1/Stage-6 protection wordlists (`protection.*`) live in `assets/shion_brain.json`
+// (compiled into `OUT_DIR/shion_brain.bin`) and are accessed via `active_brain().protection`.
 
 fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     if ranges.is_empty() {

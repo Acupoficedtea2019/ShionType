@@ -8,7 +8,8 @@ via zero-dependency closed-form weighted Ridge Regression:
 
     W = solve(X^T D X + lambda * I, X^T D Y)
 
-Heads trained into ONE unified `shion_brain.json` -> ONE `SHION1:` Unicode file (`shion_brain_u14.rs`):
+Heads trained as readable named weights into `src-tauri/assets/shion_brain.json`
+(auto-packed by `src-tauri/build.rs` into `OUT_DIR/shion_brain.bin`, with optional `.u14` export):
   1. `ranhou_drop`      (16w = 8 chars): `然后` DROP (> 0) vs KEEP (<= 0)
   2. `yige_drop`        (16w = 8 chars): `的一个` DROP (> 0) vs KEEP (<= 0)
   3. `period_join`      (16w = 8 chars): mid-text `。` DELETE-JOIN vs KEEP
@@ -31,6 +32,18 @@ from typing import Dict, List, Sequence, Tuple
 
 UNICODE_BASE = 0x4E00
 UNICODE_RADIX = 16_384
+
+LEXICON_SCORING_FEATURES = [
+    "keep_score",
+    "homophone_accept_score",
+    "pos_strong_weight",
+    "pos_weak_weight",
+    "neg_cue_weight",
+    "workforce_app_bonus",
+    "paiban_plan_bonus",
+    "translit_base_score",
+]
+DEFAULT_LEXICON_SCORING_WEIGHTS = [0.0, 1.5, 2.0, 1.0, 4.0, 2.2, 0.7, 3.0]
 
 RANHOU_FEATURES = [
     "bias", "has_chrono_seq", "high_density_ge2", "very_high_density_ge3",
@@ -542,8 +555,34 @@ def main() -> int:
     for rep in (r_rh, r_yg, r_pj, r_pc, r_bd, r_df):
         print_rep(rep)
 
+    def to_named(feature_names: Sequence[str], vals: Sequence[float]) -> Dict[str, float]:
+        assert len(feature_names) == len(vals)
+        return {name: round(float(v), 1) for name, v in zip(feature_names, vals)}
+
+    lexicon_vals = list(DEFAULT_LEXICON_SCORING_WEIGHTS)
+    if args.write_json is not None and args.write_json.exists():
+        existing_doc = json.loads(args.write_json.read_text(encoding="utf-8"))
+        existing_lex = existing_doc.get("weights", {}).get("lexicon_scoring")
+        if isinstance(existing_lex, dict) and all(f in existing_lex for f in LEXICON_SCORING_FEATURES):
+            lexicon_vals = [round(float(existing_lex[f]), 1) for f in LEXICON_SCORING_FEATURES]
+        elif isinstance(existing_doc.get("weights_u14", {}).get("lexicon_scoring"), str):
+            lexicon_vals = decode_q7_weights(
+                existing_doc["weights_u14"]["lexicon_scoring"],
+                len(LEXICON_SCORING_FEATURES),
+            )
+
+    named_weights = {
+        "lexicon_scoring": to_named(LEXICON_SCORING_FEATURES, lexicon_vals),
+        "ranhou_drop": to_named(RANHOU_FEATURES, w_rh),
+        "yige_drop": to_named(YIGE_FEATURES, w_yg),
+        "period_join": to_named(PERIOD_FEATURES, w_pj),
+        "period_comma": to_named(PERIOD_FEATURES, w_pc),
+        "budui_eval": to_named(BUDUI_FEATURES, w_bd),
+        "discourse_filler": to_named(DISCOURSE_FEATURES, w_df),
+    }
+
     weights_u14 = {
-        "lexicon_scoring": "湏硊艖燞",
+        "lexicon_scoring": encode_q7_weights(lexicon_vals),
         "ranhou_drop": encode_q7_weights(w_rh),
         "yige_drop": encode_q7_weights(w_yg),
         "period_join": encode_q7_weights(w_pj),
@@ -557,19 +596,27 @@ def main() -> int:
 
     if args.write_json is not None:
         doc = json.loads(args.write_json.read_text(encoding="utf-8"))
-        doc["weights_u14"] = weights_u14
-        args.write_json.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"Updated {args.write_json} with all 7 Mode-A Unicode weight heads.")
+        # Place readable named `weights` right after metadata header, removing opaque `weights_u14`.
+        rebuilt = {}
+        for k in ("pack_version", "pack_id", "created_at_unix"):
+            if k in doc:
+                rebuilt[k] = doc[k]
+        rebuilt["weights"] = named_weights
+        for k, v in doc.items():
+            if k not in ("pack_version", "pack_id", "created_at_unix", "weights", "weights_u14"):
+                rebuilt[k] = v
+        args.write_json.write_text(json.dumps(rebuilt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print(f"Updated {args.write_json} with human-readable named weights for all 7 Mode-A heads (104 parameters).")
 
     if args.emit_personal is not None:
         personal = {
-            "pack_version": 2,
+            "pack_version": 3,
             "pack_id": "personal-shion-brain",
             "created_at_unix": 1767023500,
-            "weights_u14": weights_u14,
+            "weights": named_weights,
         }
         args.emit_personal.write_text(json.dumps(personal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"Wrote personal Mode-A overlay JSON to {args.emit_personal}.")
+        print(f"Wrote personal Mode-A overlay JSON with named weights to {args.emit_personal}.")
 
     total_fp = sum(r["fp"] for r in (r_rh, r_yg, r_pj, r_pc, r_bd, r_df))
     return 1 if total_fp > 0 else 0

@@ -1,410 +1,36 @@
-//! Unified ShionType Unicode Brain (`SHION-U14` v3 + Mode-A Direct-Read Linear Scorers).
+//! Unified ShionType Correction Brain Runtime (`SHU1` v3 compressed binary + `SHION1:` U14 compat).
 //!
-//! Consolidates ALL declarative knowledge across all 6 stages of the pure-code HL correction engine
-//! AND all 7 Mode-A quantized linear weight heads into ONE single Unicode-encoded brain pack
-//! (`src-tauri/src/correction/shion_brain_u14.rs`, compiled from `src-tauri/assets/shion_brain.json`).
-//!
-//! - **Mode A (Direct-Read O(1) Weights)**: 2 quantized `q7` floats (`[-6.4, +6.3]`, step `0.1`)
-//!   packed per safe BMP CJK character (`U+4E00..=U+8DFF`), decoded directly with zero decompression:
-//!   - `lexicon_scoring`  ( 8w =  4 chars)
-//!   - `ranhou_drop`      (16w =  8 chars)
-//!   - `yige_drop`        (16w =  8 chars)
-//!   - `period_join`      (16w =  8 chars)
-//!   - `period_comma`     (16w =  8 chars)
-//!   - `budui_eval`       (16w =  8 chars)
-//!   - `discourse_filler` (16w =  8 chars)
-//!   Total: 104 quantized weights = 52 CJK characters (156 B UTF-8 / 104 B UTF-16).
-//! - **Mode B (`SHION1:` v3 CJK-14bit Pack)**: Shared deduplicated string pool across all 64
-//!   wordlists, 34 homophone rules, 107 transliteration rules, `kv_tables`, and `weights_u14`,
-//!   compressed with pure-Rust Deflate, verified with SHA-256 + optional HMAC-SHA256, and mapped
-//!   14 bits/char into `U+4E00..=U+8DFF`.
-//! - **Runtime Store**: Decoded ONCE at startup/hot-reload into pre-indexed typed fields on
-//!   [`ShionBrain`] behind `RwLock<Arc<ShionBrain>>`, guaranteeing zero per-utterance decode cost
-//!   and zero `HashMap` lookups in inner loops.
+//! - **Source of Truth (Git / Review)**: `src-tauri/assets/shion_brain.json` with readable named
+//!   feature weights, rules, wordlists, and key-value tables.
+//! - **Build Artifact**: `OUT_DIR/shion_brain.bin`, compiled and round-trip verified automatically
+//!   by `src-tauri/build.rs` whenever `assets/shion_brain.json` changes.
+//! - **Runtime Store**: Embedded via `include_bytes!`, checksum-verified, decompressed, and
+//!   pre-indexed ONCE on first use into typed fields on [`ShionBrain`] behind
+//!   `RwLock<Arc<ShionBrain>>`, guaranteeing zero per-utterance decode cost and zero `HashMap`
+//!   lookups in hot loops.
+//! - **U14 Compatibility**: Full `SHION1:` export/import and legacy `personal.u14` / v1 / v2
+//!   compatibility is preserved via [`crate::correction::brain_codec`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
-use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::correction::shion_brain_u14::SHION_BRAIN_U14;
+pub use crate::correction::brain_codec::*;
 
-/// Safe BMP CJK Unified Ideographs block (`U+4E00..=U+8DFF`, 16,384 printable characters).
-/// Each character encodes exactly 14 bits with zero escape/surrogate/whitespace issues.
-pub const UNICODE_BASE: u32 = 0x4E00;
-pub const UNICODE_RADIX: u32 = 16_384; // 2^14
-pub const SHION_U14_PREFIX: &str = "SHION1:";
-
-const ENVELOPE_MAGIC: [u8; 4] = *b"SHU1";
-const FORMAT_VERSION: u8 = 3;
-const FLAG_DEFLATE: u8 = 0x01;
-const FLAG_HMAC_SHA256: u8 = 0x02;
-const MAX_U14_CHARS: usize = 250_000;
-const MAX_RAW_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
-const CHECKSUM_LEN: usize = 8;
-const HMAC_SIG_LEN: usize = 32;
+/// Compressed `SHU1` v3 binary brain compiled by `build.rs` from `src-tauri/assets/shion_brain.json`.
+/// Verified (magic, version, length, SHA-256), decompressed, and cached once on first use.
+pub static SHION_BRAIN_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shion_brain.bin"));
 
 const HL_PACKS_DIR_NAME: &str = "hl_packs";
+const BRAIN_OVERRIDE_BIN_FILENAME: &str = "shion_brain_override.bin";
 const BRAIN_OVERRIDE_FILENAME: &str = "shion_brain_override.u14";
 const LEGACY_BUILTIN_OVERRIDE_FILENAME: &str = "builtin_override.u14";
+const PERSONAL_PACK_BIN_FILENAME: &str = "personal.bin";
 const PERSONAL_PACK_FILENAME: &str = "personal.u14";
 
-pub const HEAD_DIM: usize = 16;
-pub const HEAD_U14_CHARS: usize = HEAD_DIM / 2; // 8 CJK chars per 16-dim linear head
-
-pub const KEY_W_LEXICON_SCORING: &str = "lexicon_scoring";
-pub const KEY_W_RANHOU_DROP: &str = "ranhou_drop";
-pub const KEY_W_YIGE_DROP: &str = "yige_drop";
-pub const KEY_W_PERIOD_JOIN: &str = "period_join";
-pub const KEY_W_PERIOD_COMMA: &str = "period_comma";
-pub const KEY_W_BUDUI_EVAL: &str = "budui_eval";
-pub const KEY_W_DISCOURSE_FILLER: &str = "discourse_filler";
-
-/// Default Mode-A Unicode weight heads trained via closed-form weighted Ridge Regression
-/// (`python3 scripts/hl_train_shion_brain.py --write-json src-tauri/assets/shion_brain.json`,
-/// 100.0% train & 100.0% 5-fold CV accuracy, 0 FP across all 6 linear heads).
-pub const DEFAULT_LEXICON_SCORING_U14: &str = "湏硊艖燞";
-pub const DEFAULT_RANHOU_DROP_U14: &str = "渳枾聗牆煜罉弫祆";
-pub const DEFAULT_YIGE_DROP_U14: &str = "氿渫柇癍瓌潇擀湀";
-pub const DEFAULT_PERIOD_JOIN_U14: &str = "搻蛁渏湀湀湀湀湰";
-pub const DEFAULT_PERIOD_COMMA_U14: &str = "攻沼潀菩淀藀派虂";
-pub const DEFAULT_BUDUI_EVAL_U14: &str = "抾烂癗湏歀溾荟秀";
-pub const DEFAULT_DISCOURSE_FILLER_U14: &str = "毇樾涽泈渷拇窿牁";
-
-type HmacSha256 = Hmac<Sha256>;
-
-// ---------------------------------------------------------------------------
-// Mode A: Direct-Read Quantized Unicode Weight Codec (Zero-Decompression O(1))
-// ---------------------------------------------------------------------------
-
-/// Quantizes a float in `[-6.4, +6.3]` at exact `0.1` step into a 7-bit unsigned integer (`0..=127`).
-#[inline(always)]
-pub fn quantize_q7(value: f32) -> u8 {
-    let scaled = (value * 10.0).round() as i32;
-    (scaled.clamp(-64, 63) + 64) as u8
-}
-
-/// Dequantizes a 7-bit unsigned integer (`0..=127`) back to an exact IEEE-754 `f32` (`[-6.4, +6.3]`).
-/// Dividing by `10.0` (instead of multiplying by `0.1`) guarantees exact bit-for-bit equality with
-/// Rust decimal literals like `0.7_f32`, `1.5_f32`, `2.2_f32`, `3.5_f32`.
-#[inline(always)]
-pub fn dequantize_q7(q: u8) -> f32 {
-    ((q.min(127) as i32) - 64) as f32 / 10.0
-}
-
-/// Packs two `q7` quantized weights directly into a single BMP CJK character (`U+4E00..=U+8DFF`).
-#[inline(always)]
-pub fn pack_q7_pair(a: f32, b: f32) -> char {
-    let qa = (quantize_q7(a) & 0x7F) as u32;
-    let qb = (quantize_q7(b) & 0x7F) as u32;
-    char::from_u32(UNICODE_BASE + ((qa << 7) | qb)).expect("14-bit CJK codepoint is always valid")
-}
-
-/// Unpacks a single BMP CJK weight character into two exact `f32` weights in O(1).
-#[inline(always)]
-pub fn unpack_q7_pair(ch: char) -> Result<(f32, f32), String> {
-    let cp = ch as u32;
-    if cp < UNICODE_BASE || cp >= UNICODE_BASE + UNICODE_RADIX {
-        return Err(format!(
-            "character '{}' (U+{cp:04X}) is outside SHION-U14 weight range U+4E00..=U+8DFF",
-            ch
-        ));
-    }
-    let v = cp - UNICODE_BASE;
-    let qa = ((v >> 7) & 0x7F) as u8;
-    let qb = (v & 0x7F) as u8;
-    Ok((dequantize_q7(qa), dequantize_q7(qb)))
-}
-
-/// Encodes an arbitrary slice of weights directly into a compact Mode-A CJK Unicode string
-/// (2 weights per character, zero compression overhead).
-pub fn encode_q7_weights(weights: &[f32]) -> String {
-    let mut out = String::with_capacity((weights.len().div_ceil(2)) * 3);
-    let mut i = 0;
-    while i < weights.len() {
-        let a = weights[i];
-        let b = weights.get(i + 1).copied().unwrap_or(0.0);
-        out.push(pack_q7_pair(a, b));
-        i += 2;
-    }
-    out
-}
-
-/// Decodes `expected_count` Mode-A weights directly from a CJK Unicode string in O(N) with zero decompression.
-pub fn decode_q7_weights(encoded: &str, expected_count: usize) -> Result<Vec<f32>, String> {
-    let chars: Vec<char> = encoded.chars().filter(|c| !c.is_whitespace()).collect();
-    let needed_chars = expected_count.div_ceil(2);
-    if chars.len() < needed_chars {
-        return Err(format!(
-            "Mode-A weight string too short: need {} chars for {} weights, got {}",
-            needed_chars,
-            expected_count,
-            chars.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(expected_count);
-    for ch in chars.into_iter().take(needed_chars) {
-        let (a, b) = unpack_q7_pair(ch)?;
-        out.push(a);
-        if out.len() < expected_count {
-            out.push(b);
-        }
-    }
-    Ok(out)
-}
-
-fn decode_head16_u14(encoded: &str, head_name: &str) -> Result<[f32; HEAD_DIM], String> {
-    let non_ws = encoded.chars().filter(|c| !c.is_whitespace()).count();
-    if non_ws != HEAD_U14_CHARS {
-        return Err(format!(
-            "Mode-A weight head '{head_name}' must have exactly {HEAD_U14_CHARS} CJK chars, got {non_ws}"
-        ));
-    }
-    let v = decode_q7_weights(encoded, HEAD_DIM)?;
-    let mut arr = [0.0f32; HEAD_DIM];
-    arr.copy_from_slice(&v);
-    Ok(arr)
-}
-
-/// Global scoring thresholds/weights for Stage-2 phonetic & transliteration matching.
-/// Serialized directly as a 4-character Mode-A Unicode weight string (`lexicon_scoring`).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ScoringWeights {
-    pub keep_score: f32,
-    pub homophone_accept_score: f32,
-    pub pos_strong_weight: f32,
-    pub pos_weak_weight: f32,
-    pub neg_cue_weight: f32,
-    pub workforce_app_bonus: f32,
-    pub paiban_plan_bonus: f32,
-    pub translit_base_score: f32,
-}
-
-impl Default for ScoringWeights {
-    fn default() -> Self {
-        Self::from_unicode_u14(DEFAULT_LEXICON_SCORING_U14)
-            .expect("DEFAULT_LEXICON_SCORING_U14 must always decode cleanly")
-    }
-}
-
-impl ScoringWeights {
-    pub const WEIGHT_COUNT: usize = 8;
-
-    pub fn to_array(&self) -> [f32; Self::WEIGHT_COUNT] {
-        [
-            self.keep_score,
-            self.homophone_accept_score,
-            self.pos_strong_weight,
-            self.pos_weak_weight,
-            self.neg_cue_weight,
-            self.workforce_app_bonus,
-            self.paiban_plan_bonus,
-            self.translit_base_score,
-        ]
-    }
-
-    pub fn to_unicode_u14(&self) -> String {
-        encode_q7_weights(&self.to_array())
-    }
-
-    pub fn from_unicode_u14(encoded: &str) -> Result<Self, String> {
-        let non_ws = encoded.chars().filter(|c| !c.is_whitespace()).count();
-        if non_ws != 4 {
-            return Err(format!(
-                "lexicon_scoring weight string must have exactly 4 CJK chars, got {non_ws}"
-            ));
-        }
-        let w = decode_q7_weights(encoded, Self::WEIGHT_COUNT)?;
-        Ok(Self {
-            keep_score: w[0],
-            homophone_accept_score: w[1],
-            pos_strong_weight: w[2],
-            pos_weak_weight: w[3],
-            neg_cue_weight: w[4],
-            workforce_app_bonus: w[5],
-            paiban_plan_bonus: w[6],
-            translit_base_score: w[7],
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeriodAction {
-    Keep,
-    DowngradeToComma,
-    DeleteJoin,
-}
-
-/// All 7 decoded Mode-A direct-read weight heads (104 quantized weights = 52 CJK chars).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ModeAWeights {
-    pub lexicon_scoring: ScoringWeights,
-    pub ranhou_drop: [f32; HEAD_DIM],
-    pub yige_drop: [f32; HEAD_DIM],
-    pub period_join: [f32; HEAD_DIM],
-    pub period_comma: [f32; HEAD_DIM],
-    pub budui_eval: [f32; HEAD_DIM],
-    pub discourse_filler: [f32; HEAD_DIM],
-}
-
-impl Default for ModeAWeights {
-    fn default() -> Self {
-        Self {
-            lexicon_scoring: ScoringWeights::default(),
-            ranhou_drop: decode_head16_u14(DEFAULT_RANHOU_DROP_U14, KEY_W_RANHOU_DROP)
-                .expect("default ranhou_drop"),
-            yige_drop: decode_head16_u14(DEFAULT_YIGE_DROP_U14, KEY_W_YIGE_DROP)
-                .expect("default yige_drop"),
-            period_join: decode_head16_u14(DEFAULT_PERIOD_JOIN_U14, KEY_W_PERIOD_JOIN)
-                .expect("default period_join"),
-            period_comma: decode_head16_u14(DEFAULT_PERIOD_COMMA_U14, KEY_W_PERIOD_COMMA)
-                .expect("default period_comma"),
-            budui_eval: decode_head16_u14(DEFAULT_BUDUI_EVAL_U14, KEY_W_BUDUI_EVAL)
-                .expect("default budui_eval"),
-            discourse_filler: decode_head16_u14(
-                DEFAULT_DISCOURSE_FILLER_U14,
-                KEY_W_DISCOURSE_FILLER,
-            )
-            .expect("default discourse_filler"),
-        }
-    }
-}
-
-impl ModeAWeights {
-    pub fn from_map(map: &BTreeMap<String, String>) -> Result<Self, String> {
-        let mut out = Self::default();
-        if let Some(s) = map.get(KEY_W_LEXICON_SCORING) {
-            out.lexicon_scoring = ScoringWeights::from_unicode_u14(s)?;
-        }
-        if let Some(s) = map.get(KEY_W_RANHOU_DROP) {
-            out.ranhou_drop = decode_head16_u14(s, KEY_W_RANHOU_DROP)?;
-        }
-        if let Some(s) = map.get(KEY_W_YIGE_DROP) {
-            out.yige_drop = decode_head16_u14(s, KEY_W_YIGE_DROP)?;
-        }
-        if let Some(s) = map.get(KEY_W_PERIOD_JOIN) {
-            out.period_join = decode_head16_u14(s, KEY_W_PERIOD_JOIN)?;
-        }
-        if let Some(s) = map.get(KEY_W_PERIOD_COMMA) {
-            out.period_comma = decode_head16_u14(s, KEY_W_PERIOD_COMMA)?;
-        }
-        if let Some(s) = map.get(KEY_W_BUDUI_EVAL) {
-            out.budui_eval = decode_head16_u14(s, KEY_W_BUDUI_EVAL)?;
-        }
-        if let Some(s) = map.get(KEY_W_DISCOURSE_FILLER) {
-            out.discourse_filler = decode_head16_u14(s, KEY_W_DISCOURSE_FILLER)?;
-        }
-        Ok(out)
-    }
-
-    pub fn to_map(&self) -> BTreeMap<String, String> {
-        let mut m = BTreeMap::new();
-        m.insert(
-            KEY_W_LEXICON_SCORING.to_string(),
-            self.lexicon_scoring.to_unicode_u14(),
-        );
-        m.insert(
-            KEY_W_RANHOU_DROP.to_string(),
-            encode_q7_weights(&self.ranhou_drop),
-        );
-        m.insert(
-            KEY_W_YIGE_DROP.to_string(),
-            encode_q7_weights(&self.yige_drop),
-        );
-        m.insert(
-            KEY_W_PERIOD_JOIN.to_string(),
-            encode_q7_weights(&self.period_join),
-        );
-        m.insert(
-            KEY_W_PERIOD_COMMA.to_string(),
-            encode_q7_weights(&self.period_comma),
-        );
-        m.insert(
-            KEY_W_BUDUI_EVAL.to_string(),
-            encode_q7_weights(&self.budui_eval),
-        );
-        m.insert(
-            KEY_W_DISCOURSE_FILLER.to_string(),
-            encode_q7_weights(&self.discourse_filler),
-        );
-        m
-    }
-
-    /// Concatenated 32-char legacy disfluency ribbon (`ranhou` + `yige` + `period_join` + `period_comma`).
-    pub fn disfluency_ribbon_u14(&self) -> String {
-        let mut s = String::with_capacity(32 * 3);
-        s.push_str(&encode_q7_weights(&self.ranhou_drop));
-        s.push_str(&encode_q7_weights(&self.yige_drop));
-        s.push_str(&encode_q7_weights(&self.period_join));
-        s.push_str(&encode_q7_weights(&self.period_comma));
-        s
-    }
-
-    /// Concatenated 52-char ribbon of ALL 7 Mode-A heads (104 quantized weights).
-    pub fn full_ribbon_u14(&self) -> String {
-        let mut s = String::with_capacity(52 * 3);
-        s.push_str(&self.lexicon_scoring.to_unicode_u14());
-        s.push_str(&encode_q7_weights(&self.ranhou_drop));
-        s.push_str(&encode_q7_weights(&self.yige_drop));
-        s.push_str(&encode_q7_weights(&self.period_join));
-        s.push_str(&encode_q7_weights(&self.period_comma));
-        s.push_str(&encode_q7_weights(&self.budui_eval));
-        s.push_str(&encode_q7_weights(&self.discourse_filler));
-        s
-    }
-
-    #[inline(always)]
-    pub fn score_ranhou(&self, feats: &[f32; HEAD_DIM]) -> f32 {
-        dot16(feats, &self.ranhou_drop)
-    }
-
-    #[inline(always)]
-    pub fn score_yige(&self, feats: &[f32; HEAD_DIM]) -> f32 {
-        dot16(feats, &self.yige_drop)
-    }
-
-    #[inline(always)]
-    pub fn classify_period(&self, feats: &[f32; HEAD_DIM]) -> (PeriodAction, f32, f32) {
-        let s_join = dot16(feats, &self.period_join);
-        let s_comma = dot16(feats, &self.period_comma);
-        if s_join > 0.0 && s_join >= s_comma {
-            (PeriodAction::DeleteJoin, s_join, s_comma)
-        } else if s_comma > 0.0 {
-            (PeriodAction::DowngradeToComma, s_join, s_comma)
-        } else {
-            (PeriodAction::Keep, s_join, s_comma)
-        }
-    }
-
-    #[inline(always)]
-    pub fn score_budui_eval(&self, feats: &[f32; HEAD_DIM]) -> f32 {
-        dot16(feats, &self.budui_eval)
-    }
-
-    #[inline(always)]
-    pub fn score_discourse_filler(&self, feats: &[f32; HEAD_DIM]) -> f32 {
-        dot16(feats, &self.discourse_filler)
-    }
-}
-
-#[inline(always)]
-fn dot16(a: &[f32; HEAD_DIM], b: &[f32; HEAD_DIM]) -> f32 {
-    let mut sum = 0.0f32;
-    let mut i = 0usize;
-    while i < HEAD_DIM {
-        sum += a[i] * b[i];
-        i += 1;
-    }
-    sum
-}
 
 #[inline(always)]
 fn is_cjk_char(ch: char) -> bool {
@@ -786,1030 +412,31 @@ pub fn extract_discourse_features(
 }
 
 // ---------------------------------------------------------------------------
-// Unified Declarative Brain Schema (Auditable JSON <-> Binary v3 <-> SHION1:)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HomophoneRuleSpec {
-    pub wrong: String,
-    pub right: String,
-    #[serde(default = "default_scenario_1")]
-    pub scenario_id: u8,
-    #[serde(default)]
-    pub pos_strong: Vec<String>,
-    #[serde(default)]
-    pub pos_weak: Vec<String>,
-    #[serde(default)]
-    pub neg_cues: Vec<String>,
-    #[serde(default)]
-    pub prev_char_block: String,
-    #[serde(default)]
-    pub next_char_block: String,
-    #[serde(default)]
-    pub next_prefix_block: Vec<String>,
-    #[serde(default)]
-    pub base_score: f32,
-    #[serde(default)]
-    pub scene_bonus_coding: f32,
-    #[serde(default)]
-    pub scene_penalty_doc: f32,
-    #[serde(default)]
-    pub allow_without_cue: bool,
-    /// When `true` in a personal/overlay pack, disables matching built-in rule(s).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub disabled: bool,
-}
-
-impl HomophoneRuleSpec {
-    /// Encodes this rule's 4 numeric/flag parameters into 2 Mode-A CJK characters.
-    pub fn weights_to_unicode_u14(&self) -> String {
-        let c1 = pack_q7_pair(self.base_score, self.scene_bonus_coding);
-        let flag_q = if self.allow_without_cue { 1u32 } else { 0u32 };
-        let doc_q = (quantize_q7(self.scene_penalty_doc) & 0x7F) as u32;
-        let c2 = char::from_u32(UNICODE_BASE + ((doc_q << 7) | flag_q))
-            .expect("14-bit CJK codepoint is always valid");
-        let mut s = String::with_capacity(6);
-        s.push(c1);
-        s.push(c2);
-        s
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TranslitRuleSpec {
-    pub alias: String,
-    pub canonical: String,
-    #[serde(default = "default_scenario_3")]
-    pub scenario_id: u8,
-    #[serde(default)]
-    pub pos_cues: Vec<String>,
-    #[serde(default)]
-    pub neg_cues: Vec<String>,
-    #[serde(default)]
-    pub prev_char_block: String,
-    #[serde(default)]
-    pub next_char_block: String,
-    #[serde(default)]
-    pub require_cue_or_coding: bool,
-    #[serde(default)]
-    pub requires_ai_context: bool,
-    #[serde(default)]
-    pub cloud_guard: bool,
-    #[serde(default)]
-    pub space_cjk_on_replace: bool,
-    /// When `true` in a personal/overlay pack, disables matching built-in rule(s).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub disabled: bool,
-}
-
-/// Complete declarative specification for ALL 6 stages + ALL 7 Mode-A weight heads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShionBrainSpec {
-    #[serde(default = "default_pack_version")]
-    pub pack_version: u16,
-    #[serde(default = "default_pack_id")]
-    pub pack_id: String,
-    #[serde(default)]
-    pub created_at_unix: u64,
-    /// Named Mode-A direct-read CJK weight strings (`lexicon_scoring`, `ranhou_drop`,
-    /// `yige_drop`, `period_join`, `period_comma`, `budui_eval`, `discourse_filler`).
-    #[serde(default)]
-    pub weights_u14: BTreeMap<String, String>,
-    #[serde(default)]
-    pub homophone_rules: Vec<HomophoneRuleSpec>,
-    #[serde(default)]
-    pub translit_rules: Vec<TranslitRuleSpec>,
-    /// Named ordered wordlists across all stages (`protection.*`, `phonetic.*`, `repair.*`,
-    /// `disfluency.*`, `format.*`), deduplicated through one shared string pool.
-    #[serde(default)]
-    pub wordlists: BTreeMap<String, Vec<String>>,
-    /// Named key-value string pair tables (`format.spoken_punct_cmds`, etc.).
-    #[serde(default)]
-    pub kv_tables: BTreeMap<String, Vec<(String, String)>>,
-}
-
-impl Default for ShionBrainSpec {
-    fn default() -> Self {
-        Self {
-            pack_version: default_pack_version(),
-            pack_id: default_pack_id(),
-            created_at_unix: 0,
-            weights_u14: BTreeMap::new(),
-            homophone_rules: Vec::new(),
-            translit_rules: Vec::new(),
-            wordlists: BTreeMap::new(),
-            kv_tables: BTreeMap::new(),
-        }
-    }
-}
-
-impl ShionBrainSpec {
-    /// Returns the concatenated Mode-A Unicode weight ribbon for all homophone rules (2 CJK chars/rule).
-    pub fn homophone_weights_ribbon(&self) -> String {
-        let mut out = String::with_capacity(self.homophone_rules.len() * 6);
-        for rule in &self.homophone_rules {
-            out.push_str(&rule.weights_to_unicode_u14());
-        }
-        out
-    }
-
-    pub fn total_wordlist_entries(&self) -> usize {
-        self.wordlists.values().map(Vec::len).sum()
-    }
-}
-
-fn default_scenario_1() -> u8 {
-    1
-}
-fn default_scenario_3() -> u8 {
-    3
-}
-fn default_pack_version() -> u16 {
-    3
-}
-fn default_pack_id() -> String {
-    "personal-shion-brain".to_string()
-}
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
-// ---------------------------------------------------------------------------
-// Mode B: SHION1 CJK-14bit Envelope + Deflate + SHA-256 + Optional HMAC-SHA256
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct DecodedPack {
-    pub spec: ShionBrainSpec,
-    pub sha256_hex: String,
-    pub signed: bool,
-    pub raw_binary_bytes: usize,
-    pub compressed_bytes: usize,
-    pub u14_chars: usize,
-    pub u14_utf8_bytes: usize,
-    pub unique_strings: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PackInspectReport {
-    pub pack_id: String,
-    pub pack_version: u16,
-    pub created_at_unix: u64,
-    pub sha256_hex: String,
-    pub signed: bool,
-    pub scoring_weights_u14: String,
-    pub has_custom_scoring_weights: bool,
-    pub disfluency_weights_u14: String,
-    pub has_custom_disfluency_weights: bool,
-    pub all_weights_u14: String,
-    pub mode_a_heads_count: usize,
-    pub homophone_rule_count: usize,
-    pub translit_rule_count: usize,
-    pub spaced_acronym_count: usize,
-    pub jinbu_verb_count: usize,
-    pub wordlist_count: usize,
-    pub wordlist_entry_count: usize,
-    pub kv_table_count: usize,
-    pub unique_strings: usize,
-    pub raw_binary_bytes: usize,
-    pub compressed_bytes: usize,
-    pub u14_chars: usize,
-    pub u14_utf8_bytes: usize,
-    pub u14_utf16_bytes: usize,
-    pub homophone_weights_ribbon_chars: usize,
-    pub homophone_weights_ribbon_preview: String,
-}
-
-fn encode_u14_bytes(payload: &[u8]) -> Result<String, String> {
-    let len_u32 = u32::try_from(payload.len())
-        .map_err(|_| "SHION-U14 envelope exceeds 4 GiB".to_string())?;
-    let mut framed = Vec::with_capacity(4 + payload.len());
-    framed.extend_from_slice(&len_u32.to_le_bytes());
-    framed.extend_from_slice(payload);
-
-    let mut bits: u32 = 0;
-    let mut nbits: u32 = 0;
-    let expected_chars = (framed.len() * 8).div_ceil(14);
-    let mut out = String::with_capacity(SHION_U14_PREFIX.len() + expected_chars * 3);
-    out.push_str(SHION_U14_PREFIX);
-
-    for &byte in &framed {
-        bits = (bits << 8) | (byte as u32);
-        nbits += 8;
-        while nbits >= 14 {
-            nbits -= 14;
-            let idx = (bits >> nbits) & 0x3FFF;
-            out.push(char::from_u32(UNICODE_BASE + idx).expect("valid CJK codepoint"));
-            bits &= (1u32 << nbits).saturating_sub(1);
-        }
-    }
-    if nbits > 0 {
-        let idx = (bits << (14 - nbits)) & 0x3FFF;
-        out.push(char::from_u32(UNICODE_BASE + idx).expect("valid CJK codepoint"));
-    }
-    Ok(out)
-}
-
-fn decode_u14_bytes(u14_text: &str) -> Result<(Vec<u8>, usize), String> {
-    let trimmed = u14_text.trim();
-    let body = trimmed
-        .strip_prefix(SHION_U14_PREFIX)
-        .ok_or_else(|| format!("invalid SHION-U14 pack: missing '{SHION_U14_PREFIX}' prefix"))?;
-
-    let mut char_count = 0usize;
-    let mut bits: u32 = 0;
-    let mut nbits: u32 = 0;
-    let mut framed: Vec<u8> = Vec::with_capacity(body.len() / 2);
-
-    for ch in body.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        char_count += 1;
-        if char_count > MAX_U14_CHARS {
-            return Err(format!("SHION-U14 pack exceeds max {MAX_U14_CHARS} chars"));
-        }
-        let cp = ch as u32;
-        if cp < UNICODE_BASE || cp >= UNICODE_BASE + UNICODE_RADIX {
-            return Err(format!(
-                "invalid character '{}' (U+{cp:04X}) in SHION-U14 stream",
-                ch
-            ));
-        }
-        bits = (bits << 14) | (cp - UNICODE_BASE);
-        nbits += 14;
-        while nbits >= 8 {
-            nbits -= 8;
-            framed.push(((bits >> nbits) & 0xFF) as u8);
-            bits &= (1u32 << nbits).saturating_sub(1);
-        }
-    }
-
-    if framed.len() < 4 {
-        return Err("truncated SHION-U14 stream (missing frame length)".to_string());
-    }
-    let expected_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
-    let avail = framed.len() - 4;
-    if expected_len > avail || avail - expected_len > 1 {
-        return Err(format!(
-            "SHION-U14 frame length mismatch: header={expected_len}, decoded={avail}"
-        ));
-    }
-    if avail - expected_len == 1 && framed[4 + expected_len] != 0 {
-        return Err("corrupted SHION-U14 trailing padding byte".to_string());
-    }
-    if bits != 0 {
-        return Err("corrupted SHION-U14 trailing padding bits".to_string());
-    }
-
-    Ok((framed[4..4 + expected_len].to_vec(), char_count))
-}
-
-struct StringPoolBuilder {
-    strings: Vec<String>,
-    index: HashMap<String, u16>,
-}
-
-impl StringPoolBuilder {
-    fn new() -> Self {
-        Self {
-            strings: Vec::new(),
-            index: HashMap::new(),
-        }
-    }
-
-    fn intern(&mut self, s: &str) -> Result<u16, String> {
-        if let Some(&id) = self.index.get(s) {
-            return Ok(id);
-        }
-        let id = u16::try_from(self.strings.len())
-            .map_err(|_| "SHION-U14 string pool exceeded 65,535 unique strings".to_string())?;
-        self.strings.push(s.to_string());
-        self.index.insert(s.to_string(), id);
-        Ok(id)
-    }
-}
-
-fn push_u16(buf: &mut Vec<u8>, v: u16) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u64(buf: &mut Vec<u8>, v: u64) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn validate_weights_map(weights_u14: &BTreeMap<String, String>) -> Result<(), String> {
-    let _ = ModeAWeights::from_map(weights_u14)?;
-    for (k, v) in weights_u14 {
-        for ch in v.chars().filter(|c| !c.is_whitespace()) {
-            let _ = unpack_q7_pair(ch)
-                .map_err(|e| format!("invalid Mode-A weight char in head '{k}': {e}"))?;
-        }
-    }
-    Ok(())
-}
-
-fn serialize_spec_binary_v3(spec: &ShionBrainSpec) -> Result<(Vec<u8>, usize), String> {
-    validate_weights_map(&spec.weights_u14)?;
-
-    let mut pool = StringPoolBuilder::new();
-    let pack_id_idx = pool.intern(&spec.pack_id)?;
-    let mut body = Vec::with_capacity(16_384);
-
-    // 1. Mode-A weights_u14 map
-    let w_count = u16::try_from(spec.weights_u14.len())
-        .map_err(|_| "too many weight heads (max 65,535)".to_string())?;
-    push_u16(&mut body, w_count);
-    for (k, v) in &spec.weights_u14 {
-        let kid = pool.intern(k)?;
-        let clean: String = v.chars().filter(|c| !c.is_whitespace()).collect();
-        let vid = pool.intern(&clean)?;
-        push_u16(&mut body, kid);
-        push_u16(&mut body, vid);
-    }
-
-    // 2. Homophone rules
-    let h_count = u16::try_from(spec.homophone_rules.len())
-        .map_err(|_| "too many homophone rules (max 65,535)".to_string())?;
-    push_u16(&mut body, h_count);
-    for rule in &spec.homophone_rules {
-        let wrong_id = pool.intern(&rule.wrong)?;
-        let right_id = pool.intern(&rule.right)?;
-        let prev_id = pool.intern(&rule.prev_char_block)?;
-        let next_id = pool.intern(&rule.next_char_block)?;
-        let flags = (if rule.allow_without_cue { 0x01 } else { 0 })
-            | (if rule.disabled { 0x02 } else { 0 });
-        push_u16(&mut body, wrong_id);
-        push_u16(&mut body, right_id);
-        push_u16(&mut body, prev_id);
-        push_u16(&mut body, next_id);
-        body.push(rule.scenario_id);
-        body.push(flags);
-        body.push(quantize_q7(rule.base_score));
-        body.push(quantize_q7(rule.scene_bonus_coding));
-        body.push(quantize_q7(rule.scene_penalty_doc));
-
-        for list in [
-            &rule.pos_strong,
-            &rule.pos_weak,
-            &rule.neg_cues,
-            &rule.next_prefix_block,
-        ] {
-            let n = u16::try_from(list.len())
-                .map_err(|_| "cue list exceeded 65,535 items".to_string())?;
-            push_u16(&mut body, n);
-            for item in list {
-                let id = pool.intern(item)?;
-                push_u16(&mut body, id);
-            }
-        }
-    }
-
-    // 3. Translit rules
-    let t_count = u16::try_from(spec.translit_rules.len())
-        .map_err(|_| "too many translit rules (max 65,535)".to_string())?;
-    push_u16(&mut body, t_count);
-    for rule in &spec.translit_rules {
-        let alias_id = pool.intern(&rule.alias)?;
-        let canonical_id = pool.intern(&rule.canonical)?;
-        let prev_id = pool.intern(&rule.prev_char_block)?;
-        let next_id = pool.intern(&rule.next_char_block)?;
-        let flags = (if rule.require_cue_or_coding { 0x01 } else { 0 })
-            | (if rule.requires_ai_context { 0x02 } else { 0 })
-            | (if rule.cloud_guard { 0x04 } else { 0 })
-            | (if rule.space_cjk_on_replace { 0x08 } else { 0 })
-            | (if rule.disabled { 0x10 } else { 0 });
-        push_u16(&mut body, alias_id);
-        push_u16(&mut body, canonical_id);
-        push_u16(&mut body, prev_id);
-        push_u16(&mut body, next_id);
-        body.push(rule.scenario_id);
-        body.push(flags);
-
-        for list in [&rule.pos_cues, &rule.neg_cues] {
-            let n = u16::try_from(list.len())
-                .map_err(|_| "translit cue list exceeded 65,535 items".to_string())?;
-            push_u16(&mut body, n);
-            for item in list {
-                let id = pool.intern(item)?;
-                push_u16(&mut body, id);
-            }
-        }
-    }
-
-    // 4. Unified named wordlists
-    let wl_count = u16::try_from(spec.wordlists.len())
-        .map_err(|_| "too many wordlists (max 65,535)".to_string())?;
-    push_u16(&mut body, wl_count);
-    for (name, items) in &spec.wordlists {
-        let name_id = pool.intern(name)?;
-        let n = u16::try_from(items.len())
-            .map_err(|_| format!("wordlist '{name}' exceeded 65,535 items"))?;
-        push_u16(&mut body, name_id);
-        push_u16(&mut body, n);
-        for item in items {
-            let id = pool.intern(item)?;
-            push_u16(&mut body, id);
-        }
-    }
-
-    // 5. Named key-value string pair tables
-    let kv_count = u16::try_from(spec.kv_tables.len())
-        .map_err(|_| "too many kv_tables (max 65,535)".to_string())?;
-    push_u16(&mut body, kv_count);
-    for (name, pairs) in &spec.kv_tables {
-        let name_id = pool.intern(name)?;
-        let n = u16::try_from(pairs.len())
-            .map_err(|_| format!("kv_table '{name}' exceeded 65,535 pairs"))?;
-        push_u16(&mut body, name_id);
-        push_u16(&mut body, n);
-        for (k, v) in pairs {
-            let kid = pool.intern(k)?;
-            let vid = pool.intern(v)?;
-            push_u16(&mut body, kid);
-            push_u16(&mut body, vid);
-        }
-    }
-
-    // Assemble final binary: header + deduplicated string pool + body
-    let unique_strings = pool.strings.len();
-    let mut raw = Vec::with_capacity(body.len() + unique_strings * 10 + 32);
-    push_u16(&mut raw, spec.pack_version);
-    push_u64(&mut raw, spec.created_at_unix);
-    push_u16(&mut raw, pack_id_idx);
-    push_u32(&mut raw, unique_strings as u32);
-    for s in &pool.strings {
-        let bytes = s.as_bytes();
-        let slen = u16::try_from(bytes.len())
-            .map_err(|_| "single string pool entry exceeded 65,535 bytes".to_string())?;
-        push_u16(&mut raw, slen);
-        raw.extend_from_slice(bytes);
-    }
-    raw.extend_from_slice(&body);
-    Ok((raw, unique_strings))
-}
-
-struct BinReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BinReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn read_u8(&mut self) -> Result<u8, String> {
-        let b = *self
-            .data
-            .get(self.pos)
-            .ok_or_else(|| "unexpected EOF reading u8 in SHION-U14 payload".to_string())?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_u16(&mut self) -> Result<u16, String> {
-        let end = self.pos + 2;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected EOF reading u16 in SHION-U14 payload".to_string())?;
-        self.pos = end;
-        Ok(u16::from_le_bytes([slice[0], slice[1]]))
-    }
-
-    fn read_u32(&mut self) -> Result<u32, String> {
-        let end = self.pos + 4;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected EOF reading u32 in SHION-U14 payload".to_string())?;
-        self.pos = end;
-        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    }
-
-    fn read_u64(&mut self) -> Result<u64, String> {
-        let end = self.pos + 8;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected EOF reading u64 in SHION-U14 payload".to_string())?;
-        self.pos = end;
-        Ok(u64::from_le_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        ]))
-    }
-
-    fn read_str_bytes(&mut self, len: usize) -> Result<String, String> {
-        let end = self.pos + len;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| "unexpected EOF reading UTF-8 string in SHION-U14 payload".to_string())?;
-        self.pos = end;
-        String::from_utf8(slice.to_vec())
-            .map_err(|e| format!("invalid UTF-8 in SHION-U14 string pool: {e}"))
-    }
-
-    fn read_pool_list(&mut self, pool: &[String]) -> Result<Vec<String>, String> {
-        let count = self.read_u16()? as usize;
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            let idx = self.read_u16()? as usize;
-            let s = pool
-                .get(idx)
-                .ok_or_else(|| format!("string pool index {idx} out of bounds"))?;
-            out.push(s.clone());
-        }
-        Ok(out)
-    }
-}
-
-fn pool_get(pool: &[String], idx: u16) -> Result<String, String> {
-    pool.get(idx as usize)
-        .cloned()
-        .ok_or_else(|| format!("string pool index {idx} out of bounds"))
-}
-
-fn read_rules_section(
-    r: &mut BinReader<'_>,
-    pool: &[String],
-) -> Result<(Vec<HomophoneRuleSpec>, Vec<TranslitRuleSpec>), String> {
-    let h_count = r.read_u16()? as usize;
-    let mut homophone_rules = Vec::with_capacity(h_count);
-    for _ in 0..h_count {
-        let wrong = pool_get(pool, r.read_u16()?)?;
-        let right = pool_get(pool, r.read_u16()?)?;
-        let prev_char_block = pool_get(pool, r.read_u16()?)?;
-        let next_char_block = pool_get(pool, r.read_u16()?)?;
-        let scenario_id = r.read_u8()?;
-        let flags = r.read_u8()?;
-        let base_score = dequantize_q7(r.read_u8()?);
-        let scene_bonus_coding = dequantize_q7(r.read_u8()?);
-        let scene_penalty_doc = dequantize_q7(r.read_u8()?);
-        let pos_strong = r.read_pool_list(pool)?;
-        let pos_weak = r.read_pool_list(pool)?;
-        let neg_cues = r.read_pool_list(pool)?;
-        let next_prefix_block = r.read_pool_list(pool)?;
-
-        homophone_rules.push(HomophoneRuleSpec {
-            wrong,
-            right,
-            scenario_id,
-            pos_strong,
-            pos_weak,
-            neg_cues,
-            prev_char_block,
-            next_char_block,
-            next_prefix_block,
-            base_score,
-            scene_bonus_coding,
-            scene_penalty_doc,
-            allow_without_cue: (flags & 0x01) != 0,
-            disabled: (flags & 0x02) != 0,
-        });
-    }
-
-    let t_count = r.read_u16()? as usize;
-    let mut translit_rules = Vec::with_capacity(t_count);
-    for _ in 0..t_count {
-        let alias = pool_get(pool, r.read_u16()?)?;
-        let canonical = pool_get(pool, r.read_u16()?)?;
-        let prev_char_block = pool_get(pool, r.read_u16()?)?;
-        let next_char_block = pool_get(pool, r.read_u16()?)?;
-        let scenario_id = r.read_u8()?;
-        let flags = r.read_u8()?;
-        let pos_cues = r.read_pool_list(pool)?;
-        let neg_cues = r.read_pool_list(pool)?;
-
-        translit_rules.push(TranslitRuleSpec {
-            alias,
-            canonical,
-            scenario_id,
-            pos_cues,
-            neg_cues,
-            prev_char_block,
-            next_char_block,
-            require_cue_or_coding: (flags & 0x01) != 0,
-            requires_ai_context: (flags & 0x02) != 0,
-            cloud_guard: (flags & 0x04) != 0,
-            space_cjk_on_replace: (flags & 0x08) != 0,
-            disabled: (flags & 0x10) != 0,
-        });
-    }
-
-    Ok((homophone_rules, translit_rules))
-}
-
-fn deserialize_spec_binary(
-    raw: &[u8],
-    format_version: u8,
-) -> Result<(ShionBrainSpec, usize), String> {
-    let mut r = BinReader::new(raw);
-    let pack_version = r.read_u16()?;
-    let created_at_unix = r.read_u64()?;
-    let pack_id_idx = r.read_u16()?;
-
-    if format_version <= 2 {
-        // Legacy v1/v2 personal.u14 compatibility path.
-        let has_scoring = r.read_u8()?;
-        let scoring_idx = r.read_u16()?;
-        let (has_disfluency, disfluency_idx) = if format_version == 2 {
-            (r.read_u8()?, r.read_u16()?)
-        } else {
-            (0u8, 0u16)
-        };
-        let pool_count = r.read_u32()? as usize;
-        if pool_count > 65_535 {
-            return Err(format!("invalid string pool count {pool_count}"));
-        }
-        let mut pool = Vec::with_capacity(pool_count);
-        for _ in 0..pool_count {
-            let slen = r.read_u16()? as usize;
-            pool.push(r.read_str_bytes(slen)?);
-        }
-        let pack_id = pool_get(&pool, pack_id_idx)?;
-        let mut weights_u14 = BTreeMap::new();
-        if has_scoring != 0 {
-            let sw = ScoringWeights::from_unicode_u14(&pool_get(&pool, scoring_idx)?)?;
-            weights_u14.insert(KEY_W_LEXICON_SCORING.to_string(), sw.to_unicode_u14());
-        }
-        if has_disfluency != 0 {
-            let dw = pool_get(&pool, disfluency_idx)?;
-            let chars: Vec<char> = dw.chars().filter(|c| !c.is_whitespace()).collect();
-            if chars.len() != 32 {
-                return Err(format!("legacy v2 disfluency_weights_u14 expected 32 chars, got {}", chars.len()));
-            }
-            for (idx, key) in [
-                KEY_W_RANHOU_DROP,
-                KEY_W_YIGE_DROP,
-                KEY_W_PERIOD_JOIN,
-                KEY_W_PERIOD_COMMA,
-            ]
-            .iter()
-            .enumerate()
-            {
-                let slice: String = chars[idx * 8..(idx + 1) * 8].iter().collect();
-                let _ = decode_head16_u14(&slice, key)?;
-                weights_u14.insert((*key).to_string(), slice);
-            }
-        }
-        let (homophone_rules, translit_rules) = read_rules_section(&mut r, &pool)?;
-        let spaced_acronyms = r.read_pool_list(&pool)?;
-        let jinbu_verbs = r.read_pool_list(&pool)?;
-        if r.pos != raw.len() {
-            return Err(format!(
-                "SHION-U14 payload has {} trailing unread bytes",
-                raw.len() - r.pos
-            ));
-        }
-        let mut wordlists = BTreeMap::new();
-        if !spaced_acronyms.is_empty() {
-            wordlists.insert("phonetic.spaced_acronyms".to_string(), spaced_acronyms);
-        }
-        if !jinbu_verbs.is_empty() {
-            wordlists.insert("phonetic.jinbu_verbs".to_string(), jinbu_verbs);
-        }
-        return Ok((
-            ShionBrainSpec {
-                pack_version,
-                pack_id,
-                created_at_unix,
-                weights_u14,
-                homophone_rules,
-                translit_rules,
-                wordlists,
-                kv_tables: BTreeMap::new(),
-            },
-            pool_count,
-        ));
-    }
-
-    // Unified v3 format.
-    let pool_count = r.read_u32()? as usize;
-    if pool_count > 65_535 {
-        return Err(format!("invalid string pool count {pool_count}"));
-    }
-    let mut pool = Vec::with_capacity(pool_count);
-    for _ in 0..pool_count {
-        let slen = r.read_u16()? as usize;
-        pool.push(r.read_str_bytes(slen)?);
-    }
-    let pack_id = pool_get(&pool, pack_id_idx)?;
-
-    let w_count = r.read_u16()? as usize;
-    let mut weights_u14 = BTreeMap::new();
-    for _ in 0..w_count {
-        let k = pool_get(&pool, r.read_u16()?)?;
-        let v = pool_get(&pool, r.read_u16()?)?;
-        weights_u14.insert(k, v);
-    }
-    validate_weights_map(&weights_u14)?;
-
-    let (homophone_rules, translit_rules) = read_rules_section(&mut r, &pool)?;
-
-    let wl_count = r.read_u16()? as usize;
-    let mut wordlists = BTreeMap::new();
-    for _ in 0..wl_count {
-        let name = pool_get(&pool, r.read_u16()?)?;
-        let items = r.read_pool_list(&pool)?;
-        wordlists.insert(name, items);
-    }
-
-    let kv_count = r.read_u16()? as usize;
-    let mut kv_tables = BTreeMap::new();
-    for _ in 0..kv_count {
-        let name = pool_get(&pool, r.read_u16()?)?;
-        let p_count = r.read_u16()? as usize;
-        let mut pairs = Vec::with_capacity(p_count);
-        for _ in 0..p_count {
-            let k = pool_get(&pool, r.read_u16()?)?;
-            let v = pool_get(&pool, r.read_u16()?)?;
-            pairs.push((k, v));
-        }
-        kv_tables.insert(name, pairs);
-    }
-
-    if r.pos != raw.len() {
-        return Err(format!(
-            "SHION-U14 payload has {} trailing unread bytes",
-            raw.len() - r.pos
-        ));
-    }
-
-    Ok((
-        ShionBrainSpec {
-            pack_version,
-            pack_id,
-            created_at_unix,
-            weights_u14,
-            homophone_rules,
-            translit_rules,
-            wordlists,
-            kv_tables,
-        },
-        pool_count,
-    ))
-}
-
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().into()
-}
-
-fn hex_encode_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-/// Encodes a unified `ShionBrainSpec` into a compact, checksummed `SHION1:...` CJK-14bit string.
-pub fn encode_pack_u14(spec: &ShionBrainSpec) -> Result<String, String> {
-    encode_pack_u14_internal(spec, None)
-}
-
-/// Encodes and signs a `ShionBrainSpec` using HMAC-SHA256 for verified cloud OTA updates.
-pub fn encode_pack_u14_signed(spec: &ShionBrainSpec, hmac_key: &[u8]) -> Result<String, String> {
-    encode_pack_u14_internal(spec, Some(hmac_key))
-}
-
-fn encode_pack_u14_internal(
-    spec: &ShionBrainSpec,
-    hmac_key: Option<&[u8]>,
-) -> Result<String, String> {
-    let (raw, _unique) = serialize_spec_binary_v3(spec)?;
-    if raw.len() > MAX_RAW_PAYLOAD_BYTES {
-        return Err(format!(
-            "serialized pack exceeds {} bytes limit",
-            MAX_RAW_PAYLOAD_BYTES
-        ));
-    }
-
-    let digest = sha256_bytes(&raw);
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
-    encoder
-        .write_all(&raw)
-        .map_err(|e| format!("deflate encode failed: {e}"))?;
-    let compressed = encoder
-        .finish()
-        .map_err(|e| format!("deflate finish failed: {e}"))?;
-
-    let mut flags = FLAG_DEFLATE;
-    if hmac_key.is_some() {
-        flags |= FLAG_HMAC_SHA256;
-    }
-
-    let mut envelope = Vec::with_capacity(18 + compressed.len() + HMAC_SIG_LEN);
-    envelope.extend_from_slice(&ENVELOPE_MAGIC);
-    envelope.push(FORMAT_VERSION);
-    envelope.push(flags);
-    envelope.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    envelope.extend_from_slice(&digest[..CHECKSUM_LEN]);
-    envelope.extend_from_slice(&compressed);
-
-    if let Some(key) = hmac_key {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
-            .map_err(|e| format!("invalid HMAC key: {e}"))?;
-        mac.update(&envelope);
-        let tag = mac.finalize().into_bytes();
-        envelope.extend_from_slice(&tag);
-    }
-
-    encode_u14_bytes(&envelope)
-}
-
-/// Decodes and checksum-verifies a `SHION1:...` CJK-14bit Unicode brain pack string.
-pub fn decode_pack_u14(u14_text: &str) -> Result<DecodedPack, String> {
-    decode_pack_u14_verified(u14_text, None)
-}
-
-/// Decodes a `SHION1:...` pack and, when `hmac_key` is `Some`, enforces HMAC-SHA256 validation.
-pub fn decode_pack_u14_verified(
-    u14_text: &str,
-    hmac_key: Option<&[u8]>,
-) -> Result<DecodedPack, String> {
-    let (envelope, u14_chars) = decode_u14_bytes(u14_text)?;
-    let header_len = 4 + 1 + 1 + 4 + CHECKSUM_LEN;
-    if envelope.len() < header_len {
-        return Err("SHION-U14 envelope truncated".to_string());
-    }
-    if envelope[0..4] != ENVELOPE_MAGIC {
-        return Err("invalid SHION-U14 magic bytes".to_string());
-    }
-    let version = envelope[4];
-    if version < 1 || version > FORMAT_VERSION {
-        return Err(format!("unsupported SHION-U14 format version {version}"));
-    }
-    let flags = envelope[5];
-    let raw_len = u32::from_le_bytes([envelope[6], envelope[7], envelope[8], envelope[9]]) as usize;
-    if raw_len > MAX_RAW_PAYLOAD_BYTES {
-        return Err(format!(
-            "SHION-U14 raw payload length {raw_len} exceeds safety cap {MAX_RAW_PAYLOAD_BYTES}"
-        ));
-    }
-    let expected_checksum = &envelope[10..10 + CHECKSUM_LEN];
-    let is_signed = (flags & FLAG_HMAC_SHA256) != 0;
-
-    let body_end = if is_signed {
-        if envelope.len() < header_len + HMAC_SIG_LEN {
-            return Err("truncated SHION-U14 HMAC signature".to_string());
-        }
-        envelope.len() - HMAC_SIG_LEN
-    } else {
-        envelope.len()
-    };
-
-    if let Some(key) = hmac_key {
-        if !is_signed {
-            return Err("SHION-U14 pack is unsigned, but HMAC verification was required".to_string());
-        }
-        let sig = &envelope[body_end..];
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
-            .map_err(|e| format!("invalid HMAC key: {e}"))?;
-        mac.update(&envelope[..body_end]);
-        mac.verify_slice(sig)
-            .map_err(|_| "SHION-U14 HMAC-SHA256 signature verification failed".to_string())?;
-    }
-
-    let compressed = &envelope[header_len..body_end];
-    let raw = if (flags & FLAG_DEFLATE) != 0 {
-        let decoder = DeflateDecoder::new(compressed);
-        let mut limited = decoder.take((raw_len as u64) + 1);
-        let mut out = Vec::with_capacity(raw_len.min(256 * 1024));
-        limited
-            .read_to_end(&mut out)
-            .map_err(|e| format!("SHION-U14 deflate decode failed: {e}"))?;
-        if out.len() != raw_len {
-            return Err(format!(
-                "SHION-U14 decompressed length mismatch: expected {raw_len}, got {}",
-                out.len()
-            ));
-        }
-        out
-    } else {
-        if compressed.len() != raw_len {
-            return Err("SHION-U14 uncompressed length mismatch".to_string());
-        }
-        compressed.to_vec()
-    };
-
-    let full_digest = sha256_bytes(&raw);
-    if &full_digest[..CHECKSUM_LEN] != expected_checksum {
-        return Err(
-            "SHION-U14 SHA-256 checksum verification failed (pack corrupted or tampered)".to_string(),
-        );
-    }
-
-    let (spec, unique_strings) = deserialize_spec_binary(&raw, version)?;
-    let u14_utf8_bytes = SHION_U14_PREFIX.len() + u14_chars * 3;
-    Ok(DecodedPack {
-        spec,
-        sha256_hex: hex_encode_lower(&full_digest),
-        signed: is_signed,
-        raw_binary_bytes: raw.len(),
-        compressed_bytes: compressed.len(),
-        u14_chars,
-        u14_utf8_bytes,
-        unique_strings,
-    })
-}
-
-/// Formats a `SHION1:...` string into neatly wrapped lines (`width` CJK chars per line).
-pub fn wrap_u14_lines(u14_text: &str, width: usize) -> String {
-    let trimmed = u14_text.trim();
-    let body = trimmed.strip_prefix(SHION_U14_PREFIX).unwrap_or(trimmed);
-    let clean: Vec<char> = body.chars().filter(|c| !c.is_whitespace()).collect();
-    let step = width.max(16);
-    let mut out =
-        String::with_capacity(SHION_U14_PREFIX.len() + clean.len() * 3 + clean.len() / step + 4);
-    out.push_str(SHION_U14_PREFIX);
-    for (idx, ch) in clean.iter().enumerate() {
-        if idx > 0 && idx % step == 0 {
-            out.push('\n');
-        }
-        out.push(*ch);
-    }
-    out
-}
-
-/// Inspects a `SHION1:...` Unicode brain pack and returns a human/UI-friendly verification report.
-pub fn inspect_pack_u14(u14_text: &str) -> Result<PackInspectReport, String> {
-    let decoded = decode_pack_u14(u14_text)?;
-    let weights = ModeAWeights::from_map(&decoded.spec.weights_u14)?;
-    let ribbon = decoded.spec.homophone_weights_ribbon();
-    let ribbon_chars = ribbon.chars().count();
-    let preview: String = ribbon.chars().take(32).collect();
-    let has_custom_scoring = decoded.spec.weights_u14.contains_key(KEY_W_LEXICON_SCORING);
-    let has_custom_disfluency = [
-        KEY_W_RANHOU_DROP,
-        KEY_W_YIGE_DROP,
-        KEY_W_PERIOD_JOIN,
-        KEY_W_PERIOD_COMMA,
-        KEY_W_BUDUI_EVAL,
-        KEY_W_DISCOURSE_FILLER,
-    ]
-    .iter()
-    .any(|k| decoded.spec.weights_u14.contains_key(*k));
-    let spaced_acronym_count = decoded
-        .spec
-        .wordlists
-        .get("phonetic.spaced_acronyms")
-        .map_or(0, Vec::len);
-    let jinbu_verb_count = decoded
-        .spec
-        .wordlists
-        .get("phonetic.jinbu_verbs")
-        .map_or(0, Vec::len);
-
-    Ok(PackInspectReport {
-        pack_id: decoded.spec.pack_id.clone(),
-        pack_version: decoded.spec.pack_version,
-        created_at_unix: decoded.spec.created_at_unix,
-        sha256_hex: decoded.sha256_hex,
-        signed: decoded.signed,
-        scoring_weights_u14: weights.lexicon_scoring.to_unicode_u14(),
-        has_custom_scoring_weights: has_custom_scoring,
-        disfluency_weights_u14: weights.disfluency_ribbon_u14(),
-        has_custom_disfluency_weights: has_custom_disfluency,
-        all_weights_u14: weights.full_ribbon_u14(),
-        mode_a_heads_count: decoded.spec.weights_u14.len().max(7),
-        homophone_rule_count: decoded.spec.homophone_rules.len(),
-        translit_rule_count: decoded.spec.translit_rules.len(),
-        spaced_acronym_count,
-        jinbu_verb_count,
-        wordlist_count: decoded.spec.wordlists.len(),
-        wordlist_entry_count: decoded.spec.total_wordlist_entries(),
-        kv_table_count: decoded.spec.kv_tables.len(),
-        unique_strings: decoded.unique_strings,
-        raw_binary_bytes: decoded.raw_binary_bytes,
-        compressed_bytes: decoded.compressed_bytes,
-        u14_chars: decoded.u14_chars,
-        u14_utf8_bytes: decoded.u14_utf8_bytes,
-        u14_utf16_bytes: SHION_U14_PREFIX.len() * 2 + decoded.u14_chars * 2,
-        homophone_weights_ribbon_chars: ribbon_chars,
-        homophone_weights_ribbon_preview: preview,
-    })
-}
-
-// ---------------------------------------------------------------------------
 // Layered Merge & Pre-Indexed Typed Runtime Brain (Zero Hot-Loop Overhead)
 // ---------------------------------------------------------------------------
 
 /// Merges a personal/overlay brain pack on top of a base brain pack.
-/// - `weights_u14`: overlay keys replace matching base heads.
+/// - `weights` / legacy `weights_u14`: overlay heads replace matching base heads (canonicalized to named `weights`).
 /// - `homophone_rules` / `translit_rules`: supports `disabled: true` tombstones + replace/append.
 /// - `wordlists`: order-preserving deduplicated union (uppercasing `phonetic.spaced_acronyms`).
 /// - `kv_tables`: replace matching keys in-place or append new pairs.
 pub fn merge_brains(base: &ShionBrainSpec, overlay: &ShionBrainSpec) -> ShionBrainSpec {
-    let mut weights_u14 = base.weights_u14.clone();
-    for (k, v) in &overlay.weights_u14 {
-        weights_u14.insert(k.clone(), v.clone());
+    let mut merged_u14 = base.resolve_weights_u14_map().unwrap_or_else(|_| base.weights_u14.clone());
+    let overlay_u14 = overlay
+        .resolve_weights_u14_map()
+        .unwrap_or_else(|_| overlay.weights_u14.clone());
+    for (k, v) in overlay_u14 {
+        merged_u14.insert(k, v);
+    }
+
+    let mut weights = BTreeMap::new();
+    let mut weights_u14 = BTreeMap::new();
+    for (head, u14) in merged_u14 {
+        if let Ok(named) = decode_u14_head_to_named(&head, &u14) {
+            weights.insert(head, named);
+        } else {
+            weights_u14.insert(head, u14);
+        }
     }
 
     let mut homophone_rules = base.homophone_rules.clone();
@@ -1891,6 +518,7 @@ pub fn merge_brains(base: &ShionBrainSpec, overlay: &ShionBrainSpec) -> ShionBra
         pack_version: base.pack_version,
         pack_id: base.pack_id.clone(),
         created_at_unix: base.created_at_unix.max(overlay.created_at_unix),
+        weights,
         weights_u14,
         homophone_rules,
         translit_rules,
@@ -2041,6 +669,8 @@ pub struct HlPackRuntimeStatus {
     pub wordlist_entry_count: usize,
     pub kv_table_count: usize,
     pub mode_a_heads_count: usize,
+    pub builtin_format: String,
+    pub builtin_binary_bytes: usize,
     pub builtin_u14_chars: usize,
     pub builtin_u14_utf8_bytes: usize,
     pub active_sha256_hex: String,
@@ -2077,9 +707,9 @@ impl ShionBrain {
     ) -> Self {
         let merged = match personal {
             Some(overlay) => merge_brains(base, overlay),
-            None => base.clone(),
+            None => base.canonicalized().unwrap_or_else(|_| base.clone()),
         };
-        let weights = ModeAWeights::from_map(&merged.weights_u14).unwrap_or_default();
+        let weights = ModeAWeights::from_spec(&merged).unwrap_or_default();
 
         let homophone_rules = merged
             .homophone_rules
@@ -2233,13 +863,8 @@ impl ShionBrain {
         let active_sha256_hex = serialize_spec_binary_v3(&merged)
             .map(|(raw, _)| hex_encode_lower(&sha256_bytes(&raw)))
             .unwrap_or_default();
-        let builtin_u14_chars = SHION_BRAIN_U14
-            .trim()
-            .strip_prefix(SHION_U14_PREFIX)
-            .unwrap_or(SHION_BRAIN_U14)
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .count();
+        let builtin_binary_bytes = SHION_BRAIN_BIN.len();
+        let builtin_u14_chars = u14_chars_for_envelope_bytes(builtin_binary_bytes);
 
         let status = HlPackRuntimeStatus {
             active_pack_id: merged.pack_id.clone(),
@@ -2255,7 +880,13 @@ impl ShionBrain {
             wordlist_count: merged.wordlists.len(),
             wordlist_entry_count: merged.total_wordlist_entries(),
             kv_table_count: merged.kv_tables.len(),
-            mode_a_heads_count: merged.weights_u14.len().max(7),
+            mode_a_heads_count: merged
+                .weights
+                .len()
+                .max(merged.weights_u14.len())
+                .max(7),
+            builtin_format: PackFormat::Binary.as_str().to_string(),
+            builtin_binary_bytes,
             builtin_u14_chars,
             builtin_u14_utf8_bytes: SHION_U14_PREFIX.len() + builtin_u14_chars * 3,
             active_sha256_hex,
@@ -2282,11 +913,11 @@ impl ShionBrain {
 static BUILTIN_BRAIN_CACHE: OnceLock<ShionBrainSpec> = OnceLock::new();
 static ACTIVE_BRAIN_STORE: OnceLock<RwLock<Arc<ShionBrain>>> = OnceLock::new();
 
-/// Decodes and caches the compiled-in single-file `SHION-U14` unified brain specification.
+/// Decodes, verifies, and caches the compiled-in `OUT_DIR/shion_brain.bin` unified brain pack.
 pub fn builtin_brain_spec() -> &'static ShionBrainSpec {
     BUILTIN_BRAIN_CACHE.get_or_init(|| {
-        decode_pack_u14(SHION_BRAIN_U14)
-            .expect("built-in SHION_BRAIN_U14 pack must always decode cleanly")
+        decode_pack_bin(SHION_BRAIN_BIN)
+            .expect("built-in shion_brain.bin pack must always decode and pass checksum verification")
             .spec
     })
 }
@@ -2324,13 +955,13 @@ pub fn hl_packs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(HL_PACKS_DIR_NAME)
 }
 
-fn write_atomic_utf8(path: &Path, content: &str) -> Result<(), String> {
+fn write_atomic_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("u14.tmp");
-    fs::write(&tmp, content.as_bytes())
+    let tmp = path.with_extension("pack.tmp");
+    fs::write(&tmp, content)
         .map_err(|e| format!("failed to write temporary pack {}: {e}", tmp.display()))?;
     #[cfg(target_os = "windows")]
     if path.exists() {
@@ -2341,31 +972,29 @@ fn write_atomic_utf8(path: &Path, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Loads optional `shion_brain_override.u14` (or legacy `builtin_override.u14`) and `personal.u14`
-/// from `<data_dir>/hl_packs/`. Never panics or aborts startup.
+/// Loads optional base override (`shion_brain_override.bin` / `shion_brain_override.u14` /
+/// legacy `builtin_override.u14`) and personal overlay (`personal.bin` / `personal.u14`) from
+/// `<data_dir>/hl_packs/`. Invalid, truncated, corrupted, or stale packs are rejected with a
+/// clear diagnostic in `status.last_warning` and never abort startup.
 pub fn init_runtime_packs(data_dir: &Path) -> HlPackRuntimeStatus {
     let dir = hl_packs_dir(data_dir);
     let builtin = builtin_brain_spec();
     let mut warnings: Vec<String> = Vec::new();
 
     let (base_spec, has_builtin_override) = {
-        let primary = dir.join(BRAIN_OVERRIDE_FILENAME);
-        let legacy = dir.join(LEGACY_BUILTIN_OVERRIDE_FILENAME);
-        let chosen = if primary.exists() {
-            Some(primary)
-        } else if legacy.exists() {
-            Some(legacy)
-        } else {
-            None
-        };
-        if let Some(override_path) = chosen {
+        let candidates = [
+            dir.join(BRAIN_OVERRIDE_BIN_FILENAME),
+            dir.join(BRAIN_OVERRIDE_FILENAME),
+            dir.join(LEGACY_BUILTIN_OVERRIDE_FILENAME),
+        ];
+        if let Some(override_path) = candidates.into_iter().find(|p| p.exists()) {
             let fname = override_path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .unwrap_or(BRAIN_OVERRIDE_FILENAME);
-            match fs::read_to_string(&override_path)
+                .unwrap_or(BRAIN_OVERRIDE_BIN_FILENAME);
+            match fs::read(&override_path)
                 .map_err(|e| format!("read {}: {e}", override_path.display()))
-                .and_then(|txt| decode_pack_u14(&txt))
+                .and_then(|bytes| decode_pack_auto_verified(&bytes, None))
             {
                 Ok(decoded) if decoded.spec.pack_version >= builtin.pack_version => {
                     (decoded.spec, true)
@@ -2388,15 +1017,22 @@ pub fn init_runtime_packs(data_dir: &Path) -> HlPackRuntimeStatus {
     };
 
     let personal_spec = {
-        let personal_path = dir.join(PERSONAL_PACK_FILENAME);
-        if personal_path.exists() {
-            match fs::read_to_string(&personal_path)
+        let candidates = [
+            dir.join(PERSONAL_PACK_BIN_FILENAME),
+            dir.join(PERSONAL_PACK_FILENAME),
+        ];
+        if let Some(personal_path) = candidates.into_iter().find(|p| p.exists()) {
+            let fname = personal_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(PERSONAL_PACK_FILENAME);
+            match fs::read(&personal_path)
                 .map_err(|e| format!("read {}: {e}", personal_path.display()))
-                .and_then(|txt| decode_pack_u14(&txt))
+                .and_then(|bytes| decode_pack_auto_verified(&bytes, None))
             {
                 Ok(decoded) => Some(decoded.spec),
                 Err(err) => {
-                    warnings.push(format!("ignored invalid personal.u14: {err}"));
+                    warnings.push(format!("ignored invalid {fname}: {err}"));
                     None
                 }
             }
@@ -2430,8 +1066,12 @@ pub fn apply_personal_pack_u14(
 ) -> Result<HlPackRuntimeStatus, String> {
     let decoded = decode_pack_u14(pack_u14)?;
     let normalized = wrap_u14_lines(pack_u14, 80);
+    let bin_path = hl_packs_dir(data_dir).join(PERSONAL_PACK_BIN_FILENAME);
+    if bin_path.exists() {
+        let _ = fs::remove_file(&bin_path);
+    }
     let path = hl_packs_dir(data_dir).join(PERSONAL_PACK_FILENAME);
-    write_atomic_utf8(&path, &normalized)?;
+    write_atomic_bytes(&path, normalized.as_bytes())?;
     let status = init_runtime_packs(data_dir);
     if status.has_personal_overlay {
         Ok(status)
@@ -2451,12 +1091,45 @@ pub fn apply_personal_pack_u14(
     }
 }
 
-/// Removes `<data_dir>/hl_packs/personal.u14` (if present) and hot-reloads the base brain.
+/// Validates, atomically persists to `<data_dir>/hl_packs/personal.bin`, and hot-reloads a user binary pack.
+pub fn apply_personal_pack_bin(
+    data_dir: &Path,
+    pack_bin: &[u8],
+) -> Result<HlPackRuntimeStatus, String> {
+    let decoded = decode_pack_bin(pack_bin)?;
+    let u14_path = hl_packs_dir(data_dir).join(PERSONAL_PACK_FILENAME);
+    if u14_path.exists() {
+        let _ = fs::remove_file(&u14_path);
+    }
+    let path = hl_packs_dir(data_dir).join(PERSONAL_PACK_BIN_FILENAME);
+    write_atomic_bytes(&path, pack_bin)?;
+    let status = init_runtime_packs(data_dir);
+    if status.has_personal_overlay {
+        Ok(status)
+    } else {
+        let base = builtin_brain_spec();
+        let loaded = Arc::new(ShionBrain::from_specs(
+            base,
+            Some(&decoded.spec),
+            false,
+            None,
+        ));
+        let st = loaded.status.clone();
+        if let Ok(mut guard) = active_store().write() {
+            *guard = loaded;
+        }
+        Ok(st)
+    }
+}
+
+/// Removes `<data_dir>/hl_packs/personal.{bin,u14}` (if present) and hot-reloads the base brain.
 pub fn clear_personal_pack(data_dir: &Path) -> Result<HlPackRuntimeStatus, String> {
-    let path = hl_packs_dir(data_dir).join(PERSONAL_PACK_FILENAME);
-    if path.exists() {
-        fs::remove_file(&path)
-            .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+    for fname in [PERSONAL_PACK_BIN_FILENAME, PERSONAL_PACK_FILENAME] {
+        let path = hl_packs_dir(data_dir).join(fname);
+        if path.exists() {
+            fs::remove_file(&path)
+                .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+        }
     }
     Ok(init_runtime_packs(data_dir))
 }
@@ -2470,9 +1143,23 @@ pub fn export_active_pack_u14(include_builtin: bool) -> Result<String, String> {
     } else if let Some(ref personal) = loaded.personal_spec {
         personal
     } else {
-        return Err("no personal.u14 overlay pack is currently loaded".to_string());
+        return Err("no personal overlay pack is currently loaded".to_string());
     };
     encode_pack_u14(spec)
+}
+
+/// Exports either the active personal overlay pack (`include_builtin = false`) or the full
+/// merged brain pack (`include_builtin = true`) as a compact `SHU1` v3 compressed binary pack.
+pub fn export_active_pack_bin(include_builtin: bool) -> Result<Vec<u8>, String> {
+    let loaded = active_brain();
+    let spec = if include_builtin {
+        &loaded.merged_spec
+    } else if let Some(ref personal) = loaded.personal_spec {
+        personal
+    } else {
+        return Err("no personal overlay pack is currently loaded".to_string());
+    };
+    encode_pack_bin(spec)
 }
 
 /// In-memory override helper for offline `shion_hl_bench verify-pack` and unit tests.
@@ -2606,12 +1293,13 @@ mod tests {
     }
 
     #[test]
-    fn mode_b_v3_shion_u14_roundtrips_and_rejects_tampering_and_bad_hmac() {
+    fn mode_b_v3_shion_bin_and_u14_roundtrip_and_reject_tampering_and_bad_hmac() {
         let mut spec = ShionBrainSpec {
             pack_version: 3,
             pack_id: "test-unified-brain".to_string(),
             created_at_unix: 1_767_023_500,
-            weights_u14: ModeAWeights::default().to_map(),
+            weights: ModeAWeights::default().to_named_map(),
+            weights_u14: BTreeMap::new(),
             homophone_rules: vec![HomophoneRuleSpec {
                 wrong: "旧片".to_string(),
                 right: "纠偏".to_string(),
@@ -2653,20 +1341,33 @@ mod tests {
         );
 
         let key = b"shion-slow-loop-signing-key";
-        let signed_u14 = encode_pack_u14_signed(&spec, key).expect("encode signed");
+        let signed_bin = encode_pack_bin_signed(&spec, key).expect("encode signed bin");
+        let signed_u14 = encode_pack_u14_signed(&spec, key).expect("encode signed u14");
+        assert!(signed_bin.starts_with(&ENVELOPE_MAGIC));
         assert!(signed_u14.starts_with(SHION_U14_PREFIX));
 
+        let decoded_bin = decode_pack_bin_verified(&signed_bin, Some(key)).expect("decode bin");
         let wrapped = wrap_u14_lines(&signed_u14, 16);
-        let decoded = decode_pack_u14_verified(&wrapped, Some(key)).expect("decode verified");
-        assert!(decoded.signed);
-        assert_eq!(decoded.spec, spec);
+        let decoded_u14 = decode_pack_u14_verified(&wrapped, Some(key)).expect("decode u14");
+        assert!(decoded_bin.signed && decoded_u14.signed);
+        assert_eq!(decoded_bin.spec, spec);
+        assert_eq!(decoded_u14.spec, spec);
+        assert_eq!(decoded_bin.sha256_hex, decoded_u14.sha256_hex);
 
+        assert!(decode_pack_bin_verified(&signed_bin, Some(b"wrong-key")).is_err());
         assert!(decode_pack_u14_verified(&wrapped, Some(b"wrong-key")).is_err());
 
-        let unsigned_u14 = encode_pack_u14(&spec).expect("encode unsigned");
+        let unsigned_bin = encode_pack_bin(&spec).expect("encode unsigned bin");
+        let unsigned_u14 = encode_pack_u14(&spec).expect("encode unsigned u14");
+        assert!(decode_pack_bin_verified(&unsigned_bin, Some(key)).is_err());
         assert!(decode_pack_u14_verified(&unsigned_u14, Some(key)).is_err());
 
-        // Single-character flip triggers checksum failure.
+        // Single-byte flip in binary and single-char flip in U14 both fail integrity verification.
+        let mut tampered_bin = unsigned_bin.clone();
+        let mid_b = tampered_bin.len() / 2;
+        tampered_bin[mid_b] ^= 0x01;
+        assert!(decode_pack_bin(&tampered_bin).is_err());
+
         let mut chars: Vec<char> = unsigned_u14.chars().collect();
         let mid = SHION_U14_PREFIX.len() + 6;
         let orig = chars[mid] as u32;
@@ -2678,6 +1379,121 @@ mod tests {
         .unwrap();
         let tampered: String = chars.into_iter().collect();
         assert!(decode_pack_u14(&tampered).is_err());
+    }
+
+    #[test]
+    fn corrupted_truncated_and_incompatible_version_packs_rejected_with_clear_errors() {
+        let valid_bin = SHION_BRAIN_BIN.to_vec();
+        assert!(decode_pack_bin(&valid_bin).is_ok());
+
+        // 1. Truncated header
+        let err = decode_pack_bin(&valid_bin[..10]).unwrap_err();
+        assert!(err.contains("truncated"), "unexpected err: {err}");
+
+        // 2. Bad magic
+        let mut bad_magic = valid_bin.clone();
+        bad_magic[0] = b'X';
+        let err = decode_pack_bin(&bad_magic).unwrap_err();
+        assert!(err.contains("magic"), "unexpected err: {err}");
+
+        // 3. Incompatible format versions (0 and 99)
+        let mut v0 = valid_bin.clone();
+        v0[4] = 0;
+        let err = decode_pack_bin(&v0).unwrap_err();
+        assert!(err.contains("unsupported") && err.contains("version"), "unexpected err: {err}");
+
+        let mut v99 = valid_bin.clone();
+        v99[4] = 99;
+        let err = decode_pack_bin(&v99).unwrap_err();
+        assert!(err.contains("unsupported") && err.contains("version"), "unexpected err: {err}");
+
+        // 4. Unknown header flags
+        let mut bad_flags = valid_bin.clone();
+        bad_flags[5] |= 0x80;
+        let err = decode_pack_bin(&bad_flags).unwrap_err();
+        assert!(err.contains("flags"), "unexpected err: {err}");
+
+        // 5. Truncated compressed body
+        let err = decode_pack_bin(&valid_bin[..valid_bin.len() - 12]).unwrap_err();
+        assert!(
+            err.contains("deflate") || err.contains("length"),
+            "unexpected err: {err}"
+        );
+
+        // 6. Corrupted checksum byte
+        let mut bad_sum = valid_bin.clone();
+        bad_sum[10] ^= 0xFF;
+        let err = decode_pack_bin(&bad_sum).unwrap_err();
+        assert!(err.contains("checksum"), "unexpected err: {err}");
+
+        // 7. Mismatched raw_len header
+        let mut bad_len = valid_bin.clone();
+        bad_len[6] ^= 0x01;
+        let err = decode_pack_bin(&bad_len).unwrap_err();
+        assert!(err.contains("length"), "unexpected err: {err}");
+
+        // 8. Auto-detect rejects random garbage
+        let err = decode_pack_auto_verified(b"not a valid pack", None).unwrap_err();
+        assert!(err.contains("unrecognized"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn json_weight_key_reordering_produces_bit_exact_identical_binary_and_rejects_bad_features() {
+        let json_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shion_brain.json");
+        let json_text = fs::read_to_string(&json_path).expect("read shion_brain.json");
+        let canonical: ShionBrainSpec = serde_json::from_str(&json_text).expect("parse json");
+
+        // Build a JSON where every weight head's keys are reversed alphabetically.
+        let mut val: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+        let weights_obj = val.get_mut("weights").unwrap().as_object_mut().unwrap();
+        let mut reversed_heads = serde_json::Map::new();
+        let head_keys: Vec<String> = weights_obj.keys().rev().cloned().collect();
+        for hk in head_keys {
+            let feats = weights_obj.get(&hk).unwrap().as_object().unwrap();
+            let mut rev_feats = serde_json::Map::new();
+            for fk in feats.keys().rev() {
+                rev_feats.insert(fk.clone(), feats.get(fk).unwrap().clone());
+            }
+            reversed_heads.insert(hk, serde_json::Value::Object(rev_feats));
+        }
+        val["weights"] = serde_json::Value::Object(reversed_heads);
+
+        let reordered_json = serde_json::to_string(&val).unwrap();
+        let reordered: ShionBrainSpec = serde_json::from_str(&reordered_json).unwrap();
+
+        let bin_a = encode_pack_bin(&canonical).expect("encode canonical");
+        let bin_b = encode_pack_bin(&reordered).expect("encode reordered");
+        assert_eq!(bin_a, bin_b, "JSON key order must never affect encoded binary bytes");
+
+        // Reject unknown/typo feature name.
+        let mut bad_unknown = canonical.clone();
+        bad_unknown
+            .weights
+            .get_mut(KEY_W_RANHOU_DROP)
+            .unwrap()
+            .insert("nonexistent_feature_typo".to_string(), 1.0);
+        let err = encode_pack_bin(&bad_unknown).unwrap_err();
+        assert!(err.contains("unknown feature"), "unexpected err: {err}");
+
+        // Reject missing required feature.
+        let mut bad_missing = canonical.clone();
+        bad_missing
+            .weights
+            .get_mut(KEY_W_RANHOU_DROP)
+            .unwrap()
+            .remove("has_chrono_seq");
+        let err = encode_pack_bin(&bad_missing).unwrap_err();
+        assert!(err.contains("missing required feature"), "unexpected err: {err}");
+
+        // Reject out-of-range weight.
+        let mut bad_range = canonical.clone();
+        bad_range
+            .weights
+            .get_mut(KEY_W_RANHOU_DROP)
+            .unwrap()
+            .insert("bias".to_string(), 9.9);
+        let err = encode_pack_bin(&bad_range).unwrap_err();
+        assert!(err.contains("outside q7 range"), "unexpected err: {err}");
     }
 
     fn with_thread_local_overlay<F: FnOnce()>(overlay: &ShionBrainSpec, f: F) {
@@ -2695,14 +1511,16 @@ mod tests {
     }
 
     #[test]
-    fn personal_u14_hot_reloads_rules_wordlists_and_mode_a_weights_isolated() {
+    fn personal_overlay_hot_reloads_rules_wordlists_and_mode_a_weights_isolated() {
         let mut conservative = ModeAWeights::default();
         conservative.ranhou_drop[0] = -5.0;
 
+        // Also verifies legacy `weights_u14`-only personal overlays continue to work seamlessly.
         let mut overlay = ShionBrainSpec {
             pack_version: 3,
             pack_id: "isolated-unified-test".to_string(),
             created_at_unix: 1_767_023_600,
+            weights: BTreeMap::new(),
             weights_u14: BTreeMap::from([(
                 KEY_W_RANHOU_DROP.to_string(),
                 encode_q7_weights(&conservative.ranhou_drop),
@@ -2803,13 +1621,12 @@ mod tests {
             assert!(disabled_check.text.contains("人员排版"), "got {}", disabled_check.text);
         });
 
-        // Verify unused mut lint stays clean.
         overlay.pack_version = 4;
         assert_eq!(overlay.pack_version, 4);
     }
 
     #[test]
-    fn disk_personal_u14_hot_reload_export_and_corrupt_fallback() {
+    fn disk_personal_bin_and_u14_hot_reload_export_and_corrupt_fallback() {
         let _guard = RUNTIME_PACK_TEST_LOCK.lock().unwrap();
         let tmp_dir = std::env::temp_dir().join(format!(
             "shion_brain_disk_hot_reload_{}",
@@ -2821,6 +1638,7 @@ mod tests {
             pack_version: 3,
             pack_id: "user-personal-brain".to_string(),
             created_at_unix: 1_767_023_700,
+            weights: BTreeMap::new(),
             weights_u14: BTreeMap::new(),
             homophone_rules: vec![HomophoneRuleSpec {
                 wrong: "旧片".to_string(),
@@ -2842,16 +1660,42 @@ mod tests {
             wordlists: BTreeMap::new(),
             kv_tables: BTreeMap::new(),
         };
-        let personal_u14 = encode_pack_u14(&personal).expect("encode personal");
+
+        // 1. Apply legacy U14 personal pack and export both U14 & Binary.
+        let personal_u14 = encode_pack_u14(&personal).expect("encode personal u14");
         let st = apply_personal_pack_u14(&tmp_dir, &personal_u14).expect("apply personal.u14");
         assert!(st.has_personal_overlay);
+        assert_eq!(st.builtin_format, "bin");
         assert_eq!(st.personal_pack_id.as_deref(), Some("user-personal-brain"));
         assert!(hl_packs_dir(&tmp_dir).join(PERSONAL_PACK_FILENAME).exists());
 
-        let exported = export_active_pack_u14(false).expect("export personal");
-        assert_eq!(decode_pack_u14(&exported).unwrap().spec, personal);
+        let exported_u14 = export_active_pack_u14(false).expect("export personal u14");
+        let exported_bin = export_active_pack_bin(false).expect("export personal bin");
+        assert_eq!(decode_pack_u14(&exported_u14).unwrap().spec, personal);
+        assert_eq!(decode_pack_bin(&exported_bin).unwrap().spec, personal);
 
-        // Corrupt file on disk produces warning and safely falls back.
+        // 2. Apply binary personal pack and verify seamless reload.
+        let st_bin = apply_personal_pack_bin(&tmp_dir, &exported_bin).expect("apply personal.bin");
+        assert!(st_bin.has_personal_overlay);
+        assert!(hl_packs_dir(&tmp_dir).join(PERSONAL_PACK_BIN_FILENAME).exists());
+        assert!(!hl_packs_dir(&tmp_dir).join(PERSONAL_PACK_FILENAME).exists());
+
+        // 3. Corrupt binary file on disk produces clear warning and safely falls back.
+        fs::write(
+            hl_packs_dir(&tmp_dir).join(PERSONAL_PACK_BIN_FILENAME),
+            b"SHU1\x63\x01truncated",
+        )
+        .unwrap();
+        let fallback_bin = init_runtime_packs(&tmp_dir);
+        assert!(!fallback_bin.has_personal_overlay);
+        assert!(fallback_bin
+            .last_warning
+            .as_deref()
+            .is_some_and(|w| w.contains("personal.bin") && w.contains("truncated")));
+
+        let _ = clear_personal_pack(&tmp_dir).expect("clear personal bin");
+
+        // 4. Corrupt U14 file on disk produces warning and safely falls back.
         fs::write(
             hl_packs_dir(&tmp_dir).join(PERSONAL_PACK_FILENAME),
             "SHION1:一二三四五六",
@@ -2868,26 +1712,50 @@ mod tests {
     }
 
     #[test]
-    fn builtin_shion_brain_u14_stays_in_sync_with_canonical_json_source() {
+    fn builtin_shion_brain_bin_matches_json_and_u14_across_all_104_weights_and_rules() {
         let json_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/shion_brain.json");
         let json_text = fs::read_to_string(&json_path)
             .expect("canonical src-tauri/assets/shion_brain.json must exist");
         let json_spec: ShionBrainSpec =
             serde_json::from_str(&json_text).expect("parse shion_brain.json");
-        let decoded = decode_pack_u14(SHION_BRAIN_U14).expect("decode SHION_BRAIN_U14");
+
+        // Ensure canonical JSON uses readable named `weights` and no opaque `weights_u14`.
+        assert_eq!(json_spec.weights.len(), 7);
+        assert!(json_spec.weights_u14.is_empty());
+
+        let decoded_bin = decode_pack_bin(SHION_BRAIN_BIN).expect("decode embedded shion_brain.bin");
+        let exported_u14 = encode_pack_u14(&json_spec).expect("export U14 from JSON");
+        let decoded_u14 = decode_pack_u14(&exported_u14).expect("decode exported U14");
+
+        assert_eq!(decoded_bin.spec, json_spec);
+        assert_eq!(decoded_u14.spec, json_spec);
+        assert_eq!(decoded_bin.sha256_hex, decoded_u14.sha256_hex);
         assert_eq!(
-            decoded.spec, json_spec,
-            "SHION_BRAIN_U14 is out of sync with assets/shion_brain.json; re-run shion_hl_bench pack"
+            ModeAWeights::from_spec(&decoded_bin.spec).unwrap(),
+            ModeAWeights::from_spec(&decoded_u14.spec).unwrap()
         );
-        assert_eq!(decoded.spec.weights_u14.len(), 7);
-        assert_eq!(decoded.spec.homophone_rules.len(), 34);
-        assert_eq!(decoded.spec.translit_rules.len(), 107);
-        assert_eq!(decoded.spec.wordlists.len(), 64);
-        assert_eq!(decoded.spec.kv_tables.len(), 1);
+        assert_eq!(
+            ModeAWeights::from_spec(&decoded_bin.spec).unwrap(),
+            ModeAWeights::default()
+        );
+
+        // Verify all 104 parameters exist by name across all 7 heads.
+        let total_params: usize = decoded_bin.spec.weights.values().map(BTreeMap::len).sum();
+        assert_eq!(total_params, 104);
+        assert_eq!(decoded_bin.spec.homophone_rules.len(), 34);
+        assert_eq!(decoded_bin.spec.translit_rules.len(), 107);
+        assert_eq!(decoded_bin.spec.wordlists.len(), 64);
+        assert_eq!(decoded_bin.spec.kv_tables.len(), 1);
+        assert!(
+            SHION_BRAIN_BIN.len() < decoded_u14.u14_utf8_bytes,
+            "embedded binary ({} B) must be smaller than U14 UTF-8 ({} B)",
+            SHION_BRAIN_BIN.len(),
+            decoded_u14.u14_utf8_bytes
+        );
     }
 
     #[test]
-    fn builtin_override_version_gate_rejects_stale_and_accepts_newer() {
+    fn builtin_override_version_gate_rejects_stale_and_accepts_newer_bin_and_u14() {
         let _guard = RUNTIME_PACK_TEST_LOCK.lock().unwrap();
         let tmp_dir = std::env::temp_dir().join(format!(
             "shion_brain_override_gate_{}",
@@ -2899,8 +1767,8 @@ mod tests {
 
         let mut stale = builtin_brain_spec().clone();
         stale.pack_version = 0;
-        let stale_u14 = encode_pack_u14(&stale).unwrap();
-        fs::write(packs_dir.join(BRAIN_OVERRIDE_FILENAME), stale_u14).unwrap();
+        let stale_bin = encode_pack_bin(&stale).unwrap();
+        fs::write(packs_dir.join(BRAIN_OVERRIDE_BIN_FILENAME), stale_bin).unwrap();
         let st_stale = init_runtime_packs(&tmp_dir);
         assert!(!st_stale.has_builtin_override);
         assert!(st_stale
@@ -2911,12 +1779,21 @@ mod tests {
         let mut newer = builtin_brain_spec().clone();
         newer.pack_version = builtin_brain_spec().pack_version + 1;
         newer.pack_id = "shion-brain-ota-v4".to_string();
-        let newer_u14 = encode_pack_u14(&newer).unwrap();
-        fs::write(packs_dir.join(BRAIN_OVERRIDE_FILENAME), newer_u14).unwrap();
+        let newer_bin = encode_pack_bin(&newer).unwrap();
+        fs::write(packs_dir.join(BRAIN_OVERRIDE_BIN_FILENAME), newer_bin).unwrap();
         let st_newer = init_runtime_packs(&tmp_dir);
         assert!(st_newer.has_builtin_override);
         assert_eq!(st_newer.active_pack_id, "shion-brain-ota-v4");
         assert_eq!(st_newer.base_version, newer.pack_version);
+
+        // Removing .bin and placing legacy .u14 override also works seamlessly.
+        fs::remove_file(packs_dir.join(BRAIN_OVERRIDE_BIN_FILENAME)).unwrap();
+        newer.pack_id = "shion-brain-ota-v4-u14".to_string();
+        let newer_u14 = encode_pack_u14(&newer).unwrap();
+        fs::write(packs_dir.join(BRAIN_OVERRIDE_FILENAME), newer_u14).unwrap();
+        let st_u14 = init_runtime_packs(&tmp_dir);
+        assert!(st_u14.has_builtin_override);
+        assert_eq!(st_u14.active_pack_id, "shion-brain-ota-v4-u14");
 
         let _ = fs::remove_dir_all(&tmp_dir);
         set_eval_pack_override(None);

@@ -1,5 +1,5 @@
-mod shion_brain_u14;
 pub mod brain;
+pub mod brain_codec;
 pub mod disfluency;
 pub mod normalize_format;
 pub mod phonetic_lexicon;
