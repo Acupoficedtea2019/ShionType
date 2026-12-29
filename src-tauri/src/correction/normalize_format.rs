@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::correction::brain::{active_brain, FormatTables};
 use crate::domain::PunctuationStyle;
 
 use super::types::{AppliedEdit, CorrectionInput, EditOpKind, ProtectionMask};
@@ -15,6 +16,9 @@ pub fn apply_normalization_and_formatting(
         return (raw.to_string(), Vec::new());
     }
 
+    let brain = active_brain();
+    let tables = &brain.format;
+
     let mut current = raw.to_string();
     let mut locked = mask.locked_byte_ranges.clone();
     locked.sort_unstable_by_key(|r| (r.start, r.end));
@@ -22,7 +26,8 @@ pub fn apply_normalization_and_formatting(
 
     // 1. Spoken punctuation first so clause breaks ("逗号"/"句号"/"换行") separate adjacent numbers cleanly.
     if input.enable_spoken_punct && input.punctuation_style != PunctuationStyle::RawNoPunct {
-        let (next, next_locked, mut punct_edits) = apply_spoken_punctuation(&current, &locked);
+        let (next, next_locked, mut punct_edits) =
+            apply_spoken_punctuation(&current, &locked, tables);
         current = next;
         locked = next_locked;
         edits.append(&mut punct_edits);
@@ -35,6 +40,7 @@ pub fn apply_normalization_and_formatting(
             &locked,
             input.enable_thousands_sep,
             input.enable_24h_time,
+            tables,
         );
         current = next;
         locked = next_locked;
@@ -47,7 +53,7 @@ pub fn apply_normalization_and_formatting(
         && input.punctuation_style != PunctuationStyle::RawNoPunct
     {
         let (next, mut list_edits) =
-            apply_structured_list(&current, &locked, input.punctuation_style);
+            apply_structured_list(&current, &locked, input.punctuation_style, tables);
         if !list_edits.is_empty() && next != current {
             locked = super::protection::build_protection_mask(&next).locked_byte_ranges;
             locked.sort_unstable_by_key(|r| (r.start, r.end));
@@ -58,7 +64,8 @@ pub fn apply_normalization_and_formatting(
 
     // 3b. WeChat-style parenthetical aside for `特别是` extensions (final utterances only).
     if input.is_final && input.punctuation_style != PunctuationStyle::RawNoPunct {
-        let (next, next_locked, mut aside_edits) = apply_parenthetical_aside(&current, &locked);
+        let (next, next_locked, mut aside_edits) =
+            apply_parenthetical_aside(&current, &locked, tables);
         current = next;
         locked = next_locked;
         edits.append(&mut aside_edits);
@@ -163,17 +170,13 @@ fn apply_replacements(
 // Scenario 14a: Spoken Punctuation
 // ============================================================================
 
-const SPOKEN_PUNCT_CMDS: &[(&str, &str)] = &[
-    ("感叹号", "！"),
-    ("逗号", "，"),
-    ("句号", "。"),
-    ("问号", "？"),
-    ("冒号", "："),
-    ("分号", "；"),
-    ("换行", "\n"),
-];
-
-fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> bool {
+fn is_punct_meta_discussion(
+    text: &str,
+    start: usize,
+    end: usize,
+    cmd: &str,
+    tables: &FormatTables,
+) -> bool {
     let before = &text[..start];
     let after = &text[end..];
     let before_chars: Vec<char> = before.chars().collect();
@@ -185,13 +188,11 @@ fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> 
     }
 
     // Immediate meta-prefix right before the punctuation name (e.g. "这个句号", "加个逗号", "什么是问号").
-    const META_PREFIXES: &[&str] = &[
-        "这个", "那个", "该", "一个", "加个", "打个", "放个", "输个", "写个", "用个", "缺个",
-        "少个", "多个", "少了", "多了", "少了", "去掉", "删除", "删掉", "保留", "换成", "改成",
-        "替换", "什么是", "叫做", "叫作", "叫", "称为", "称为", "是指", "意思", "关于", "不是",
-        "就是", "也是", "都是", "是", "和", "跟", "与", "或", "或者", "还是", "以及", "还有",
-    ];
-    if META_PREFIXES.iter().any(|p| before.ends_with(p)) {
+    if tables
+        .punct_meta_prefixes
+        .iter()
+        .any(|p| before.ends_with(p.as_str()))
+    {
         // Distinguish natural dictation like "今天不是周末句号" vs "不是句号".
         let before_prev = before.trim_end();
         if ["不是", "就是", "也是", "都是", "是"].iter().any(|p| before_prev.ends_with(p)) {
@@ -212,16 +213,13 @@ fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> 
     }
 
     // Immediate meta-suffix right after the punctuation name (e.g. "逗号和句号有什么区别", "问号怎么打").
-    const META_SUFFIXES: &[&str] = &[
-        "和", "跟", "与", "或", "或者", "还是", "有什么区别", "的区别", "区别", "是什么",
-        "是什么意思", "意思", "怎么用", "怎么打", "怎么写", "怎么输", "要不要", "能不能",
-        "应该", "需要", "在哪里", "在哪儿", "放在", "后面", "前面", "中间", "之间", "符号",
-        "标点", "名称", "键", "符",
-    ];
-    if META_SUFFIXES.iter().any(|s| after.starts_with(s)) {
+    if tables
+        .punct_meta_suffixes
+        .iter()
+        .any(|s| after.starts_with(s.as_str()))
+    {
         // Guard: "换行" followed by "需要"/"应该" in normal dictation is valid, e.g. "换行需要..." -> skip meta only for punct names.
         if cmd != "换行" || !matches!(after_chars.first(), Some('需' | '应')) {
-            // Allow natural dictation like "句号后面..."? No, "句号后面" is usually discussing punctuation!
             return true;
         }
     }
@@ -236,17 +234,11 @@ fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> 
         .map(|i| end + i)
         .unwrap_or(text.len());
     let clause = &text[clause_start..clause_end];
-    const CLAUSE_META_CUES: &[&str] = &[
-        "有什么区别",
-        "的区别",
-        "什么是",
-        "是什么意思",
-        "标点符号",
-        "怎么使用",
-        "用法",
-        "区别是",
-    ];
-    if CLAUSE_META_CUES.iter().any(|cue| clause.contains(cue)) {
+    if tables
+        .punct_clause_meta_cues
+        .iter()
+        .any(|cue| clause.contains(cue.as_str()))
+    {
         return true;
     }
 
@@ -258,7 +250,6 @@ fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> 
         return true;
     }
 
-    // Don't convert standalone "逗号" when followed only by "和" or "、" + another punct name.
     let _ = before_chars;
     false
 }
@@ -266,6 +257,7 @@ fn is_punct_meta_discussion(text: &str, start: usize, end: usize, cmd: &str) -> 
 fn apply_spoken_punctuation(
     text: &str,
     locked: &[Range<usize>],
+    tables: &FormatTables,
 ) -> (String, Vec<Range<usize>>, Vec<AppliedEdit>) {
     if text.is_ascii() {
         return (text.to_string(), locked.to_vec(), Vec::new());
@@ -277,17 +269,17 @@ fn apply_spoken_punctuation(
         let rest = &text[i..];
         let ch = rest.chars().next().expect("non-empty rest");
         let mut matched: Option<(&str, &str)> = None;
-        if matches!(ch, '感' | '逗' | '句' | '问' | '冒' | '分' | '换') {
-            for &(cmd, sym) in SPOKEN_PUNCT_CMDS {
-                if rest.starts_with(cmd) {
-                    matched = Some((cmd, sym));
-                    break;
-                }
+        for (cmd, sym) in &tables.spoken_punct_cmds {
+            if cmd.starts_with(ch) && rest.starts_with(cmd.as_str()) {
+                matched = Some((cmd.as_str(), sym.as_str()));
+                break;
             }
         }
         if let Some((cmd, sym)) = matched {
             let end = i + cmd.len();
-            if !overlaps_any(locked, i, end) && !is_punct_meta_discussion(text, i, end, cmd) {
+            if !overlaps_any(locked, i, end)
+                && !is_punct_meta_discussion(text, i, end, cmd, tables)
+            {
                 // Consume a single horizontal space around the command so "你好 逗号 请问" becomes "你好，请问".
                 let mut rep_start = i;
                 while rep_start > 0 && text.as_bytes()[rep_start - 1] == b' ' {
@@ -958,7 +950,11 @@ fn try_match_model_spec(text: &str, start: usize) -> Option<(usize, String)> {
 }
 
 /// Match spoken digit sequences (phone numbers, verification codes, IDs), preserving leading zeros.
-fn try_match_digit_sequence(text: &str, start: usize) -> Option<(usize, String)> {
+fn try_match_digit_sequence(
+    text: &str,
+    start: usize,
+    tables: &FormatTables,
+) -> Option<(usize, String)> {
     let rest = &text[start..];
     let seq_len: usize = rest
         .chars()
@@ -978,13 +974,11 @@ fn try_match_digit_sequence(text: &str, start: usize) -> Option<(usize, String)>
         return None;
     }
 
-    const SEQ_PREFIXES: &[&str] = &[
-        "手机号", "手机", "电话号码", "电话", "号码", "验证码", "编号", "工号", "卡号", "单号",
-        "订单号", "学号", "房号", "账号", "密码", "尾号", "分机号", "分机", "座机", "传真",
-        "是", "为", "：", ":",
-    ];
     let before = text[..start].trim_end();
-    let has_prefix = SEQ_PREFIXES.iter().any(|p| before.ends_with(p));
+    let has_prefix = tables
+        .itn_seq_prefixes
+        .iter()
+        .any(|p| before.ends_with(p.as_str()));
     if char_count >= 6 || (has_prefix && char_count >= 4) {
         let digits: String = seq_str.chars().filter_map(cn_seq_digit_char).collect();
         return Some((start + seq_len, digits));
@@ -993,7 +987,11 @@ fn try_match_digit_sequence(text: &str, start: usize) -> Option<(usize, String)>
 }
 
 /// Match Chinese decimals like `三点一四一五九` -> `3.14159`, `零点二二` -> `0.22`.
-fn try_match_cn_decimal(text: &str, start: usize) -> Option<(usize, String)> {
+fn try_match_cn_decimal(
+    text: &str,
+    start: usize,
+    tables: &FormatTables,
+) -> Option<(usize, String)> {
     let rest = &text[start..];
     let int_len: usize = rest
         .chars()
@@ -1022,16 +1020,15 @@ fn try_match_cn_decimal(text: &str, start: usize) -> Option<(usize, String)> {
     }
     // Guard against bare spoken clock times like "八点零五开会" or "九点十五出发".
     if (1..=23).contains(&int_val) && after_dot[..frac_len].chars().count() == 2 {
-        const CLOCK_CUES: &[&str] = &[
-            "开会", "出发", "集合", "上班", "下班", "上课", "下课", "起床", "睡觉", "会议",
-            "航班", "高铁", "火车", "直播", "到",
-        ];
         let starts_zero = after_dot.starts_with('零') || after_dot.starts_with('〇');
         let has_decimal_unit_or_verb = ["下降", "上升", "元", "倍", "%", "B", "G", "M"]
             .iter()
             .any(|p| after_frac.starts_with(p));
         if (starts_zero && !text[..start].ends_with("从") && !has_decimal_unit_or_verb)
-            || CLOCK_CUES.iter().any(|cue| after_frac.starts_with(cue))
+            || tables
+                .itn_clock_cues
+                .iter()
+                .any(|cue| after_frac.starts_with(cue.as_str()))
         {
             return None;
         }
@@ -1053,6 +1050,7 @@ fn try_match_cn_quantity(
     text: &str,
     start: usize,
     thousands_sep: bool,
+    tables: &FormatTables,
 ) -> Option<(usize, String)> {
     let rest = &text[start..];
     let int_len: usize = rest
@@ -1088,15 +1086,6 @@ fn try_match_cn_quantity(
         return None;
     }
 
-    // Check explicit multi-char & single-char units.
-    const MULTI_UNITS: &[&str] = &[
-        "个人", "万元", "亿元", "块钱", "阶段", "分钟", "小时", "毫秒", "美元", "美金", "港币",
-        "日元", "厘米", "毫米", "公里", "千克", "毫升", "百分点",
-    ];
-    const LIST_INTRO_TAILS: &[&str] = &[
-        "个问题", "个方案", "个建议", "个原因", "个方面", "个要点", "个步骤", "个需求", "个目标",
-        "个任务", "个选项", "个重点", "个条件", "个理由", "个部分", "个环节", "个地方",
-    ];
     const SINGLE_UNITS: &[char] = &[
         '位', '种', '步', '级', '层', '页', '行', '字', '秒', '天', '周', '岁', '元', '块', '倍',
         '个', '条', '项', '次', '台', '套', '款', '组', '份', '篇', '张', '人', '件', '箱', '批',
@@ -1104,11 +1093,19 @@ fn try_match_cn_quantity(
     ];
 
     // Preserve natural list introducers like "我有三个问题：" for Scenario 14.
-    if val <= 9 && LIST_INTRO_TAILS.iter().any(|t| after.starts_with(t)) {
+    if val <= 9
+        && tables
+            .list_intro_tails
+            .iter()
+            .any(|t| after.starts_with(t.as_str()))
+    {
         return None;
     }
 
-    let has_multi_unit = MULTI_UNITS.iter().any(|u| after.starts_with(u));
+    let has_multi_unit = tables
+        .itn_multi_units
+        .iter()
+        .any(|u| after.starts_with(u.as_str()));
     let has_single_unit = !has_multi_unit
         && after
             .chars()
@@ -1130,8 +1127,6 @@ fn try_match_cn_quantity(
         return Some((start + int_len, format_u64(val, thousands_sep)));
     }
     if (2..=9).contains(&val) && (has_multi_unit || has_single_unit) {
-        // Protect "两个月" -> wait, `个` is fine except "三个问题" (handled above).
-        // Avoid converting single-char "三" in "三点" (handled above) or "两下" (not in SINGLE_UNITS).
         if after.starts_with("个月") {
             return Some((start + int_len, format_u64(val, thousands_sep)));
         }
@@ -1145,6 +1140,7 @@ fn apply_itn(
     locked: &[Range<usize>],
     thousands_sep: bool,
     enable_24h_time: bool,
+    tables: &FormatTables,
 ) -> (String, Vec<Range<usize>>, Vec<AppliedEdit>) {
     let has_cn_num = text.chars().any(is_cn_int_char);
     let has_ascii_digit = text.bytes().any(|b| b.is_ascii_digit());
@@ -1297,7 +1293,7 @@ fn apply_itn(
 
         // 6. Digit sequences / phone numbers (`手机号一三八零零零零一二三四` -> `手机号13800001234`).
         if is_cn_num {
-            if let Some((end, rep)) = try_match_digit_sequence(text, i) {
+            if let Some((end, rep)) = try_match_digit_sequence(text, i, tables) {
                 if !overlaps_any(locked, i, end) && !overlaps_any(&idioms, i, end) {
                     replacements.push((
                         i,
@@ -1319,7 +1315,7 @@ fn apply_itn(
 
         // 7. Decimals (`三点一四一五九` -> `3.14159`, `零点二二` -> `0.22`).
         if is_cn_num {
-            if let Some((end, rep)) = try_match_cn_decimal(text, i) {
+            if let Some((end, rep)) = try_match_cn_decimal(text, i, tables) {
                 if !overlaps_any(locked, i, end) && !overlaps_any(&idioms, i, end) {
                     replacements.push((
                         i,
@@ -1341,7 +1337,7 @@ fn apply_itn(
 
         // 8. Chinese integer quantities & money (`一千二百五十个人` -> `1,250个人`, `一万二千三百四十五元` -> `12,345元`).
         if is_cn_num {
-            if let Some((end, rep)) = try_match_cn_quantity(text, i, thousands_sep) {
+            if let Some((end, rep)) = try_match_cn_quantity(text, i, thousands_sep, tables) {
                 if !overlaps_any(locked, i, end) && !overlaps_any(&idioms, i, end) {
                     replacements.push((
                         i,
@@ -1380,25 +1376,25 @@ const ORDINAL_NUMS: &[(usize, &[&str])] = &[
     (6, &["六", "6"]),
 ];
 
-const LIST_NOUNS: &[&str] = &[
-    "个问题", "个建议", "个方案", "个原因", "个方面", "个要点", "个步骤", "个需求", "个目标",
-    "个任务", "个条件", "个重点", "个想法", "个选项", "个要求", "个地方", "个部分", "个环节",
-    "项", "条", "点", "步",
-];
-
-struct ListMarkerHit {
+struct ListMarkerHit<'a> {
     start: usize,
     end: usize,
-    noun: &'static str,
+    noun: &'a str,
 }
 
-fn match_list_marker_at(text: &str, start: usize, expected_ord: usize) -> Option<ListMarkerHit> {
+fn match_list_marker_at<'a>(
+    text: &str,
+    start: usize,
+    expected_ord: usize,
+    tables: &'a FormatTables,
+) -> Option<ListMarkerHit<'a>> {
     let rest = &text[start..];
     let after_di = rest.strip_prefix('第')?;
     let &(_, num_forms) = ORDINAL_NUMS.iter().find(|(o, _)| *o == expected_ord)?;
     for &nf in num_forms {
         if let Some(after_num) = after_di.strip_prefix(nf) {
-            for &noun in LIST_NOUNS {
+            for noun_s in &tables.list_nouns {
+                let noun = noun_s.as_str();
                 if let Some(after_noun) = after_num.strip_prefix(noun) {
                     let mut consumed = '第'.len_utf8() + nf.len() + noun.len();
                     for link in ["就是", "在于", "是", "为", "：", ":", "，", ",", "、"] {
@@ -1431,7 +1427,7 @@ fn match_list_marker_at(text: &str, start: usize, expected_ord: usize) -> Option
     None
 }
 
-fn split_trailing_prose(last_item: &str) -> (&str, Option<&str>) {
+fn split_trailing_prose<'a>(last_item: &'a str, tables: &FormatTables) -> (&'a str, Option<&'a str>) {
     // Prefer explicit sentence-ending boundary inside the last item.
     for (idx, ch) in last_item.char_indices() {
         if matches!(ch, '。' | '？' | '！' | '?' | '!') {
@@ -1443,14 +1439,9 @@ fn split_trailing_prose(last_item: &str) -> (&str, Option<&str>) {
     }
 
     // Without explicit punctuation, split on common wrap-up / question openers after >= 2 chars.
-    const TAIL_OPENERS: &[&str] = &[
-        "你觉得", "你们觉得", "大家觉得", "请问", "你怎么看", "你认为", "你帮我", "麻烦你",
-        "麻烦大家", "帮忙", "帮我分析", "帮我看看", "应该怎么", "该怎么", "怎么解决", "怎么办",
-        "请给", "请帮",
-    ];
     let mut best_pos: Option<usize> = None;
-    for opener in TAIL_OPENERS {
-        if let Some(pos) = last_item.find(opener) {
+    for opener in &tables.list_tail_openers {
+        if let Some(pos) = last_item.find(opener.as_str()) {
             if last_item[..pos].chars().count() >= 2 {
                 best_pos = Some(best_pos.map_or(pos, |cur| cur.min(pos)));
             }
@@ -1466,15 +1457,14 @@ fn split_trailing_prose(last_item: &str) -> (&str, Option<&str>) {
     (last_item.trim(), None)
 }
 
-fn looks_like_question(s: &str) -> bool {
+fn looks_like_question(s: &str, tables: &FormatTables) -> bool {
     if s.ends_with('？') || s.ends_with('?') {
         return true;
     }
-    const Q_CUES: &[&str] = &[
-        "怎么", "如何", "为什么", "为何", "哪", "多少", "吗", "呢", "能不能", "可以吗",
-        "好不好", "对不对", "行不行", "是不是", "有没有", "觉得应该", "你认为", "怎么看",
-    ];
-    Q_CUES.iter().any(|c| s.contains(c))
+    tables
+        .question_cues
+        .iter()
+        .any(|c| s.contains(c.as_str()))
 }
 
 fn ends_with_terminal_punct(s: &str) -> bool {
@@ -1487,6 +1477,7 @@ fn apply_structured_list(
     text: &str,
     locked: &[Range<usize>],
     style: PunctuationStyle,
+    tables: &FormatTables,
 ) -> (String, Vec<AppliedEdit>) {
     // Fast gate: structured lists always start with ordinal marker `第`.
     if !text.contains('第') {
@@ -1494,14 +1485,14 @@ fn apply_structured_list(
     }
 
     // Find first `第一<noun>` outside locked ranges.
-    let mut markers: Vec<ListMarkerHit> = Vec::new();
+    let mut markers: Vec<ListMarkerHit<'_>> = Vec::new();
     let mut search = 0usize;
-    let mut chosen_noun: Option<&'static str> = None;
+    let mut chosen_noun: Option<&str> = None;
 
     while search < text.len() {
         let ch = text[search..].chars().next().expect("non-empty");
         if ch == '第' && !overlaps_any(locked, search, search + ch.len_utf8()) {
-            if let Some(hit) = match_list_marker_at(text, search, 1) {
+            if let Some(hit) = match_list_marker_at(text, search, 1, tables) {
                 if !overlaps_any(locked, hit.start, hit.end) {
                     chosen_noun = Some(hit.noun);
                     search = hit.end;
@@ -1522,7 +1513,7 @@ fn apply_structured_list(
     while search < text.len() && expected <= 6 {
         let ch = text[search..].chars().next().expect("non-empty");
         if ch == '第' && !overlaps_any(locked, search, search + ch.len_utf8()) {
-            if let Some(hit) = match_list_marker_at(text, search, expected) {
+            if let Some(hit) = match_list_marker_at(text, search, expected, tables) {
                 if hit.noun == noun && !overlaps_any(locked, hit.start, hit.end) {
                     search = hit.end;
                     markers.push(hit);
@@ -1558,7 +1549,7 @@ fn apply_structured_list(
         .trim()
         .trim_end_matches(['，', ',', '、', '。', '；', ';']);
     let last_item_raw = items.pop().expect("len >= 2");
-    let (last_item_core, trailing_opt) = split_trailing_prose(&last_item_raw);
+    let (last_item_core, trailing_opt) = split_trailing_prose(&last_item_raw, tables);
     items.push(last_item_core.to_string());
 
     let use_sentence_periods = style != PunctuationStyle::CasualNoPeriod
@@ -1604,7 +1595,7 @@ fn apply_structured_list(
             }
             out.push_str(t);
             if !ends_with_terminal_punct(t) {
-                if looks_like_question(t) {
+                if looks_like_question(t, tables) {
                     out.push('？');
                     edits.push(AppliedEdit {
                         scenario_id: 14,
@@ -1658,6 +1649,7 @@ fn is_cjk_ideograph(ch: char) -> bool {
 fn apply_parenthetical_aside(
     text: &str,
     locked: &[Range<usize>],
+    tables: &FormatTables,
 ) -> (String, Vec<Range<usize>>, Vec<AppliedEdit>) {
     if !text.contains("特别是") {
         return (text.to_string(), locked.to_vec(), Vec::new());
@@ -1688,11 +1680,11 @@ fn apply_parenthetical_aside(
         }
 
         // Guard: meta-discussion about the phrase itself (`说“特别是”这3个字`, `特别是这个词`).
-        const META_AFTER: &[&str] = &[
-            "这3个字", "这三个字", "这几个字", "三个字", "3个字", "这个词", "两个字",
-            "的时候", "意思", "是什么意思", "怎么用", "怎么写", "这三字",
-        ];
-        if META_AFTER.iter().any(|m| after.starts_with(m)) {
+        if tables
+            .aside_meta_after
+            .iter()
+            .any(|m| after.starts_with(m.as_str()))
+        {
             continue;
         }
 

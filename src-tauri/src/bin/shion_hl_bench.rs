@@ -8,9 +8,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use shion_type_lib::correction::unicode_pack::{
+use shion_type_lib::correction::brain::{
     decode_pack_u14_verified, encode_pack_u14, encode_pack_u14_signed, inspect_pack_u14,
-    set_eval_pack_override, wrap_u14_lines, HlLexiconPackSpec, SHION_U14_PREFIX,
+    set_eval_pack_override, wrap_u14_lines, ModeAWeights, ShionBrainSpec, SHION_U14_PREFIX,
 };
 use shion_type_lib::correction::{CorrectionEngine, CorrectionInput};
 use shion_type_lib::domain::{
@@ -1978,29 +1978,30 @@ fn load_pack_text_arg(arg: &str) -> Result<String, String> {
 
 fn emit_rust_u14_module(
     out_path: &Path,
-    spec: &HlLexiconPackSpec,
+    spec: &ShionBrainSpec,
     wrapped_u14: &str,
     sha256_hex: &str,
     u14_chars: usize,
     raw_bytes: usize,
     compressed_bytes: usize,
     unique_strings: usize,
-    scoring_u14: &str,
+    weights: &ModeAWeights,
 ) -> Result<(), String> {
     let mut rust = String::with_capacity(wrapped_u14.len() + 1024);
-    rust.push_str("//! Auto-generated built-in SHION-U14 Unicode lexicon & quantized-weight pack.\n");
-    rust.push_str("//! Source of truth: `src-tauri/assets/hl_lexicon_rules.json`\n");
+    rust.push_str("//! Auto-generated single-file SHION-U14 unified Unicode Brain (all 6 stages + 7 Mode-A heads).\n");
+    rust.push_str("//! Source of truth: `src-tauri/assets/shion_brain.json`\n");
     rust.push_str("//! Regenerate with:\n");
-    rust.push_str("//! `cargo run --release --manifest-path src-tauri/Cargo.toml --features hl-bench --bin shion_hl_bench -- pack --input src-tauri/assets/hl_lexicon_rules.json --emit-rust src-tauri/src/correction/builtin_lexicon_u14.rs --verify-roundtrip`\n");
+    rust.push_str("//! `cargo run --release --manifest-path src-tauri/Cargo.toml --features hl-bench --bin shion_hl_bench -- pack --input src-tauri/assets/shion_brain.json --emit-rust src-tauri/src/correction/shion_brain_u14.rs --verify-roundtrip`\n");
     rust.push_str("//!\n");
     rust.push_str(&format!(
-        "//! Pack: `{}` v{} | rules={} homophone + {} translit + {} acronyms + {} verbs\n",
+        "//! Pack: `{}` v{} | {} homophone + {} translit + {} wordlists ({} entries) + {} kv_tables\n",
         spec.pack_id,
         spec.pack_version,
         spec.homophone_rules.len(),
         spec.translit_rules.len(),
-        spec.spaced_acronyms.len(),
-        spec.jinbu_verbs.len(),
+        spec.wordlists.len(),
+        spec.total_wordlist_entries(),
+        spec.kv_tables.len(),
     ));
     rust.push_str(&format!(
         "//! Payload: {} unique strings | raw={} B -> deflate={} B -> {} CJK-14bit chars ({} B UTF-8 / {} B UTF-16)\n",
@@ -2012,14 +2013,11 @@ fn emit_rust_u14_module(
         SHION_U14_PREFIX.len() * 2 + u14_chars * 2,
     ));
     rust.push_str(&format!(
-        "//! Mode-A ScoringWeights U14: `{}` | Mode-A Disfluency U14 (64w=32c): `{}`\n//! SHA-256: `{}`\n\n",
-        scoring_u14,
-        spec.disfluency_weights_u14
-            .as_deref()
-            .unwrap_or(shion_type_lib::correction::mode_a_scorer::DEFAULT_DISFLUENCY_WEIGHTS_U14),
+        "//! Mode-A 7 heads (104w=52c): `{}`\n//! SHA-256: `{}`\n\n",
+        weights.full_ribbon_u14(),
         sha256_hex
     ));
-    rust.push_str("pub const BUILTIN_LEXICON_U14: &str = concat!(\n");
+    rust.push_str("pub const SHION_BRAIN_U14: &str = concat!(\n");
     for line in wrapped_u14.lines() {
         rust.push_str("    \"");
         rust.push_str(line);
@@ -2079,10 +2077,10 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let input_path = input_path.ok_or("pack requires --input <rules.json>")?;
+    let input_path = input_path.ok_or("pack requires --input <shion_brain.json>")?;
     let json_text = fs::read_to_string(&input_path)
         .map_err(|e| format!("failed to read {}: {e}", input_path.display()))?;
-    let spec: HlLexiconPackSpec = serde_json::from_str(&json_text)
+    let spec: ShionBrainSpec = serde_json::from_str(&json_text)
         .map_err(|e| format!("failed to parse JSON {}: {e}", input_path.display()))?;
 
     let encoded = match &hmac_key {
@@ -2107,11 +2105,7 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("failed to write {}: {e}", out_p.display()))?;
     }
 
-    let sw_u14 = decoded
-        .spec
-        .scoring_weights
-        .unwrap_or_default()
-        .to_unicode_u14();
+    let weights = ModeAWeights::from_map(&decoded.spec.weights_u14)?;
 
     if let Some(ref rust_p) = emit_rust_path {
         emit_rust_u14_module(
@@ -2123,22 +2117,23 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
             decoded.raw_binary_bytes,
             decoded.compressed_bytes,
             decoded.unique_strings,
-            &sw_u14,
+            &weights,
         )?;
     }
 
     let report = inspect_pack_u14(&wrapped)?;
-    println!("=== SHION-U14 Pack Compiled Successfully ===");
+    println!("=== SHION-U14 Unified Brain Pack Compiled Successfully ===");
     println!(
         "pack_id={} v{} signed={} sha256={}",
         report.pack_id, report.pack_version, report.signed, report.sha256_hex
     );
     println!(
-        "rules: {} homophone + {} translit + {} acronyms + {} jinbu_verbs (unique_strings={})",
+        "contents: {} homophone + {} translit + {} wordlists ({} entries) + {} kv_tables (unique_strings={})",
         report.homophone_rule_count,
         report.translit_rule_count,
-        report.spaced_acronym_count,
-        report.jinbu_verb_count,
+        report.wordlist_count,
+        report.wordlist_entry_count,
+        report.kv_table_count,
         report.unique_strings
     );
     println!(
@@ -2151,9 +2146,9 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
         report.u14_utf16_bytes
     );
     println!(
-        "mode-A weights: lexicon=`{}` | disfluency(64w=32c)=`{}` | homophone_ribbon={} chars",
-        report.scoring_weights_u14,
-        report.disfluency_weights_u14,
+        "mode-A weights ({} heads, 104w=52c): `{}` | homophone_ribbon={} chars",
+        report.mode_a_heads_count,
+        report.all_weights_u14,
         report.homophone_weights_ribbon_chars
     );
     if verify_roundtrip {
@@ -2191,7 +2186,7 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     }
 
     let input_arg = input_arg.ok_or("unpack requires --input <pack.u14>")?;
-    let output_path = output_path.ok_or("unpack requires --output <rules.json>")?;
+    let output_path = output_path.ok_or("unpack requires --output <shion_brain.json>")?;
     let pack_text = load_pack_text_arg(&input_arg)?;
     let decoded = decode_pack_u14_verified(&pack_text, hmac_key.as_deref().map(str::as_bytes))?;
     let json = serde_json::to_string_pretty(&decoded.spec)
@@ -2199,13 +2194,14 @@ fn cmd_unpack(args: &[String]) -> Result<(), String> {
     fs::write(&output_path, format!("{json}\n").as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", output_path.display()))?;
     println!(
-        "Unpacked {} v{} (sha256={}) -> {} ({} homophone, {} translit)",
+        "Unpacked {} v{} (sha256={}) -> {} ({} homophone, {} translit, {} wordlists)",
         decoded.spec.pack_id,
         decoded.spec.pack_version,
         decoded.sha256_hex,
         output_path.display(),
         decoded.spec.homophone_rules.len(),
-        decoded.spec.translit_rules.len()
+        decoded.spec.translit_rules.len(),
+        decoded.spec.wordlists.len()
     );
     Ok(())
 }
@@ -2401,11 +2397,12 @@ fn cmd_verify_pack(args: &[String]) -> Result<(), String> {
     let cand_p50 = percentile_u64(&mut cand_lat, 0.50);
 
     println!(
-        "Loaded runtime pack: {} homophone + {} translit + {} acronyms | Mode-A weights=`{}`",
+        "Loaded unified brain: {} homophone + {} translit + {} wordlists ({} entries) | Mode-A(104w=52c)=`{}`",
         st.homophone_rule_count,
         st.translit_rule_count,
-        st.spaced_acronym_count,
-        st.scoring_weights_u14
+        st.wordlist_count,
+        st.wordlist_entry_count,
+        st.all_weights_u14
     );
     println!(
         "Baseline : exact={}/{} | negHarm={}/{} | keepLost={}/{} | revoked={} | P50={}us",

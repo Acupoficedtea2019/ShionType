@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::correction::brain::{active_brain, ProtectionTables};
 use crate::correction::types::{AppliedEdit, EditOpKind, ProtectionMask};
 
 /// Relational integrity snapshot captured from the raw ASR utterance before rewriting.
@@ -35,63 +36,8 @@ pub struct DirectionPair {
     pub to_num: String,
 }
 
-const KNOWN_UNITS: &[&str] = &[
-    "个工位", "个人", "小时", "分钟", "毫秒", "公里", "千米", "厘米", "毫米", "平方米", "公斤",
-    "万元", "亿元", "块钱", "人次", "人", "箱", "件", "台", "套", "口", "场", "个", "条", "张",
-    "份", "单", "元", "块", "万", "千", "亿", "百", "米", "克", "吨", "升", "秒", "天", "周",
-    "月", "年", "次", "倍", "批", "组", "班", "页", "行", "列", "项", "款", "笔", "家", "名",
-    "位", "辆", "架", "艘", "本", "支", "瓶", "袋", "盒", "包", "桶", "罐", "棵", "只", "头",
-    "匹", "间", "栋", "层", "户", "度", "%", "％", "B", "b", "M", "K", "G", "T",
-];
-
-const SHIFT_AND_ROLE_ANCHORS: &[&str] = &[
-    "大夜班", "白班", "夜班", "早班", "晚班", "中班", "上午", "下午", "晚上", "早上", "凌晨",
-    "中午", "傍晚", "明天", "后天", "大后天", "今天", "昨天", "前天", "东莞", "广州", "深圳",
-    "北京", "上海", "杭州", "成都", "重庆", "武汉", "西安", "苏州", "南京", "天津", "厦门",
-    "青岛", "长沙", "郑州", "宁波", "无锡", "佛山", "合肥", "福州", "济南", "大连", "沈阳",
-    "哈尔滨", "昆明", "南宁", "贵阳", "南昌", "太原", "石家庄", "长春", "兰州", "海口", "三亚",
-    "香港", "澳门", "台北", "一厂", "二厂", "三厂", "一仓", "二仓", "三仓", "A区", "B区", "C区",
-    "D区", "东区", "西区", "南区", "北区", "总部", "分部", "上限", "下限", "目标", "预算",
-];
-
-const POLARITY_AND_BOUND_CUES: &[&str] = &[
-    "不超过", "不低于", "不大于", "不小于", "不少于", "不多于", "不要", "禁止", "严禁", "不能",
-    "不得", "不会", "不可", "至少", "最多", "最少", "上限", "下限", "除非", "除了", "以上",
-    "以下", "以内", "之外", "暂缓", "必须", "别", "勿", "不是",
-];
-
-const DIRECTION_CUES: &[&str] = &[
-    "下降到", "上升到", "增长到", "增加到", "减少到", "降低到", "提升到", "提高到", "压缩到",
-    "扩大到", "涨到", "跌到", "降到", "升到", "增到", "减到", "回到", "调到",
-];
-
-const QUESTION_PHRASES: &[&str] = &[
-    "对不对", "是不是", "能不能", "会不会", "好不好", "行不行", "有没有", "可不可以",
-];
-
-const META_PRESERVE_CUES: &[&str] = &[
-    "请原样保留",
-    "原样保留",
-    "这条写的是",
-    "这段写的是",
-    "上面写的是",
-    "记录写的是",
-    "原文是",
-    "原话",
-    "他说",
-    "她说",
-    "它说",
-    "他问",
-    "她问",
-    "有人说",
-    "别人说",
-    "客户说",
-    "老板说",
-    "以为",
-    "写着",
-];
-
-const EXAMPLE_PRESERVE_CUES: &[&str] = &["例如", "比如", "举例", "譬如", "示例"];
+// All 7 Stage-1/Stage-6 protection wordlists (`protection.*`) are stored in the unified
+// SHION-U14 Unicode brain (`shion_brain_u14.rs`) and accessed via `active_brain().protection`.
 
 fn merge_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     if ranges.is_empty() {
@@ -270,7 +216,7 @@ fn is_file_extension(ext: &str) -> bool {
     )
 }
 
-fn find_code_version_id_ranges(raw: &str) -> Vec<Range<usize>> {
+fn find_code_version_id_ranges(raw: &str, tables: &ProtectionTables) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let bytes = raw.as_bytes();
     let mut i = 0;
@@ -367,8 +313,8 @@ fn find_code_version_id_ranges(raw: &str) -> Vec<Range<usize>> {
                 .map(|c| c.is_ascii_digit())
                 .unwrap_or(false);
             if starts_with_letter && ends_with_digit {
-                for &u in KNOWN_UNITS {
-                    if u.chars().any(|c| !c.is_ascii()) && raw[lock_end..].starts_with(u) {
+                for u in &tables.known_units {
+                    if u.chars().any(|c| !c.is_ascii()) && raw[lock_end..].starts_with(u.as_str()) {
                         lock_end += u.len();
                         break;
                     }
@@ -390,14 +336,18 @@ fn find_code_version_id_ranges(raw: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn is_meta_preserve(raw: &str) -> bool {
-    if META_PRESERVE_CUES.iter().any(|cue| raw.contains(cue)) {
+fn is_meta_preserve(raw: &str, tables: &ProtectionTables) -> bool {
+    if tables
+        .meta_preserve_cues
+        .iter()
+        .any(|cue| raw.contains(cue.as_str()))
+    {
         return true;
     }
     let is_short = raw.chars().count() <= 64;
-    for &cue in EXAMPLE_PRESERVE_CUES {
+    for cue in &tables.example_preserve_cues {
         let mut cursor = 0;
-        while let Some(rel) = raw[cursor..].find(cue) {
+        while let Some(rel) = raw[cursor..].find(cue.as_str()) {
             let pos = cursor + rel;
             let after_pos = pos + cue.len();
             if is_short {
@@ -491,15 +441,17 @@ fn is_imperative_edit_cmd(raw: &str) -> bool {
 
 /// Computes byte-range locks and utterance-level protection flags before any rewriting runs.
 pub fn build_protection_mask(raw: &str) -> ProtectionMask {
+    let brain = active_brain();
+    let tables = &brain.protection;
     let mut locked = Vec::new();
     locked.extend(find_paired_quote_ranges(raw));
     locked.extend(find_url_ranges(raw));
-    locked.extend(find_code_version_id_ranges(raw));
+    locked.extend(find_code_version_id_ranges(raw, tables));
     let locked_byte_ranges = merge_ranges(locked);
 
     ProtectionMask {
         locked_byte_ranges,
-        is_meta_preserve_utterance: is_meta_preserve(raw),
+        is_meta_preserve_utterance: is_meta_preserve(raw, tables),
         is_imperative_edit_command: is_imperative_edit_cmd(raw),
     }
 }
@@ -652,7 +604,12 @@ fn canonicalize_unit(unit: &str) -> String {
     }
 }
 
-fn find_anchor_in_clause(text: &str, num_start: usize, num_end: usize) -> Option<String> {
+fn find_anchor_in_clause(
+    text: &str,
+    num_start: usize,
+    num_end: usize,
+    tables: &ProtectionTables,
+) -> Option<String> {
     let before = &text[..num_start];
     let clause_start = before
         .rfind(['，', ',', '。', '！', '？', '；', ';', '\n'])
@@ -662,7 +619,8 @@ fn find_anchor_in_clause(text: &str, num_start: usize, num_end: usize) -> Option
 
     // Check explicit shift/location/label anchor immediately before the number in this clause.
     let mut best_before: Option<(usize, &str)> = None;
-    for &anc in SHIFT_AND_ROLE_ANCHORS {
+    for anc_s in &tables.shift_and_role_anchors {
+        let anc = anc_s.as_str();
         if let Some(pos) = local_before.rfind(anc) {
             // Skip pure relative day when another shift/location anchor exists in the same clause.
             let is_day = matches!(anc, "明天" | "后天" | "大后天" | "今天" | "昨天" | "前天");
@@ -695,7 +653,8 @@ fn find_anchor_in_clause(text: &str, num_start: usize, num_end: usize) -> Option
         .find(['，', ',', '。', '！', '？', '；', ';', '\n'])
         .unwrap_or(after.len());
     let local_after = &after[..clause_end];
-    for &anc in SHIFT_AND_ROLE_ANCHORS {
+    for anc_s in &tables.shift_and_role_anchors {
+        let anc = anc_s.as_str();
         if !matches!(
             anc,
             "明天" | "后天" | "大后天" | "今天" | "昨天" | "前天" | "上午" | "下午" | "晚上"
@@ -744,6 +703,8 @@ fn should_skip_zh_idiom_num(text: &str, start: usize, end: usize) -> bool {
 
 /// Extracts `(anchor_opt, canonical_num, unit)` bindings from a Chinese/mixed utterance.
 pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
+    let brain = active_brain();
+    let tables = &brain.protection;
     let mut bindings = Vec::new();
     let mut i = 0;
 
@@ -775,7 +736,7 @@ pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
                 }
                 if let Some(val) = parse_numeric_str(num_raw) {
                     bindings.push(FactBinding {
-                        anchor: find_anchor_in_clause(text, i, end),
+                        anchor: find_anchor_in_clause(text, i, end, tables),
                         canonical_num: format_canonical_num(val),
                         raw_num: text[i..end].to_string(),
                         unit: "%".to_string(),
@@ -825,8 +786,8 @@ pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
                     i = t_end;
                     continue;
                 }
-                for &u in KNOWN_UNITS {
-                    if text[end..].starts_with(u) {
+                for u in &tables.known_units {
+                    if text[end..].starts_with(u.as_str()) {
                         unit = canonicalize_unit(u);
                         full_end = end + u.len();
                         break;
@@ -848,7 +809,7 @@ pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
                     // Keep bare numbers when they have a decimal (e.g. 0.22 -> 0.18) or unit.
                     if !unit.is_empty() || num_raw.contains('.') {
                         bindings.push(FactBinding {
-                            anchor: find_anchor_in_clause(text, start, full_end),
+                            anchor: find_anchor_in_clause(text, start, full_end, tables),
                             canonical_num: format_canonical_num(val),
                             raw_num: num_raw.to_string(),
                             unit,
@@ -889,8 +850,8 @@ pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
                 if let Some(val) = parse_numeric_str(num_raw) {
                     let mut unit = String::new();
                     let mut full_end = end;
-                    for &u in KNOWN_UNITS {
-                        if text[end..].starts_with(u) {
+                    for u in &tables.known_units {
+                        if text[end..].starts_with(u.as_str()) {
                             unit = canonicalize_unit(u);
                             full_end = end + u.len();
                             break;
@@ -907,7 +868,7 @@ pub fn extract_fact_bindings(text: &str) -> Vec<FactBinding> {
                             };
                         if !is_clock_time {
                             bindings.push(FactBinding {
-                                anchor: find_anchor_in_clause(text, start, full_end),
+                                anchor: find_anchor_in_clause(text, start, full_end, tables),
                                 canonical_num: format_canonical_num(val),
                                 raw_num: num_raw.to_string(),
                                 unit,
@@ -987,17 +948,18 @@ fn extract_ordered_numbers(text: &str) -> Vec<(usize, String, f64)> {
 }
 
 fn extract_direction_pairs(text: &str) -> Vec<DirectionPair> {
+    let brain = active_brain();
     let mut pairs = Vec::new();
     let nums = extract_ordered_numbers(text);
-    for &cue in DIRECTION_CUES {
+    for cue in &brain.protection.direction_cues {
         let mut cursor = 0;
-        while let Some(rel) = text[cursor..].find(cue) {
+        while let Some(rel) = text[cursor..].find(cue.as_str()) {
             let pos = cursor + rel;
             let before_num = nums.iter().rev().find(|(start, _, _)| *start < pos);
             let after_num = nums.iter().find(|(start, _, _)| *start >= pos + cue.len());
             if let (Some((_, from_num, _)), Some((_, to_num, _))) = (before_num, after_num) {
                 pairs.push(DirectionPair {
-                    cue: cue.to_string(),
+                    cue: cue.clone(),
                     from_num: from_num.clone(),
                     to_num: to_num.clone(),
                 });
@@ -1016,19 +978,20 @@ fn count_non_overlapping(haystack: &str, needle: &str) -> usize {
 }
 
 fn extract_polarity_cues(text: &str) -> Vec<String> {
+    let brain = active_brain();
     let mut found = Vec::new();
     // Use greedy longest-first masking so "不超过" isn't double-counted as "不".
     let mut occupied = vec![false; text.len()];
-    for &cue in POLARITY_AND_BOUND_CUES {
+    for cue in &brain.protection.polarity_and_bound_cues {
         let mut cursor = 0;
-        while let Some(rel) = text[cursor..].find(cue) {
+        while let Some(rel) = text[cursor..].find(cue.as_str()) {
             let start = cursor + rel;
             let end = start + cue.len();
             if !occupied[start..end].iter().any(|&b| b) {
                 for b in &mut occupied[start..end] {
                     *b = true;
                 }
-                found.push(cue.to_string());
+                found.push(cue.clone());
             }
             cursor = end;
         }
@@ -1038,6 +1001,7 @@ fn extract_polarity_cues(text: &str) -> Vec<String> {
 
 /// Captures facts, anchors, directional numeric order, polarity/bounds, questions, and locked IDs.
 pub fn capture_relational_snapshot(raw: &str) -> RelationalSnapshot {
+    let brain = active_brain();
     let mask = build_protection_mask(raw);
     let fact_bindings = extract_fact_bindings(raw);
     let numeric_sequence = extract_ordered_numbers(raw)
@@ -1047,10 +1011,12 @@ pub fn capture_relational_snapshot(raw: &str) -> RelationalSnapshot {
     let direction_pairs = extract_direction_pairs(raw);
     let polarity_and_bounds = extract_polarity_cues(raw);
     let question_marks = raw.chars().filter(|&c| c == '？' || c == '?').count();
-    let question_phrases = QUESTION_PHRASES
+    let question_phrases = brain
+        .protection
+        .question_phrases
         .iter()
-        .filter(|p| raw.contains(**p))
-        .map(|p| (*p).to_string())
+        .filter(|p| raw.contains(p.as_str()))
+        .cloned()
         .collect();
     let locked_identifiers = mask
         .locked_byte_ranges

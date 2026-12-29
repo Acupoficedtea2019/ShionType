@@ -1,12 +1,11 @@
-mod builtin_lexicon_u14;
+mod shion_brain_u14;
+pub mod brain;
 pub mod disfluency;
-pub mod mode_a_scorer;
 pub mod normalize_format;
 pub mod phonetic_lexicon;
 pub mod protection;
 pub mod self_repair;
 pub mod types;
-pub mod unicode_pack;
 
 use std::time::Instant;
 

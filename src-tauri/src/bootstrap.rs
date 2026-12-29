@@ -154,7 +154,7 @@ pub fn setup_app(
         setup_required,
     );
     crate::cloud_usage::init_cloud_usage_store(data_dir.clone());
-    let hl_pack_status = crate::correction::unicode_pack::init_runtime_packs(&data_dir);
+    let hl_pack_status = crate::correction::brain::init_runtime_packs(&data_dir);
     if let Some(warn) = hl_pack_status.last_warning.as_deref() {
         state
             .bus

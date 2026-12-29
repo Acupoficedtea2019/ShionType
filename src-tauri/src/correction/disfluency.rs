@@ -1,12 +1,11 @@
 use std::ops::Range;
 
-use crate::correction::mode_a_scorer::{
-    extract_period_features, extract_ranhou_features, extract_yige_features,
-    has_directional_chrono_seq, is_stacked_conj_after_ranhou,
-    is_temporal_or_particle_before_ranhou, PeriodAction,
+use crate::correction::brain::{
+    active_brain, extract_discourse_features, extract_period_features, extract_ranhou_features,
+    extract_yige_features, has_directional_chrono_seq, is_stacked_conj_after_ranhou,
+    is_temporal_or_particle_before_ranhou, DisfluencyTables, PeriodAction, ShionBrain,
 };
 use crate::correction::types::{AppliedEdit, CorrectionInput, EditOpKind, ProtectionMask};
-use crate::correction::unicode_pack::active_lexicon;
 
 fn is_cjk_char(ch: char) -> bool {
     matches!(
@@ -32,14 +31,14 @@ fn is_sentence_end(ch: char) -> bool {
     matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n' | '\r')
 }
 
-fn is_trailing_incomplete_repair_cue(text: &str) -> bool {
+fn is_trailing_incomplete_repair_cue(text: &str, tables: &DisfluencyTables) -> bool {
     let trimmed = text.trim_end_matches(|c: char| {
         c.is_whitespace() || matches!(c, '，' | ',' | '。' | '；' | ';' | '：' | ':' | '、' | '…' | '.')
     });
-    const CUES: &[&str] = &[
-        "不对", "说错了", "口误", "写错了", "讲错了", "打错了", "念错了", "更正", "改成", "换成",
-    ];
-    CUES.iter().any(|cue| trimmed.ends_with(cue))
+    tables
+        .incomplete_repair_cues
+        .iter()
+        .any(|cue| trimmed.ends_with(cue.as_str()))
 }
 
 /// Computes defensive inline protected byte ranges (quotes, backticks, URLs) so
@@ -119,30 +118,28 @@ fn is_locked(
         .any(|locked| locked.start < range.end && range.start < locked.end)
 }
 
-fn should_drop_both_commas_for_hesitation(left: &str, right: &str) -> bool {
+fn should_drop_both_commas_for_hesitation(
+    left: &str,
+    right: &str,
+    tables: &DisfluencyTables,
+) -> bool {
     let left_trim = left.trim_end();
     let right_trim = right.trim_start();
     if left_trim.is_empty() || right_trim.is_empty() {
         return true;
     }
-    // Keep one comma when the right side starts a new clause/subject/conjunction.
-    const KEEP_COMMA_RIGHT: &[&str] = &[
-        "然后", "不过", "但是", "可是", "然而", "所以", "因为", "而且", "并且", "如果", "虽然",
-        "另外", "同时", "还有", "其实", "还是", "或者", "明天", "今天", "昨天", "后天", "咱们",
-        "我们", "你们", "他们", "大家", "我", "你", "他", "她", "这", "那", "首先", "其次",
-        "最后", "接着",
-    ];
-    // Drop both commas when the right side directly continues the predicate/adverbial.
-    const DROP_COMMA_RIGHT: &[&str] = &[
-        "大概", "大约", "应该", "应当", "可能", "也许", "估计", "差不多", "左右", "比较", "非常",
-        "特别", "挺", "很", "太", "有点", "需要", "要", "会", "能", "可以", "是", "有", "没有",
-        "正在", "已经", "还", "也", "都", "就", "才", "只", "先", "再", "又", "最", "更", "不",
-        "没", "总共", "一共", "合计", "偏低", "偏高", "是多少", "怎么样", "如何",
-    ];
-    if DROP_COMMA_RIGHT.iter().any(|p| right_trim.starts_with(p)) {
+    if tables
+        .drop_comma_right
+        .iter()
+        .any(|p| right_trim.starts_with(p.as_str()))
+    {
         return true;
     }
-    if KEEP_COMMA_RIGHT.iter().any(|p| right_trim.starts_with(p)) {
+    if tables
+        .keep_comma_right
+        .iter()
+        .any(|p| right_trim.starts_with(p.as_str()))
+    {
         return false;
     }
     // If left ends with a sentence-particle/verb completion, keep one comma.
@@ -219,19 +216,15 @@ fn is_non_aa_stutter_char(ch: char) -> bool {
     )
 }
 
-fn is_topic_opener_abort(left_frag: &str) -> bool {
-    const TOPIC_PREFIXES: &[&str] = &[
-        "关于", "对于", "针对", "至于", "说到", "说起", "这个", "那个", "之前说的", "刚才说的",
-        "原本想", "本来想", "原本打算", "本来打算", "我本想", "我们本想", "我们原本", "我们本来",
-        "我本来", "我原本", "我打算", "我准备", "我们打算", "我们准备",
-    ];
-    const TOPIC_SUFFIXES: &[&str] = &[
-        "的事", "的事情", "的事儿", "的问题", "方面", "这块", "这事", "那件事", "那块", "部分",
-        "情况", "方案", "计划", "需求", "角度", "层面", "上线", "上线吧", "排班", "重构", "修改",
-        "优化", "测试", "分析", "处理", "导出", "导入",
-    ];
-    let has_prefix = TOPIC_PREFIXES.iter().any(|p| left_frag.starts_with(p));
-    let has_suffix = TOPIC_SUFFIXES.iter().any(|s| left_frag.ends_with(s));
+fn is_topic_opener_abort(left_frag: &str, tables: &DisfluencyTables) -> bool {
+    let has_prefix = tables
+        .topic_prefixes
+        .iter()
+        .any(|p| left_frag.starts_with(p.as_str()));
+    let has_suffix = tables
+        .topic_suffixes
+        .iter()
+        .any(|s| left_frag.ends_with(s.as_str()));
     let is_tentative = ["原本想", "本来想", "原本打算", "本来打算", "我本想", "我们本想", "我本来", "我原本", "我们本来", "我们原本"]
         .iter()
         .any(|p| left_frag.starts_with(p));
@@ -244,6 +237,7 @@ fn is_topic_opener_abort(left_frag: &str) -> bool {
 fn apply_half_sentence_abort_and_refinement(
     text: &str,
     mask: &ProtectionMask,
+    tables: &DisfluencyTables,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
     let has_abort = text.contains('…') || text.contains("...") || text.contains("——");
@@ -260,36 +254,13 @@ fn apply_half_sentence_abort_and_refinement(
     }
     let mut cur = text.to_string();
 
-    // Pattern 7a: Explicit ellipsis/dash abort (`……` / `...` / `…` / `——`) where
-    // the left fragment ends dangling or is an abandoned topic/tentative opener and the right side restarts cleanly.
-    const ABORT_MARKERS: &[&str] = &["……", "...", "——", "…"];
-    const DANGLING_SUFFIXES: &[&str] = &[
-        "方面来", "角度来", "层面来", "方面去", "角度去", "方式来", "的话", "来说", "看来",
-        "来讲", "来看", "我想说", "我觉得", "我认为", "我感觉", "我们要", "我们应该", "我想",
-        "我打算", "我准备", "本来想", "原本想", "打算", "准备", "计划", "想要", "试图", "试着",
-        "考虑", "希望", "来", "去", "把", "将", "对", "向", "往", "从", "在", "给", "为", "让",
-        "叫", "用", "拿", "按照", "按", "根据", "关于", "对于", "针对", "通过", "因为", "所以",
-        "但是", "不过", "而且", "并且", "如果", "虽然", "或者", "还是", "就是", "应该", "应当",
-        "需要", "可以", "是", "有", "没有", "要", "想", "能", "得", "的", "地", "和", "跟",
-        "与", "或", "比", "被", "先", "再", "然后", "变成", "做成", "改成", "换成", "用来", "用于",
-    ];
-    const RESTART_PREFIXES: &[&str] = &[
-        "我们", "我", "你们", "你", "他们", "她", "他", "咱们", "大家", "其实", "算了", "还是",
-        "重新", "不如", "干脆", "直接", "应该", "需要", "先", "今天", "明天", "现在", "目前",
-        "这个", "那个", "换个", "换成", "改成", "最好", "建议", "麻烦", "请",
-    ];
-    const CONCESSIVE_OR_ADDITIVE: &[&str] = &[
-        "不过", "但是", "然而", "可是", "而且", "并且", "同时", "另外", "也要", "还要", "不仅",
-        "除了", "顺便", "所以", "因此", "结果", "然后", "接着", "最后", "尤其是",
-    ];
-
     if has_abort {
         loop {
             let inline_locks = collect_inline_locked_ranges(&cur);
             let mut found: Option<(usize, usize, String)> = None;
-            for marker in ABORT_MARKERS {
+            for marker in &tables.abort_markers {
                 let mut search_from = 0usize;
-                while let Some(rel) = cur[search_from..].find(marker) {
+                while let Some(rel) = cur[search_from..].find(marker.as_str()) {
                     let m_start = search_from + rel;
                     let m_end = m_start + marker.len();
                     search_from = m_end;
@@ -325,11 +296,20 @@ fn apply_half_sentence_abort_and_refinement(
                     let left_completed_past = left_frag.contains('了')
                         || left_frag.contains("完成")
                         || left_frag.contains("结束");
-                    let dangling = DANGLING_SUFFIXES.iter().any(|s| left_frag.ends_with(s))
-                        || is_topic_opener_abort(left_frag)
+                    let dangling = tables
+                        .dangling_suffixes
+                        .iter()
+                        .any(|s| left_frag.ends_with(s.as_str()))
+                        || is_topic_opener_abort(left_frag, tables)
                         || (explicit_right_abort && !left_completed_past);
-                    let restarts = RESTART_PREFIXES.iter().any(|p| right_frag.starts_with(p));
-                    let additive = CONCESSIVE_OR_ADDITIVE.iter().any(|c| right_frag.contains(c));
+                    let restarts = tables
+                        .restart_prefixes
+                        .iter()
+                        .any(|p| right_frag.starts_with(p.as_str()));
+                    let additive = tables
+                        .concessive_or_additive
+                        .iter()
+                        .any(|c| right_frag.contains(c.as_str()));
                     // Guard conditional sentences like `如果今天下雨……我们就不去了`.
                     let is_conditional = (left_frag.starts_with("如果") || left_frag.starts_with("要是"))
                         && (right_frag.contains('就') || !explicit_right_abort);
@@ -368,32 +348,11 @@ fn apply_half_sentence_abort_and_refinement(
     // Pattern 7c: Explicit self-refinement with overlapping noun/topic phrase:
     // `...货量预测的，准确地说，是货量预测误差过大的问题。`
     //   -> `...货量预测误差过大的问题。`
-    const REFINEMENT_MARKERS: &[&str] = &[
-        "，更准确地说，",
-        "，准确地说，",
-        "，准确地说是",
-        "，准确来讲，",
-        "，更严格地说，",
-        "，严格来说，",
-        "，严格地说，",
-        "，严格来讲，",
-        "，更确切地说，",
-        "，确切地说，",
-        "，确切来讲，",
-        "，具体地说，",
-        "，具体来说，",
-        "，换句话说，",
-        "，我的意思是，",
-        "，应该说是，",
-        "，应该说，",
-        "，或者说，",
-        "，不如说，",
-    ];
     loop {
         let inline_locks = collect_inline_locked_ranges(&cur);
         let mut applied = false;
-        for marker in REFINEMENT_MARKERS {
-            let Some(m_start) = cur.find(marker) else {
+        for marker in &tables.refinement_markers {
+            let Some(m_start) = cur.find(marker.as_str()) else {
                 continue;
             };
             let m_end = m_start + marker.len();
@@ -463,16 +422,13 @@ fn apply_half_sentence_abort_and_refinement(
 fn apply_fillers(
     text: &str,
     mask: &ProtectionMask,
+    brain: &ShionBrain,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
+    let tables = &brain.disfluency;
     let mut cur = text.to_string();
 
     // 1. Leading / sentence-start pause fillers (`嗯，`, `那个，`, `就是，`, `呃，`, etc.).
-    const LEADING_FILLERS: &[&str] = &[
-        "怎么说呢", "怎么讲呢", "然后呢", "嗯那个", "呃那个", "额那个", "啊那个", "就那个",
-        "就这个", "就是说", "那个吧", "这个吧", "那什么", "那啥", "那个", "这个", "就是",
-        "嗯嗯", "嗯", "呃", "额", "唔", "诶", "唉", "欸", "啊", "哦",
-    ];
     loop {
         let inline_locks = collect_inline_locked_ranges(&cur);
         let mut changed = false;
@@ -494,7 +450,8 @@ fn apply_fillers(
             if rest.is_empty() {
                 continue;
             }
-            for &filler in LEADING_FILLERS {
+            for filler_s in &tables.leading_fillers {
+                let filler = filler_s.as_str();
                 if !rest.starts_with(filler) {
                     continue;
                 }
@@ -577,26 +534,25 @@ fn apply_fillers(
         }
     }
 
-    // 2. Mid-sentence hesitation fillers surrounded by pauses (`，呃，`, `，嗯，`, `，那个，`, `，就是，`).
+    // 2. Mid-sentence hesitation fillers surrounded by pauses (`，呃，`, `，嗯，`, `，那个，`, `，就是，`),
+    // scored directly by Mode-A linear head `discourse_filler` (8 CJK chars = 16 quantized weights).
     if cur.contains(['，', ',', '、', '；', ';']) {
-        const PURE_HESITATION: &[&str] = &["呃", "嗯", "额", "唔", "啊", "哦", "诶", "哎"];
-        const DISCOURSE_FILLERS: &[&str] = &[
-            "怎么说呢", "怎么讲呢", "然后呢", "那个", "就是说", "就是", "那啥", "这个吧", "那个吧",
-        ];
-        let mut active: Vec<(&'static str, bool)> = PURE_HESITATION
+        let mut active: Vec<(&str, bool)> = tables
+            .pure_hesitation
             .iter()
-            .filter(|f| cur.contains(**f))
-            .map(|f| (*f, true))
+            .filter(|f| cur.contains(f.as_str()))
+            .map(|f| (f.as_str(), true))
             .chain(
-                DISCOURSE_FILLERS
+                tables
+                    .discourse_fillers
                     .iter()
-                    .filter(|f| cur.contains(**f))
-                    .map(|f| (*f, false)),
+                    .filter(|f| cur.contains(f.as_str()))
+                    .map(|f| (f.as_str(), false)),
             )
             .collect();
         while !active.is_empty() {
             let inline_locks = collect_inline_locked_ranges(&cur);
-            let mut matched: Option<(usize, usize, String, bool, &'static str)> = None;
+            let mut matched: Option<(usize, usize, String, bool, &str)> = None;
 
             for &(filler, is_pure) in &active {
                 let mut search = 0usize;
@@ -619,18 +575,12 @@ fn apply_fillers(
                     if is_locked(mask, &inline_locks, ls, re, cur.len()) {
                         continue;
                     }
-                    // Protect emphasis phrases before `，就是，`.
-                    if filler == "就是" {
-                        let left_tail = &cur[..ls];
-                        if ["说的", "要的", "指的", "为的", "靠的", "怕的", "缺的", "改的", "差的", "找的"]
-                            .iter()
-                            .any(|s| left_tail.ends_with(s))
-                        {
-                            continue;
-                        }
+                    let feats = extract_discourse_features(&cur[..ls], filler, &cur[re..], is_pure);
+                    if brain.weights.score_discourse_filler(&feats) <= 0.0 {
+                        continue;
                     }
-                    let drop_both =
-                        is_pure && should_drop_both_commas_for_hesitation(&cur[..ls], &cur[re..]);
+                    let drop_both = is_pure
+                        && should_drop_both_commas_for_hesitation(&cur[..ls], &cur[re..], tables);
                     matched = Some((ls, re, cur[ls..re].to_string(), drop_both, filler));
                     break;
                 }
@@ -869,9 +819,9 @@ fn apply_fillers(
     // 3d. Stacked filler demonstratives (`这个这个那个`, `那个那个`, `这个那个`, `那个这个`)
     // and `那个` directly before plural personal pronouns (`咱们`/`我们`/`你们`/`他们`).
     if cur.contains("那个") || cur.contains("这个") {
-        const STACKED: &[&str] = &["这个这个那个", "那个那个这个", "这个那个", "那个这个", "那个那个"];
         let inline_locks = collect_inline_locked_ranges(&cur);
-        for pat in STACKED {
+        for pat_s in &tables.stacked_fillers {
+            let pat = pat_s.as_str();
             if !cur.contains(pat) {
                 continue;
             }
@@ -890,7 +840,7 @@ fn apply_fillers(
                     edits.push(AppliedEdit {
                         scenario_id: 5,
                         op: EditOpKind::Delete,
-                        old_text: (*pat).to_string(),
+                        old_text: pat.to_string(),
                         new_text: String::new(),
                         reason: format!("scenario05:stacked_filler({pat})"),
                     });
@@ -935,15 +885,6 @@ fn apply_fillers(
     // 4. Redundant filler demonstrative `今天这个打包环节` -> `今天打包环节`.
     // Strictly protects real demonstratives like `帮我打开那个文件` and `我说的就是这个问题`.
     if cur.contains("这个") {
-        const TIME_PREFIXES: &[&str] = &["今天", "昨天", "明天", "现在", "目前", "最近", "当天", "当期"];
-        const WORKFLOW_TOPICS: &[&str] = &[
-            "打包", "分拣", "集货", "集合", "出库", "入库", "发货", "收货", "理货", "备货", "复核",
-            "装车", "排班", "排产", "盘点", "调度", "审核", "测试", "编译", "构建", "部署", "开发",
-            "上线", "运营", "售后", "客服", "质检", "搬运", "装卸", "加工", "生产", "装配", "配送",
-            "派送", "揽收", "中转", "运输", "清点", "交接", "巡检",
-        ];
-        const WORKFLOW_HEADS: &[&str] = &["环节", "流程", "阶段", "步骤", "节点", "工序", "作业", "任务", "班次"];
-
         let inline_locks = collect_inline_locked_ranges(&cur);
         let mut next = String::with_capacity(cur.len());
         let mut cursor = 0usize;
@@ -952,17 +893,25 @@ fn apply_fillers(
             let ze = zs + "这个".len();
             let head = &cur[..zs];
             let tail = &cur[ze..];
-            let has_time_prefix = TIME_PREFIXES.iter().any(|p| head.ends_with(p));
+            let has_time_prefix = tables
+                .time_prefixes
+                .iter()
+                .any(|p| head.ends_with(p.as_str()));
             let is_workflow_np = has_time_prefix
                 && !is_locked(mask, &inline_locks, zs, ze, cur.len())
-                && (WORKFLOW_TOPICS.iter().any(|t| tail.starts_with(t)) || {
-                    let chars: Vec<char> = tail.chars().take(4).collect();
-                    chars.len() >= 4
-                        && chars.iter().all(|&c| is_cjk_char(c))
-                        && WORKFLOW_HEADS
-                            .iter()
-                            .any(|h| tail.chars().skip(2).collect::<String>().starts_with(h))
-                });
+                && (tables
+                    .workflow_topics
+                    .iter()
+                    .any(|t| tail.starts_with(t.as_str()))
+                    || {
+                        let chars: Vec<char> = tail.chars().take(4).collect();
+                        chars.len() >= 4
+                            && chars.iter().all(|&c| is_cjk_char(c))
+                            && tables
+                                .workflow_heads
+                                .iter()
+                                .any(|h| tail.chars().skip(2).collect::<String>().starts_with(h.as_str()))
+                    });
             if is_workflow_np {
                 next.push_str(&cur[cursor..zs]);
                 edits.push(AppliedEdit {
@@ -981,17 +930,18 @@ fn apply_fillers(
         cur = next;
     }
 
-    cur = apply_spoken_thinking_fillers(&cur, mask, edits);
+    cur = apply_spoken_thinking_fillers(&cur, mask, brain, edits);
     cur
 }
 
 fn apply_spoken_thinking_fillers(
     text: &str,
     mask: &ProtectionMask,
+    brain: &ShionBrain,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
     let mut cur = text.to_string();
-    let mode_a = active_lexicon().disfluency_weights;
+    let mode_a = brain.weights;
 
     // 1. Demonstrative echo across `就是`: `这个就是这个` -> `这个`, `那个就是那个` -> `那个`.
     for (pat, rep) in [
@@ -1403,29 +1353,31 @@ fn contains_digits(s: &str) -> bool {
         || (char_count <= 2 && s.contains('一'))
 }
 
-fn is_aab_word_stutter(ch: char, prev_ch: Option<char>, after_first: &str) -> bool {
-    const AAB_WORDS: &[&str] = &[
-        "已经", "正在", "感觉", "觉得", "其实", "必须", "非常", "特别", "总是", "总体", "总计",
-        "总算", "可以", "可能", "可是", "或者", "而且", "既然", "到底", "只是", "只要", "只有",
-        "没有", "没问题", "没关系", "有点", "有些", "有的", "有没有", "关于", "关闭", "为了",
-        "为什么", "重新", "继续", "准备", "确认", "确定", "安排", "马上", "立刻", "应该",
-        "需要", "然后", "因为", "所以", "但是", "虽然", "如果", "明天", "今天", "昨天", "现在",
-        "目前", "大概", "否则", "除非", "至少", "最多", "最少", "最终", "通常", "经常", "基本",
-        "主要", "尤其", "简直", "完全", "绝对", "肯定", "当然", "果然", "居然", "竟然", "突然",
-        "偶尔", "反正", "实际", "事实", "总之", "另外", "同时", "并且", "还是", "还有",
-        // Round 3 generalized polysyllabic verbs, adverbs & discourse conjunctions.
-        "讨论", "研究", "整理", "处理", "测试", "验证", "修改", "优化", "补充", "完善", "排查",
-        "梳理", "沟通", "联系", "跟进", "反馈", "解决", "构建", "编译", "部署", "配置", "升级",
-        "删除", "添加", "创建", "保存", "保持", "坚持", "增加", "减少", "降低", "控制", "执行",
-        "获取", "搜索", "复制", "粘贴", "显示", "隐藏", "启动", "停止", "刷新", "参考", "参加",
-        "参与", "选择", "使用", "帮助", "告诉", "记住", "忘记", "知道", "考虑", "商量", "决定",
-        "建议", "希望", "担心", "同意", "拒绝", "允许", "影响", "负责", "普遍", "格外", "相当",
-        "稍微", "略微", "尽量", "尽快", "逐步", "逐渐", "随时", "立即", "赶紧", "赶快", "首先",
-        "其次", "接着", "由于", "尽管", "此外", "假如", "无论", "即使", "哪怕", "与其", "宁可",
-        "于是", "倒是", "反而", "原来", "本来", "显然", "明显", "难道", "根本", "至于", "关键",
-        "或许", "也许", "估计", "几乎", "曾经", "刚才", "每天", "都是", "都要", "更加",
-    ];
-    let matched = AAB_WORDS.iter().any(|w| after_first.starts_with(w));
+fn is_aab_word_stutter(
+    ch: char,
+    prev_ch: Option<char>,
+    after_first: &str,
+    tables: &DisfluencyTables,
+) -> bool {
+    let matched = {
+        let mut ci = after_first.char_indices();
+        let mut hit = false;
+        let _ = ci.next(); // skip 1st char
+        for _ in 0..3 {
+            if let Some((end_b, c)) = ci.next() {
+                if tables
+                    .aab_words
+                    .contains(&after_first[..end_b + c.len_utf8()])
+                {
+                    hit = true;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        hit
+    };
     if !matched {
         if ch == '先' {
             return ["先看", "先说", "先做", "先去", "先来", "先试", "先查", "先改", "先写", "先发", "先打", "先确", "先分", "先整", "先处", "先测", "先检", "先把"]
@@ -1466,6 +1418,7 @@ fn is_repeat_separator(ch: char) -> bool {
 fn apply_stutters_and_repeats(
     text: &str,
     mask: &ProtectionMask,
+    tables: &DisfluencyTables,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
     let mut cur = text.to_string();
@@ -1643,9 +1596,6 @@ fn apply_stutters_and_repeats(
 
     // 1c. Spaced pronoun repeat across short temporal/epistemic adverb (`它目前它` -> `它目前`).
     {
-        const MID_ADVS: &[&str] = &[
-            "目前", "现在", "其实", "已经", "大概", "好像", "应该", "基本", "本身", "本来",
-        ];
         const PRONS: &[char] = &['它', '我', '你', '他', '她'];
         let inline_locks = collect_inline_locked_ranges(&cur);
         let chars: Vec<(usize, char)> = cur.char_indices().collect();
@@ -1662,7 +1612,7 @@ fn apply_stutters_and_repeats(
                     let adv_e = chars[i + 3].0;
                     let adv = &cur[adv_s..adv_e];
                     let next_after = chars.get(i + 4).map(|x| x.1);
-                    if MID_ADVS.contains(&adv)
+                    if tables.mid_advs.iter().any(|a| a == adv)
                         && next_after != Some('们')
                         && !is_locked(mask, &inline_locks, sb, chars[i + 3].0 + ch.len_utf8(), cur.len())
                     {
@@ -1808,7 +1758,9 @@ fn apply_stutters_and_repeats(
                 run_end + 1 < n && chars[run_end].1 == chars[run_end + 1].1 && chars[run_end].1 != ch;
             if is_aabb_head {
                 false
-            } else if is_verb_quantifier_stutter || is_aab_word_stutter(ch, prev_ch, &cur[chars[i + 1].0..]) {
+            } else if is_verb_quantifier_stutter
+                || is_aab_word_stutter(ch, prev_ch, &cur[chars[i + 1].0..], tables)
+            {
                 true
             } else if !is_non_aa_stutter_char(ch) {
                 false
@@ -1871,12 +1823,13 @@ fn apply_stutters_and_repeats(
 fn repair_asr_pause_periods(
     text: &str,
     mask: &ProtectionMask,
+    brain: &ShionBrain,
     edits: &mut Vec<AppliedEdit>,
 ) -> String {
     if !text.contains('。') {
         return text.to_string();
     }
-    let mode_a = active_lexicon().disfluency_weights;
+    let mode_a = brain.weights;
     let inline_locks = collect_inline_locked_ranges(text);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
@@ -1981,18 +1934,21 @@ pub fn apply_disfluency_cleanup(
     mask: &ProtectionMask,
     _input: &CorrectionInput<'_>,
 ) -> (String, Vec<AppliedEdit>) {
-    if raw.trim().is_empty()
-        || mask.is_fully_protected_utterance()
-        || is_trailing_incomplete_repair_cue(raw)
-    {
+    if raw.trim().is_empty() || mask.is_fully_protected_utterance() {
+        return (raw.to_string(), Vec::new());
+    }
+    let brain = active_brain();
+    let tables = &brain.disfluency;
+    if is_trailing_incomplete_repair_cue(raw, tables) {
         return (raw.to_string(), Vec::new());
     }
 
     let mut edits = Vec::new();
-    let after_periods = repair_asr_pause_periods(raw, mask, &mut edits);
-    let after_abort = apply_half_sentence_abort_and_refinement(&after_periods, mask, &mut edits);
-    let after_fillers = apply_fillers(&after_abort, mask, &mut edits);
-    let after_stutters = apply_stutters_and_repeats(&after_fillers, mask, &mut edits);
+    let after_periods = repair_asr_pause_periods(raw, mask, &brain, &mut edits);
+    let after_abort =
+        apply_half_sentence_abort_and_refinement(&after_periods, mask, tables, &mut edits);
+    let after_fillers = apply_fillers(&after_abort, mask, &brain, &mut edits);
+    let after_stutters = apply_stutters_and_repeats(&after_fillers, mask, tables, &mut edits);
 
     if edits.is_empty() {
         return (raw.to_string(), Vec::new());

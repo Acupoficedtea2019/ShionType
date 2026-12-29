@@ -205,33 +205,33 @@ pub fn get_default_system_prompts() -> SystemPromptConfig {
 }
 
 #[tauri::command]
-pub fn get_hl_pack_status() -> crate::correction::unicode_pack::HlPackRuntimeStatus {
-    crate::correction::unicode_pack::current_pack_status()
+pub fn get_hl_pack_status() -> crate::correction::brain::HlPackRuntimeStatus {
+    crate::correction::brain::current_pack_status()
 }
 
 #[tauri::command]
 pub fn inspect_hl_pack_u14(
     pack_u14: String,
-) -> Result<crate::correction::unicode_pack::PackInspectReport, String> {
-    crate::correction::unicode_pack::inspect_pack_u14(&pack_u14)
+) -> Result<crate::correction::brain::PackInspectReport, String> {
+    crate::correction::brain::inspect_pack_u14(&pack_u14)
 }
 
 #[tauri::command]
 pub fn apply_personal_hl_pack(
     state: State<'_, AppState>,
     pack_u14: String,
-) -> Result<crate::correction::unicode_pack::HlPackRuntimeStatus, String> {
-    crate::correction::unicode_pack::apply_personal_pack_u14(state.bus.data_dir(), &pack_u14)
+) -> Result<crate::correction::brain::HlPackRuntimeStatus, String> {
+    crate::correction::brain::apply_personal_pack_u14(state.bus.data_dir(), &pack_u14)
 }
 
 #[tauri::command]
 pub fn clear_personal_hl_pack(
     state: State<'_, AppState>,
-) -> Result<crate::correction::unicode_pack::HlPackRuntimeStatus, String> {
-    crate::correction::unicode_pack::clear_personal_pack(state.bus.data_dir())
+) -> Result<crate::correction::brain::HlPackRuntimeStatus, String> {
+    crate::correction::brain::clear_personal_pack(state.bus.data_dir())
 }
 
 #[tauri::command]
 pub fn export_active_hl_pack_u14(include_builtin: Option<bool>) -> Result<String, String> {
-    crate::correction::unicode_pack::export_active_pack_u14(include_builtin.unwrap_or(false))
+    crate::correction::brain::export_active_pack_u14(include_builtin.unwrap_or(false))
 }

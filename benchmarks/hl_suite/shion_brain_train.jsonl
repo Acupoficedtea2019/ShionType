@@ -183,3 +183,84 @@
 {"task":"period","label":0,"sent":"这个参数表体积特别小。放进单文件毫无压力。","occ":0,"note":"KEEP: normal complete sentence"}
 {"task":"period","label":0,"sent":"整个流程耗时不到一毫秒。用户完全感知不到卡顿。","occ":0,"note":"KEEP: normal complete sentence"}
 {"task":"period","label":0,"sent":"本地模型作为过渡已经完成使命了。接下来全力迭代纯代码引擎。","occ":0,"note":"KEEP: complete sentence ending in 了。"}
+
+{"task": "budui", "label": 1, "left": "这个数据", "has_filler": false, "note": "EVAL: 数据不对"}
+{"task": "budui", "label": 1, "left": "这个数字", "has_filler": false, "note": "EVAL: 数字不对"}
+{"task": "budui", "label": 1, "left": "汇总的数量", "has_filler": false, "note": "EVAL: 数量不对"}
+{"task": "budui", "label": 1, "left": "最终的结果", "has_filler": false, "note": "EVAL: 结果不对"}
+{"task": "budui", "label": 1, "left": "你给的答案", "has_filler": false, "note": "EVAL: 答案不对"}
+{"task": "budui", "label": 1, "left": "收货地址", "has_filler": false, "note": "EVAL: 地址不对"}
+{"task": "budui", "label": 1, "left": "明天开会的时间", "has_filler": false, "note": "EVAL: 的时间不对"}
+{"task": "budui", "label": 1, "left": "预约的日期", "has_filler": false, "note": "EVAL: 日期不对"}
+{"task": "budui", "label": 1, "left": "这个文件的格式", "has_filler": false, "note": "EVAL: 格式不对"}
+{"task": "budui", "label": 1, "left": "整体方向", "has_filler": false, "note": "EVAL: 方向不对"}
+{"task": "budui", "label": 1, "left": "这里逻辑", "has_filler": false, "note": "EVAL: 逻辑不对"}
+{"task": "budui", "label": 1, "left": "接口参数", "has_filler": false, "note": "EVAL: 参数不对"}
+{"task": "budui", "label": 1, "left": "这个数", "has_filler": false, "note": "EVAL: 这个数不对"}
+{"task": "budui", "label": 1, "left": "你算的数", "has_filler": false, "note": "EVAL: 的数不对"}
+{"task": "budui", "label": 1, "left": "这个方案有点", "has_filler": false, "note": "EVAL: 有点不对"}
+{"task": "budui", "label": 1, "left": "感觉这里不太", "has_filler": false, "note": "EVAL: 不太不对"}
+{"task": "budui", "label": 1, "left": "整体方向好像", "has_filler": false, "note": "EVAL: 好像不对"}
+{"task": "budui", "label": 1, "left": "总觉得哪里", "has_filler": false, "note": "EVAL: 哪里不对"}
+{"task": "budui", "label": 1, "left": "你说的", "has_filler": false, "note": "EVAL: 说的不对"}
+{"task": "budui", "label": 1, "left": "代码写的", "has_filler": false, "note": "EVAL: 写的不对"}
+{"task": "budui", "label": 1, "left": "价格算的", "has_filler": false, "note": "EVAL: 算的不对"}
+{"task": "budui", "label": 1, "left": "如果这里", "has_filler": false, "note": "EVAL: conditional 如果这里不对"}
+{"task": "budui", "label": 1, "left": "要是状态", "has_filler": false, "note": "EVAL: conditional 要是状态不对"}
+{"task": "budui", "label": 1, "left": "版本号和信息", "has_filler": false, "note": "EVAL: 信息不对"}
+{"task": "budui", "label": 1, "left": "这个路径", "has_filler": false, "note": "EVAL: 路径不对"}
+{"task": "budui", "label": 1, "left": "这个代码", "has_filler": false, "note": "EVAL: 代码不对"}
+{"task": "budui", "label": 0, "left": "明天上午九点开会", "has_filler": false, "note": "REPAIR: time slot before 不对"}
+{"task": "budui", "label": 0, "left": "明天安排150人处理800件", "has_filler": false, "note": "REPAIR: numeric slot before 不对"}
+{"task": "budui", "label": 0, "left": "我们周三去深圳仓", "has_filler": false, "note": "REPAIR: city/day before 不对"}
+{"task": "budui", "label": 0, "left": "下周一发给张伟", "has_filler": false, "note": "REPAIR: person before 不对"}
+{"task": "budui", "label": 0, "left": "这次用Python来写", "has_filler": false, "note": "REPAIR: tool before 不对"}
+{"task": "budui", "label": 0, "left": "预算控制在50万", "has_filler": false, "note": "REPAIR: budget before 不对"}
+{"task": "budui", "label": 0, "left": "把表格发到微信", "has_filler": false, "note": "REPAIR: anchor before 不对"}
+{"task": "budui", "label": 0, "left": "白班安排20个人", "has_filler": false, "note": "REPAIR: shift before 不对"}
+{"task": "budui", "label": 0, "left": "这个方案发给李明", "has_filler": false, "note": "REPAIR: clause ending in person"}
+{"task": "budui", "label": 0, "left": "后天下午三点评审", "has_filler": false, "note": "REPAIR: meeting time"}
+{"task": "budui", "label": 0, "left": "把货发往广州", "has_filler": false, "note": "REPAIR: city"}
+{"task": "budui", "label": 0, "left": "一车间今天产了300箱", "has_filler": false, "note": "REPAIR: unit"}
+{"task": "budui", "label": 0, "left": "我们元旦节讨论", "has_filler": false, "note": "REPAIR: holiday"}
+{"task": "budui", "label": 0, "left": "这个数据", "has_filler": true, "note": "REPAIR: leading filler 呃不对 overrides noun"}
+{"task": "budui", "label": 0, "left": "明天开会的时间", "has_filler": true, "note": "REPAIR: leading filler 哦不对 overrides noun"}
+{"task": "budui", "label": 0, "left": "收货地址", "has_filler": true, "note": "REPAIR: leading filler 哎不对 overrides noun"}
+{"task": "budui", "label": 0, "left": "整体方向", "has_filler": true, "note": "REPAIR: leading filler 呃不对 overrides noun"}
+{"task": "budui", "label": 0, "left": "明天上午去北京", "has_filler": true, "note": "REPAIR: leading filler + city"}
+{"task": "budui", "label": 0, "left": "下午两点开会", "has_filler": true, "note": "REPAIR: leading filler + time"}
+{"task": "budui", "label": 0, "left": "我们用Docker部署", "has_filler": false, "note": "REPAIR: known tool"}
+{"task": "budui", "label": 0, "left": "发邮件给王敏", "has_filler": false, "note": "REPAIR: person"}
+{"task": "budui", "label": 0, "left": "这个版本定在周四上线", "has_filler": false, "note": "REPAIR: weekday"}
+{"task": "budui", "label": 0, "left": "今天安排180人", "has_filler": false, "note": "REPAIR: number"}
+{"task": "budui", "label": 0, "left": "下个月去上海出差", "has_filler": false, "note": "REPAIR: city"}
+{"task": "discourse", "label": 1, "left": "我们明天", "filler": "呃", "right": "上午十点开会", "is_pure": true, "note": "DROP: pure hesitation 呃"}
+{"task": "discourse", "label": 1, "left": "这个方案", "filler": "嗯", "right": "我觉得可行", "is_pure": true, "note": "DROP: pure hesitation 嗯"}
+{"task": "discourse", "label": 1, "left": "延迟大概", "filler": "额", "right": "不到一毫秒", "is_pure": true, "note": "DROP: pure hesitation 额"}
+{"task": "discourse", "label": 1, "left": "下周二", "filler": "啊", "right": "直接发内测版", "is_pure": true, "note": "DROP: pure hesitation 啊"}
+{"task": "discourse", "label": 1, "left": "我刚刚", "filler": "哦", "right": "已经跑完单测了", "is_pure": true, "note": "DROP: pure hesitation 哦"}
+{"task": "discourse", "label": 1, "left": "这个引擎", "filler": "怎么说呢", "right": "体积非常小", "is_pure": false, "note": "DROP: multi-char discourse 怎么说呢"}
+{"task": "discourse", "label": 1, "left": "本地推理", "filler": "怎么讲呢", "right": "不占显存", "is_pure": false, "note": "DROP: multi-char discourse 怎么讲呢"}
+{"task": "discourse", "label": 1, "left": "跑通以后", "filler": "然后呢", "right": "再把权重热下发", "is_pure": false, "note": "DROP: multi-char discourse 然后呢"}
+{"task": "discourse", "label": 1, "left": "我们现在", "filler": "那个", "right": "先把规则抽出来", "is_pure": false, "note": "DROP: pause-bounded 那个"}
+{"task": "discourse", "label": 1, "left": "具体来说", "filler": "就是说", "right": "全放进一个文件", "is_pure": false, "note": "DROP: pause-bounded 就是说"}
+{"task": "discourse", "label": 1, "left": "这个功能", "filler": "就是", "right": "支持热更新", "is_pure": false, "note": "DROP: pause-bounded 就是"}
+{"task": "discourse", "label": 1, "left": "刚才说的", "filler": "那啥", "right": "词表已经去重了", "is_pure": false, "note": "DROP: pause-bounded 那啥"}
+{"task": "discourse", "label": 1, "left": "这件事", "filler": "这个吧", "right": "下周再定", "is_pure": false, "note": "DROP: pause-bounded 这个吧"}
+{"task": "discourse", "label": 1, "left": "纯代码", "filler": "那个吧", "right": "确实快很多", "is_pure": false, "note": "DROP: pause-bounded 那个吧"}
+{"task": "discourse", "label": 1, "left": "我们打算", "filler": "就是", "right": "用汉字存权重", "is_pure": false, "note": "DROP: pause-bounded 就是"}
+{"task": "discourse", "label": 1, "left": "今天主要", "filler": "那个", "right": "核对下盲测数据", "is_pure": false, "note": "DROP: pause-bounded 那个"}
+{"task": "discourse", "label": 0, "left": "我刚才说的", "filler": "就是", "right": "这个纯代码引擎", "is_pure": false, "note": "KEEP: emphasis 说的，就是，"}
+{"task": "discourse", "label": 0, "left": "我们现在要的", "filler": "就是", "right": "毫秒级响应", "is_pure": false, "note": "KEEP: emphasis 要的，就是，"}
+{"task": "discourse", "label": 0, "left": "这里指的", "filler": "就是", "right": "零依赖离线方案", "is_pure": false, "note": "KEEP: emphasis 指的，就是，"}
+{"task": "discourse", "label": 0, "left": "做这件事为的", "filler": "就是", "right": "把体积压到最小", "is_pure": false, "note": "KEEP: emphasis 为的，就是，"}
+{"task": "discourse", "label": 0, "left": "它能这么快靠的", "filler": "就是", "right": "纯表查和点积", "is_pure": false, "note": "KEEP: emphasis 靠的，就是，"}
+{"task": "discourse", "label": 0, "left": "线上最怕的", "filler": "就是", "right": "无端误伤原文", "is_pure": false, "note": "KEEP: emphasis 怕的，就是，"}
+{"task": "discourse", "label": 0, "left": "现在唯一缺的", "filler": "就是", "right": "前端粘贴入口", "is_pure": false, "note": "KEEP: emphasis 缺的，就是，"}
+{"task": "discourse", "label": 0, "left": "这次要改的", "filler": "就是", "right": "全局统一大脑包", "is_pure": false, "note": "KEEP: emphasis 改的，就是，"}
+{"task": "discourse", "label": 0, "left": "目前差的", "filler": "就是", "right": "最后一遍回归测试", "is_pure": false, "note": "KEEP: emphasis 差的，就是，"}
+{"task": "discourse", "label": 0, "left": "大家一直在找的", "filler": "就是", "right": "这种轻量级架构", "is_pure": false, "note": "KEEP: emphasis 找的，就是，"}
+{"task": "discourse", "label": 0, "left": "你选一下", "filler": "那个", "right": "", "is_pure": false, "note": "KEEP: empty right tail"}
+{"task": "discourse", "label": 0, "left": "看下", "filler": "就是", "right": "", "is_pure": false, "note": "KEEP: empty right tail"}
+{"task": "discourse", "label": 0, "left": "他说的", "filler": "就是", "right": "这个意思", "is_pure": false, "note": "KEEP: emphasis 说的，就是，"}
+{"task": "discourse", "label": 0, "left": "客户要的", "filler": "就是", "right": "稳定零崩溃", "is_pure": false, "note": "KEEP: emphasis 要的，就是，"}

@@ -3,8 +3,8 @@ use std::ops::Range;
 
 use pinyin::{ToPinyin, ToPinyinMulti};
 
+use crate::correction::brain::{active_brain, ShionBrain};
 use crate::correction::types::{AppliedEdit, AppScene, CorrectionInput, EditOpKind, ProtectionMask};
-use crate::correction::unicode_pack::{active_lexicon, LoadedLexiconPack};
 use crate::hotwords::parse_hotword_entry;
 use crate::personal_memory::{classify_app_context, MemoryItemStatus, PersonalMemoryStore};
 
@@ -247,45 +247,37 @@ fn is_common_protected_2char_word(word: &str) -> bool {
     )
 }
 
-fn is_ai_tech_context(text: &str, scene: AppScene) -> bool {
+fn is_ai_tech_context(text: &str, scene: AppScene, brain: &ShionBrain) -> bool {
     if scene == AppScene::CodingOrTerminal {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    const CUES: &[&str] = &[
-        "模型", "大模型", "ai", "gpt", "chatgpt", "claude", "codex", "kimi", "deepseek", "gemini",
-        "openai", "anthropic", "qwen", "千问", "豆包", "提示词", "prompt", "api", "sdk", "token",
-        "agent", "代码", "编程", "接口", "插件", "cursor", "windsurf", "cline", "openclaw",
-        "github", "vscode", "vs code", "mcp", "rag", "推理", "量化", "部署", "微调", "脚本",
-        "函数", "终端", "开源",
-    ];
-    CUES.iter().any(|c| lower.contains(c))
+    brain
+        .lexicon
+        .ai_tech_cues
+        .iter()
+        .any(|c| lower.contains(c.as_str()))
 }
 
-fn is_cloud_infra_or_weather_context(text: &str) -> bool {
+fn is_cloud_infra_or_weather_context(text: &str, brain: &ShionBrain) -> bool {
     let lower = text.to_ascii_lowercase();
-    const GUARDS: &[&str] = &[
-        "阿里云", "腾讯云", "华为云", "百度云", "金山云", "icloud", "cloudflare", "cloud drive",
-        "nextcloud", "owncloud", "cloud computing", "aws cloud", "google cloud", "azure cloud",
-        "cloud native", "cloud server", "cloud storage", "cloud service", "cloud api",
-        "cloud platform", "cloud function", "public cloud", "private cloud", "hybrid cloud",
-        "cloud sync", "cloud backup", "云盘", "云端", "云计算", "云服务", "云原生", "云服务器",
-        "云存储", "云平台", "公有云", "私有云", "混合云", "云同步", "云备份", "云函数", "云安全",
-        "上云", "云厂商", "天气", "云朵", "乌云", "白云", "多云",
-    ];
-    GUARDS.iter().any(|c| lower.contains(c))
+    brain
+        .lexicon
+        .cloud_infra_guards
+        .iter()
+        .any(|c| lower.contains(c.as_str()))
 }
 
-fn is_workforce_app_context(app_context: Option<&str>) -> bool {
+fn is_workforce_app_context(app_context: Option<&str>, brain: &ShionBrain) -> bool {
     let Some(ctx) = app_context else {
         return false;
     };
     let lower = ctx.to_ascii_lowercase();
-    const CUES: &[&str] = &[
-        "排班", "出勤", "考勤", "班次", "人力", "人事", "hr", "仓储", "物流", "排产", "班组",
-        "调度", "工时", "warehouse", "logistics", "shift", "schedule", "roster", "wms",
-    ];
-    CUES.iter().any(|c| lower.contains(c))
+    brain
+        .lexicon
+        .workforce_app_cues
+        .iter()
+        .any(|c| lower.contains(c.as_str()))
 }
 
 fn app_context_matches_hint(app_context: Option<&str>, hint: &str) -> bool {
@@ -934,14 +926,14 @@ fn collect_builtin_translit_candidates(
     mask: &ProtectionMask,
     scene: AppScene,
     prefer_spacing: bool,
-    pack: &LoadedLexiconPack,
+    brain: &ShionBrain,
     out: &mut Vec<CandidateEdit>,
 ) {
-    let ai_ctx = is_ai_tech_context(raw, scene);
-    let cloud_guard = is_cloud_infra_or_weather_context(raw);
-    let translit_base = pack.scoring.translit_base_score;
+    let ai_ctx = is_ai_tech_context(raw, scene, brain);
+    let cloud_guard = is_cloud_infra_or_weather_context(raw, brain);
+    let translit_base = brain.weights.lexicon_scoring.translit_base_score;
 
-    for rule in &pack.translit_rules {
+    for rule in &brain.lexicon.translit_rules {
         if rule.requires_ai_context && !ai_ctx {
             continue;
         }
@@ -1055,7 +1047,7 @@ fn collect_spaced_acronym_candidates(
     raw: &str,
     char_bounds: &[(usize, char)],
     mask: &ProtectionMask,
-    pack: &LoadedLexiconPack,
+    brain: &ShionBrain,
     out: &mut Vec<CandidateEdit>,
 ) {
     let n = char_bounds.len();
@@ -1095,7 +1087,7 @@ fn collect_spaced_acronym_candidates(
             if !valid {
                 continue;
             }
-            if !pack.spaced_acronyms.contains(upper.as_str()) {
+            if !brain.lexicon.spaced_acronyms.contains(upper.as_str()) {
                 continue;
             }
             // For 2-letter acronyms, require uppercase OR adjacent CJK to avoid touching lowercase English words.
@@ -1135,12 +1127,12 @@ fn collect_homophone_candidates(
     mask: &ProtectionMask,
     scene: AppScene,
     app_context: Option<&str>,
-    pack: &LoadedLexiconPack,
+    brain: &ShionBrain,
     out: &mut Vec<CandidateEdit>,
 ) {
-    let workforce_app = is_workforce_app_context(app_context);
-    let sw = pack.scoring;
-    for rule in &pack.homophone_rules {
+    let workforce_app = is_workforce_app_context(app_context, brain);
+    let sw = brain.weights.lexicon_scoring;
+    for rule in &brain.lexicon.homophone_rules {
         let pat = &rule.wrong_chars;
         let plen = pat.len();
         if plen == 0 || plen > char_bounds.len() {
@@ -1283,7 +1275,7 @@ fn collect_omission_and_extra_char_candidates(
     raw: &str,
     char_bounds: &[(usize, char)],
     mask: &ProtectionMask,
-    pack: &LoadedLexiconPack,
+    brain: &ShionBrain,
     out: &mut Vec<CandidateEdit>,
 ) {
     let n = char_bounds.len();
@@ -1303,7 +1295,8 @@ fn collect_omission_and_extra_char_candidates(
             continue;
         }
         let tail = &raw[eb..];
-        let matched_verb = pack
+        let matched_verb = brain
+            .lexicon
             .jinbu_verbs
             .iter()
             .find(|v| tail.starts_with(v.as_str()));
@@ -1566,8 +1559,8 @@ pub fn apply_recognition_repairs(
         &mut candidates,
     );
 
-    // Load pre-indexed SHION-U14 lexicon & Mode-A scoring weights once (O(1) Arc clone).
-    let pack = active_lexicon();
+    // Load pre-indexed unified SHION-U14 brain & Mode-A scoring weights once (O(1) Arc clone).
+    let brain = active_brain();
 
     // Scenarios 02 & 03 — Built-in domain aliases, transliterations, casing & spaced acronyms.
     collect_builtin_translit_candidates(
@@ -1576,10 +1569,10 @@ pub fn apply_recognition_repairs(
         mask,
         scene,
         prefer_spacing,
-        &pack,
+        &brain,
         &mut candidates,
     );
-    collect_spaced_acronym_candidates(raw, &char_bounds, mask, &pack, &mut candidates);
+    collect_spaced_acronym_candidates(raw, &char_bounds, mask, &brain, &mut candidates);
 
     // Scenario 01 — Context-scored homophones & near-homophones vs KEEP = 0.
     collect_homophone_candidates(
@@ -1588,12 +1581,12 @@ pub fn apply_recognition_repairs(
         mask,
         scene,
         input.app_context,
-        &pack,
+        &brain,
         &mut candidates,
     );
 
     // Scenario 04 — High-certainty omissions & extra characters (never fabricate numbers/times/dates).
-    collect_omission_and_extra_char_candidates(raw, &char_bounds, mask, &pack, &mut candidates);
+    collect_omission_and_extra_char_candidates(raw, &char_bounds, mask, &brain, &mut candidates);
 
     if candidates.is_empty() {
         return (raw.to_string(), Vec::new());

@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::correction::brain::{active_brain, extract_budui_features, RepairTables};
 use crate::correction::protection::{
     build_protection_mask, format_canonical_num, is_zh_num_char, parse_numeric_str,
 };
@@ -95,187 +96,8 @@ struct CueHit {
     bridge_verb: Option<String>,
 }
 
-const DAYS: &[&str] = &["大后天", "后天", "明天", "今天", "昨天", "前天"];
-const WEEKDAY_PREFIXES: &[&str] = &["下下", "上上", "下", "上", "这", "本"];
-const WEEKDAYS: &[&str] = &[
-    "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日", "星期天", "礼拜一",
-    "礼拜二", "礼拜三", "礼拜四", "礼拜五", "礼拜六", "礼拜日", "礼拜天", "周一", "周二", "周三",
-    "周四", "周五", "周六", "周日", "周天",
-];
-const WEEK_PERIODS: &[&str] = &["下下周", "上上周", "下周", "本周", "这周", "上周"];
-const MONTH_PERIODS: &[&str] = &["下个月", "这个月", "上个月", "下月", "本月", "上月"];
-const YEAR_PERIODS: &[&str] = &["大后年", "后年", "明年", "今年", "去年", "前年"];
-const HOLIDAYS: &[&str] = &[
-    "圣诞节", "元旦节", "元旦", "国庆节", "中秋节", "端午节", "春节", "清明节", "劳动节",
-    "元宵节", "重阳节", "七夕节", "除夕", "七夕",
-];
-const MERIDIEMS: &[&str] = &[
-    "明天早上", "今天早上", "后天早上", "明早", "今早", "昨晚", "明晚", "今晚", "早上", "早晨",
-    "上午", "中午", "下午", "晚上", "傍晚", "凌晨", "夜里",
-];
-const UNITS: &[&str] = &[
-    "平方公里", "个工位", "平方米", "个人", "小时", "分钟", "毫秒", "公里", "千米", "厘米",
-    "毫米", "公斤", "毫升", "平米", "人次", "万元", "亿元", "块钱", "GB", "MB", "TB", "KB",
-    "ms", "kg", "km", "cm", "mm", "ml", "㎡", "m²", "人", "箱", "件", "台", "套", "口", "场",
-    "个", "条", "张", "份", "单", "元", "块", "万", "千", "亿", "米", "克", "吨", "升", "秒",
-    "天", "批", "组", "班", "页", "行", "列", "项", "款", "笔", "家", "名", "位", "辆", "架",
-    "艘", "本", "支", "瓶", "袋", "盒", "包", "桶", "罐", "棵", "只", "头", "匹", "间", "栋",
-    "层", "户", "度", "斤", "亩", "坪", "平", "倍", "年", "月", "周", "g", "L", "%", "％",
-];
-const TIME_OF_DAY_ANCHORS: &[&str] = &[
-    "明早", "今早", "昨晚", "明晚", "今晚", "早上", "早晨", "上午", "中午", "下午", "晚上",
-    "傍晚", "凌晨", "夜里",
-];
-const ANCHORS: &[&str] = &[
-    "大夜班", "白班", "夜班", "早班", "晚班", "中班", "上半场", "下半场", "第一批", "第二批",
-    "第三批", "第一轮", "第二轮", "第三轮", "一车间", "二车间", "三车间", "一号仓", "二号仓",
-    "三号仓", "研发组", "测试组", "产品组", "运营组", "标准版", "专业版", "基础版", "旗舰版",
-    "明早", "今早", "昨晚", "明晚", "今晚", "早上", "早晨", "上午", "中午", "下午", "晚上",
-    "傍晚", "凌晨", "夜里", "东莞", "广州", "深圳", "北京", "上海", "杭州", "成都", "重庆",
-    "武汉", "西安", "苏州", "南京", "天津", "厦门", "青岛", "长沙", "郑州", "宁波", "无锡",
-    "佛山", "合肥", "福州", "济南", "珠海", "惠州", "中山", "一厂", "二厂", "三厂", "一仓",
-    "二仓", "三仓", "主仓", "分仓", "总仓", "冷链", "常温", "干线", "支线", "直发", "中转",
-    "华东", "华南", "华北", "华中", "西南", "西北", "东北", "国内", "海外", "A区", "B区",
-    "C区", "D区", "东区", "西区", "南区", "北区", "A组", "B组", "C组", "D组", "一组", "二组",
-    "三组", "A店", "B店", "C店", "一线", "二线", "三线", "四线", "一楼", "二楼", "三楼",
-    "四楼", "一期", "二期", "三期", "一档", "二档", "三档", "高配", "低配", "初稿", "终稿",
-    "大件", "小件", "标品", "非标", "总部", "分部", "分店", "总店", "门店", "仓库", "线上",
-    "线下", "微信", "飞书", "钉钉", "邮件", "短信", "电话", "网页", "上月", "本月", "下月",
-    "上半年", "下半年",
-];
-const CITIES: &[&str] = &[
-    "哈尔滨", "石家庄", "乌鲁木齐", "呼和浩特", "新加坡", "东莞", "广州", "深圳", "北京", "上海",
-    "杭州", "成都", "重庆", "武汉", "西安", "苏州", "南京", "天津", "厦门", "青岛", "长沙",
-    "郑州", "宁波", "无锡", "佛山", "合肥", "福州", "济南", "大连", "沈阳", "昆明", "南宁",
-    "贵阳", "南昌", "太原", "长春", "兰州", "海口", "三亚", "香港", "澳门", "台北", "珠海",
-    "惠州", "中山", "嘉兴", "常州", "徐州", "温州", "泉州", "烟台", "东京", "首尔", "伦敦",
-    "纽约", "巴黎", "柏林", "悉尼",
-];
-const LOCATION_VERBS: &[&str] = &[
-    "目的地是", "出发地是", "地点在", "地点是", "地址是", "飞往", "发往", "送到", "寄到",
-    "发到", "去", "在", "从", "到",
-];
-const ANCHOR_CONNECTORS: &[&str] = &[
-    "应该是", "应当是", "调整为", "调整成", "改为", "改成", "换成", "安排", "准备", "需要",
-    "增加", "调到", "还是", "排", "设", "定", "给", "备", "发", "收", "留", "派", "到", "是",
-    "为", "的",
-];
-const REPAIR_NEGATION_TAILS: &[&str] = &[
-    "也不行", "还是不行", "都不行", "不行", "也不对", "不合适", "也不合适", "不可以", "也不可以",
-    "没用", "太晚了", "太晚", "太早了", "太早",
-];
-const EVALUATIVE_NOUNS_BEFORE_BUDUI: &[&str] = &[
-    "数据", "这个数", "那个数", "数字", "数量", "结果", "答案", "地址", "时间", "日期", "格式",
-    "写法", "说法", "方向", "公式", "逻辑", "名字", "名称", "编号", "价格", "金额", "人名",
-    "位置", "路径", "代码", "参数", "条件", "状态", "信息", "内容", "版本", "记录", "选项",
-    "这个", "那个", "这里", "那里",
-];
-const CONDITIONAL_CUES: &[&str] = &["如果", "假如", "要是", "倘若", "若", "一旦", "只要"];
-const PERSON_VERBS: &[&str] = &[
-    "打电话给", "发消息给", "发邮件给", "汇报给", "抄送给", "同步给", "负责人是", "联系人是",
-    "收件人是", "主讲人是", "对接人是", "审批人是", "经理是", "主管是", "组长是", "问一下",
-    "问下", "叫上", "转告", "提醒", "告诉", "对接", "发给", "寄给", "转给", "交给", "抄送",
-    "联系", "通知", "我叫", "叫", "找", "给",
-];
-const TOOL_VERBS: &[&str] = &["使用", "改用", "换成", "用"];
-const KNOWN_TOOLS: &[&str] = &[
-    "TypeScript",
-    "JavaScript",
-    "PostgreSQL",
-    "PowerPoint",
-    "Kubernetes",
-    "ShionType",
-    "Markdown",
-    "DeepSeek",
-    "Obsidian",
-    "Tailwind",
-    "GraphQL",
-    "ChatGPT",
-    "Whisper",
-    "Android",
-    "Windows",
-    "Next.js",
-    "Angular",
-    "Node.js",
-    "OpenAI",
-    "Gemini",
-    "Claude",
-    "Python",
-    "Golang",
-    "Kotlin",
-    "Flutter",
-    "Ubuntu",
-    "Safari",
-    "VSCode",
-    "Cursor",
-    "GitHub",
-    "GitLab",
-    "Linear",
-    "Notion",
-    "Discord",
-    "Feishu",
-    "WeChat",
-    "DingTalk",
-    "SQLite",
-    "MongoDB",
-    "Postgres",
-    "Docker",
-    "Nginx",
-    "Redis",
-    "MySQL",
-    "Kafka",
-    "Linux",
-    "macOS",
-    "React",
-    "Swift",
-    "Tauri",
-    "Excel",
-    "Figma",
-    "Slack",
-    "Teams",
-    "Qwen",
-    "Chrome",
-    "Edge",
-    "Jira",
-    "Zoom",
-    "Lark",
-    "Word",
-    "Rust",
-    "Java",
-    "Node",
-    "HTML",
-    "Ruby",
-    "YAML",
-    "TOML",
-    "JSON",
-    "REST",
-    "Vite",
-    "C++",
-    "PHP",
-    "Vue",
-    "CSS",
-    "SQL",
-    "PPT",
-    "PDF",
-    "CSV",
-    "K8s",
-    "API",
-    "SDK",
-    "CLI",
-    "GPU",
-    "CPU",
-    "NPU",
-    "RAM",
-    "iOS",
-    "C#",
-    "Go",
-];
-const BRIDGE_VERBS: &[&str] = &[
-    "应该是", "应当是", "打电话给", "发消息给", "发邮件给", "抄送给", "改成", "改为", "换成",
-    "联系", "通知", "发给", "抄送", "转告", "提醒", "告诉", "对接", "我叫", "派", "安排", "使用",
-    "用", "是",
-];
-const BACKREF_CUES: &[&str] = &["刚刚说的", "刚才说的", "前面说的", "上面说的", "之前说的"];
+// All 22 Stage-3 self-repair wordlists (`repair.*`) and the Mode-A `budui_eval` linear head
+// live in the unified SHION-U14 Unicode brain (`shion_brain_u14.rs`) via `active_brain()`.
 
 fn is_clause_sep(ch: char) -> bool {
     matches!(ch, '，' | ',' | '。' | '！' | '!' | '？' | '?' | '；' | ';' | '\n')
@@ -306,8 +128,8 @@ fn is_zh_clock_char(ch: char) -> bool {
     )
 }
 
-fn match_prefix<'a>(s: &str, list: &[&'a str]) -> Option<&'a str> {
-    list.iter().copied().find(|item| s.starts_with(item))
+fn match_prefix<'a>(s: &str, list: &'a [String]) -> Option<&'a str> {
+    list.iter().map(String::as_str).find(|item| s.starts_with(item))
 }
 
 fn find_clause_start(s: &str, pos: usize) -> usize {
@@ -325,7 +147,12 @@ fn find_clause_end(s: &str, pos: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-fn find_anchor_for_span(text: &str, span: &Range<usize>, family: &SlotFamily) -> Option<String> {
+fn find_anchor_for_span(
+    text: &str,
+    span: &Range<usize>,
+    family: &SlotFamily,
+    tables: &RepairTables,
+) -> Option<String> {
     let c_start = find_clause_start(text, span.start);
     let c_end = find_clause_end(text, span.end);
     let local_before = &text[c_start..span.start];
@@ -333,8 +160,9 @@ fn find_anchor_for_span(text: &str, span: &Range<usize>, family: &SlotFamily) ->
     let skip_tod = matches!(family, SlotFamily::Time);
 
     let mut best: Option<(usize, &str)> = None;
-    for &anc in ANCHORS {
-        if skip_tod && TIME_OF_DAY_ANCHORS.contains(&anc) {
+    for anc_s in &tables.anchors {
+        let anc = anc_s.as_str();
+        if skip_tod && tables.time_of_day_anchors.iter().any(|t| t == anc) {
             continue;
         }
         if let Some(pos) = local_before.rfind(anc) {
@@ -348,8 +176,9 @@ fn find_anchor_for_span(text: &str, span: &Range<usize>, family: &SlotFamily) ->
     }
 
     // Post-verbal destination anchor (e.g., "上午9点到广州").
-    for &anc in ANCHORS {
-        if TIME_OF_DAY_ANCHORS.contains(&anc) {
+    for anc_s in &tables.anchors {
+        let anc = anc_s.as_str();
+        if tables.time_of_day_anchors.iter().any(|t| t == anc) {
             continue;
         }
         if local_after.contains(anc) {
@@ -359,11 +188,11 @@ fn find_anchor_for_span(text: &str, span: &Range<usize>, family: &SlotFamily) ->
     None
 }
 
-fn try_match_clock_time(text: &str, start: usize) -> Option<SlotToken> {
+fn try_match_clock_time(text: &str, start: usize, tables: &RepairTables) -> Option<SlotToken> {
     let rest = &text[start..];
     let mut cur = start;
     let mut has_meridiem = false;
-    if let Some(m) = match_prefix(rest, MERIDIEMS) {
+    if let Some(m) = match_prefix(rest, &tables.meridiems) {
         has_meridiem = true;
         cur += m.len();
     }
@@ -528,7 +357,7 @@ fn try_match_clock_time(text: &str, start: usize) -> Option<SlotToken> {
     None
 }
 
-fn try_match_quantity(text: &str, start: usize) -> Option<SlotToken> {
+fn try_match_quantity(text: &str, start: usize, tables: &RepairTables) -> Option<SlotToken> {
     let rest = &text[start..];
     // Reject if preceded immediately by ASCII identifier char, decimal dot, %, or minus.
     if let Some(prev) = text[..start].chars().next_back() {
@@ -648,7 +477,7 @@ fn try_match_quantity(text: &str, start: usize) -> Option<SlotToken> {
     if text[unit_start..].starts_with(' ') || text[unit_start..].starts_with('\t') {
         unit_start += 1;
     }
-    let unit = match_prefix(&text[unit_start..], UNITS)?;
+    let unit = match_prefix(&text[unit_start..], &tables.units)?;
     let full_end = unit_start + unit.len();
     // Avoid capturing "一个"/"一样" idiomatic uses? Wait: "3个工位", "2个", "10个人" must work.
     // Reject if "个" is followed immediately by "人" — already matched by longest-first "个人".
@@ -774,11 +603,11 @@ fn try_match_calendar_date(text: &str, start: usize) -> Option<SlotToken> {
     })
 }
 
-fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
+fn try_match_slot_at(text: &str, start: usize, tables: &RepairTables) -> Option<SlotToken> {
     let rest = &text[start..];
 
     // 1. Holidays (before days/words)
-    if let Some(h) = match_prefix(rest, HOLIDAYS) {
+    if let Some(h) = match_prefix(rest, &tables.holidays) {
         let span = start..(start + h.len());
         return Some(SlotToken {
             family: SlotFamily::Holiday,
@@ -799,12 +628,12 @@ fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
     }
 
     // 3. Clock times (check before bare relative day so "明早七点" matches as Time!)
-    if let Some(t) = try_match_clock_time(text, start) {
+    if let Some(t) = try_match_clock_time(text, start, tables) {
         return Some(t);
     }
 
     // 4. Relative days
-    if let Some(d) = match_prefix(rest, DAYS) {
+    if let Some(d) = match_prefix(rest, &tables.days) {
         let span = start..(start + d.len());
         return Some(SlotToken {
             family: SlotFamily::Day,
@@ -820,9 +649,9 @@ fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
     }
 
     // 5. Weekdays with optional prefix (e.g. 下周一, 本周三, 上周五, 周三)
-    if let Some(pfx) = match_prefix(rest, WEEKDAY_PREFIXES) {
+    if let Some(pfx) = match_prefix(rest, &tables.weekday_prefixes) {
         let after_pfx = &rest[pfx.len()..];
-        if let Some(w) = match_prefix(after_pfx, WEEKDAYS) {
+        if let Some(w) = match_prefix(after_pfx, &tables.weekdays) {
             let span = start..(start + pfx.len() + w.len());
             return Some(SlotToken {
                 family: SlotFamily::Weekday,
@@ -837,7 +666,7 @@ fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
             });
         }
     }
-    if let Some(w) = match_prefix(rest, WEEKDAYS) {
+    if let Some(w) = match_prefix(rest, &tables.weekdays) {
         let span = start..(start + w.len());
         return Some(SlotToken {
             family: SlotFamily::Weekday,
@@ -854,12 +683,11 @@ fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
 
     // 6. Relative periods (week / month / year)
     for (family_name, list) in [
-        ("周", WEEK_PERIODS),
-        ("月", MONTH_PERIODS),
-        ("年", YEAR_PERIODS),
+        ("周", &tables.week_periods),
+        ("月", &tables.month_periods),
+        ("年", &tables.year_periods),
     ] {
         if let Some(p) = match_prefix(rest, list) {
-            // Avoid capturing "本周" inside "本周送货75件" when repairing quantities — safe because family is Period("周").
             let span = start..(start + p.len());
             return Some(SlotToken {
                 family: SlotFamily::Period(family_name),
@@ -876,7 +704,7 @@ fn try_match_slot_at(text: &str, start: usize) -> Option<SlotToken> {
     }
 
     // 7. Quantities / measures
-    if let Some(q) = try_match_quantity(text, start) {
+    if let Some(q) = try_match_quantity(text, start, tables) {
         return Some(q);
     }
 
@@ -938,15 +766,17 @@ fn try_match_bare_decimal(text: &str, start: usize) -> Option<SlotToken> {
 }
 
 fn scan_slot_tokens(text: &str, mask: &ProtectionMask) -> Vec<SlotToken> {
+    let brain = active_brain();
+    let tables = &brain.repair;
     let mut tokens = Vec::new();
     let mut i = 0;
     while i < text.len() {
         let Some(ch) = text[i..].chars().next() else {
             break;
         };
-        if let Some(mut tok) = try_match_slot_at(text, i) {
+        if let Some(mut tok) = try_match_slot_at(text, i, tables) {
             if !mask.overlaps(&tok.full_span) {
-                tok.anchor = find_anchor_for_span(text, &tok.full_span, &tok.family);
+                tok.anchor = find_anchor_for_span(text, &tok.full_span, &tok.family, tables);
                 let next_i = tok.full_span.end;
                 tokens.push(tok);
                 i = next_i;
@@ -959,9 +789,12 @@ fn scan_slot_tokens(text: &str, mask: &ProtectionMask) -> Vec<SlotToken> {
 }
 
 fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotToken> {
+    let brain = active_brain();
+    let tables = &brain.repair;
     let mut out: Vec<SlotToken> = Vec::new();
     // Person patterns: 我叫X, 打电话给X, 发消息给X, 联系X, 通知X, 找X
-    for &verb in PERSON_VERBS {
+    for verb_s in &tables.person_verbs {
+        let verb = verb_s.as_str();
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(verb) {
             let v_start = cursor + rel;
@@ -1020,7 +853,8 @@ fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotTo
     }
 
     // Tool patterns: 使用 Python, 用 Rust, etc.
-    for &verb in TOOL_VERBS {
+    for verb_s in &tables.tool_verbs {
+        let verb = verb_s.as_str();
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(verb) {
             let v_start = cursor + rel;
@@ -1028,7 +862,7 @@ fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotTo
             let after = &text[v_end..];
             let ws_len = after.len() - after.trim_start().len();
             let t_start = v_end + ws_len;
-            if let Some(tool) = match_prefix(&text[t_start..], KNOWN_TOOLS) {
+            if let Some(tool) = match_prefix(&text[t_start..], &tables.known_tools) {
                 let t_end = t_start + tool.len();
                 // Make sure next char isn't alphanumeric extending the word
                 let next_ok = text[t_end..]
@@ -1060,7 +894,8 @@ fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotTo
     }
 
     // Location patterns: 从上海出发, 飞往北京, 发往广州, 地点在深圳, 去南京, etc.
-    for &verb in LOCATION_VERBS {
+    for verb_s in &tables.location_verbs {
+        let verb = verb_s.as_str();
         let mut cursor = 0;
         while let Some(rel) = text[cursor..].find(verb) {
             let v_start = cursor + rel;
@@ -1068,7 +903,7 @@ fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotTo
             let after = &text[v_end..];
             let ws_len = after.len() - after.trim_start().len();
             let c_start = v_end + ws_len;
-            if let Some(city) = match_prefix(&text[c_start..], CITIES) {
+            if let Some(city) = match_prefix(&text[c_start..], &tables.cities) {
                 let c_end = c_start + city.len();
                 if !mask.overlaps(&(c_start..c_end))
                     && !out
@@ -1095,6 +930,8 @@ fn scan_anchored_person_or_tool(text: &str, mask: &ProtectionMask) -> Vec<SlotTo
 }
 
 fn scan_repair_cues(raw: &str, mask: &ProtectionMask) -> Vec<CueHit> {
+    let brain = active_brain();
+    let tables = &brain.repair;
     let mut hits: Vec<CueHit> = Vec::new();
     let core_cues: &[(&str, bool)] = &[
         ("说错了", false),
@@ -1230,8 +1067,8 @@ fn scan_repair_cues(raw: &str, mask: &ProtectionMask) -> Vec<CueHit> {
                             .next()
                             .map(|c| c.is_ascii_digit() || is_zh_num_char(c))
                             .unwrap_or(false)
-                            && UNITS.iter().any(|u| gap.ends_with(u));
-                        if ANCHORS.contains(&gap)
+                            && tables.units.iter().any(|u| gap.ends_with(u.as_str()));
+                        if tables.anchors.iter().any(|a| a == gap)
                             || ((1..=4).contains(&gap_chars)
                                 && !gap.chars().any(is_clause_sep)
                                 && !gap_is_num_only
@@ -1271,7 +1108,7 @@ fn scan_repair_cues(raw: &str, mask: &ProtectionMask) -> Vec<CueHit> {
                         }
                     }
                 }
-                if let Some(bv) = match_prefix(&raw[bridge_end..], BRIDGE_VERBS) {
+                if let Some(bv) = match_prefix(&raw[bridge_end..], &tables.bridge_verbs) {
                     // Don't consume "是" if preceded directly by a day? Actually after "口误，是21套",
                     // "应该是小李", "改为" it's safe to consume!
                     let after_bv = &raw[bridge_end + bv.len()..];
@@ -1327,28 +1164,28 @@ fn is_evaluative_budui(left_trimmed: &str, cue: &CueHit) -> bool {
     if cue.core_cue != "不对" {
         return false;
     }
-    if cue.has_leading_filler {
-        return false;
-    }
-    // Check if the clause immediately before "不对" ends with an evaluative noun ("数据不对", "地址不对", "明天开会的时间不对").
+    // Mode-A direct-read linear head `budui_eval` (8 CJK chars = 16 quantized weights).
+    // Strictly inspects only local left clause + `cue.has_leading_filler` so streaming
+    // incomplete-tail deferral is preserved.
+    let brain = active_brain();
     let c_start = find_clause_start(left_trimmed, left_trimmed.len());
     let local = left_trimmed[c_start..].trim();
-    if local.ends_with("的时间")
-        || local.ends_with("的数")
-        || local.ends_with("数") && local.contains("这个")
-    {
-        return true;
-    }
-    for &noun in EVALUATIVE_NOUNS_BEFORE_BUDUI {
-        if local.ends_with(noun) {
-            return true;
-        }
-    }
-    false
+    let feats = extract_budui_features(
+        local,
+        cue.has_leading_filler,
+        &brain.repair.evaluative_nouns_before_budui,
+        &brain.repair.conditional_cues,
+    );
+    brain.weights.score_budui_eval(&feats) > 0.0
 }
 
 fn has_conditional_in_visible(visible: &str) -> bool {
-    CONDITIONAL_CUES.iter().any(|c| visible.contains(c))
+    let brain = active_brain();
+    brain
+        .repair
+        .conditional_cues
+        .iter()
+        .any(|c| visible.contains(c.as_str()))
 }
 
 fn local_clause_has_negation(left: &str, target_start: usize) -> bool {
@@ -1396,14 +1233,15 @@ fn is_incomplete_new_value(phrase: &str) -> bool {
     false
 }
 
-fn strip_optional_anchor_prefix(s: &str) -> (Option<String>, usize) {
+fn strip_optional_anchor_prefix(s: &str, tables: &RepairTables) -> (Option<String>, usize) {
     let trimmed_lead = s.len() - s.trim_start().len();
     let rest = &s[trimmed_lead..];
-    for &anc in ANCHORS {
+    for anc_s in &tables.anchors {
+        let anc = anc_s.as_str();
         if rest.starts_with(anc) {
             let mut off = trimmed_lead + anc.len();
-            for &conn in ANCHOR_CONNECTORS {
-                if s[off..].starts_with(conn) {
+            for conn in &tables.anchor_connectors {
+                if s[off..].starts_with(conn.as_str()) {
                     off += conn.len();
                     break;
                 }
@@ -1427,34 +1265,39 @@ fn is_incomplete_trailing_after_anchor(after_trimmed: &str) -> bool {
     if is_incomplete_new_value(after_trimmed) {
         return true;
     }
-    let (anc, off) = strip_optional_anchor_prefix(after_trimmed);
+    let brain = active_brain();
+    let (anc, off) = strip_optional_anchor_prefix(after_trimmed, &brain.repair);
     if anc.is_some() && is_incomplete_new_value(&after_trimmed[off..]) {
         return true;
     }
     false
 }
 
-fn strip_optional_day_ref(s: &str) -> Option<(&str, usize)> {
-    for &d in DAYS {
-        if s.starts_with(d) {
+fn strip_optional_day_ref<'a>(s: &str, tables: &'a RepairTables) -> Option<(&'a str, usize)> {
+    for d in &tables.days {
+        if s.starts_with(d.as_str()) {
             let after = &s[d.len()..];
             if let Some(conn) = ["就是", "是"].iter().find(|c| after.starts_with(**c)) {
-                return Some((d, d.len() + conn.len()));
+                return Some((d.as_str(), d.len() + conn.len()));
             }
         }
     }
-    for &w in WEEKDAYS {
-        if s.starts_with(w) {
+    for w in &tables.weekdays {
+        if s.starts_with(w.as_str()) {
             let after = &s[w.len()..];
             if let Some(conn) = ["就是", "是"].iter().find(|c| after.starts_with(**c)) {
-                return Some((w, w.len() + conn.len()));
+                return Some((w.as_str(), w.len() + conn.len()));
             }
         }
     }
     None
 }
 
-fn try_extract_dynamic_anchor_slot(phrase: &str, start_off: usize) -> Option<(String, SlotToken, usize)> {
+fn try_extract_dynamic_anchor_slot(
+    phrase: &str,
+    start_off: usize,
+    tables: &RepairTables,
+) -> Option<(String, SlotToken, usize)> {
     let rest = &phrase[start_off..];
     // Scan up to 4 chars ahead for a slot preceded by an unseen anchor noun (e.g. 研发组12人, 饮料40箱, 一号门3人).
     let char_offsets: Vec<usize> = rest.char_indices().map(|(i, _)| i).collect();
@@ -1487,8 +1330,8 @@ fn try_extract_dynamic_anchor_slot(phrase: &str, start_off: usize) -> Option<(St
         let mut val_off = abs;
         let mut anchor_str = prefix;
         let mut stripped_conn = false;
-        for &conn in ANCHOR_CONNECTORS {
-            if let Some(stripped) = prefix.strip_suffix(conn) {
+        for conn in &tables.anchor_connectors {
+            if let Some(stripped) = prefix.strip_suffix(conn.as_str()) {
                 if !stripped.is_empty() {
                     anchor_str = stripped;
                     stripped_conn = true;
@@ -1497,8 +1340,8 @@ fn try_extract_dynamic_anchor_slot(phrase: &str, start_off: usize) -> Option<(St
             }
         }
         if !stripped_conn {
-            for &conn in ANCHOR_CONNECTORS {
-                if phrase[val_off..].starts_with(conn) {
+            for conn in &tables.anchor_connectors {
+                if phrase[val_off..].starts_with(conn.as_str()) {
                     val_off += conn.len();
                     break;
                 }
@@ -1507,7 +1350,7 @@ fn try_extract_dynamic_anchor_slot(phrase: &str, start_off: usize) -> Option<(St
         if anchor_str.chars().count() < 1 || anchor_str.chars().count() > 4 {
             continue;
         }
-        if let Some(tok) = try_match_slot_at(phrase, val_off) {
+        if let Some(tok) = try_match_slot_at(phrase, val_off, tables) {
             let consumed = tok.full_span.end;
             return Some((anchor_str.to_string(), tok, consumed));
         }
@@ -1528,6 +1371,8 @@ fn parse_repair_value(
     allow_person_tool: bool,
     bridge_verb: Option<&str>,
 ) -> Option<(Option<String>, Option<String>, SlotToken, usize, bool)> {
+    let brain = active_brain();
+    let tables = &brain.repair;
     // Returns: (anchor, day_ref, new_token, consumed_bytes_in_raw_after, is_negated_tail)
     let end_punct = raw_after
         .find(|c: char| matches!(c, '，' | ',' | '。' | '！' | '!' | '；' | ';' | '\n'))
@@ -1544,7 +1389,7 @@ fn parse_repair_value(
     let mut off = lead;
 
     // 1. Check holiday day/weekday reference first (e.g., "明天是元旦节").
-    if let Some((dr, dr_len)) = strip_optional_day_ref(&phrase[lead..]) {
+    if let Some((dr, dr_len)) = strip_optional_day_ref(&phrase[lead..], tables) {
         day_ref = Some(dr.to_string());
         off = lead + dr_len;
         while off < phrase.len()
@@ -1559,19 +1404,17 @@ fn parse_repair_value(
     }
 
     // 2. Try direct slot token match (keeps standalone "下月"/"本月"/"上午10点" intact).
-    let mut parsed_tok = try_match_slot_at(phrase, off);
+    let mut parsed_tok = try_match_slot_at(phrase, off, tables);
     let mut consumed_end = parsed_tok
         .as_ref()
         .map(|t| t.full_span.end)
         .unwrap_or(off);
 
     // 3. Otherwise try stripping a static anchor prefix (e.g., "下午改成40箱", "白班180人", "广州是上午10点到").
-    // Commit only when a valid slot actually follows so compound anchors ("冷链区排15人", "华南仓100箱")
-    // and standalone cities ("杭州") can fall through to steps 4 / Location parsing.
     if parsed_tok.is_none() && day_ref.is_none() {
-        let (anc, anc_off) = strip_optional_anchor_prefix(phrase);
+        let (anc, anc_off) = strip_optional_anchor_prefix(phrase, tables);
         if anc.is_some() {
-            if let Some(tok) = try_match_slot_at(phrase, anc_off) {
+            if let Some(tok) = try_match_slot_at(phrase, anc_off, tables) {
                 consumed_end = tok.full_span.end;
                 anchor = anc;
                 off = anc_off;
@@ -1582,7 +1425,7 @@ fn parse_repair_value(
 
     // 4. Dynamic unseen anchor fallback (e.g., "研发组12人", "水果改成40箱", "一车间25台").
     if parsed_tok.is_none() && anchor.is_none() && day_ref.is_none() {
-        if let Some((dyn_anc, tok, end)) = try_extract_dynamic_anchor_slot(phrase, off) {
+        if let Some((dyn_anc, tok, end)) = try_extract_dynamic_anchor_slot(phrase, off, tables) {
             anchor = Some(dyn_anc);
             parsed_tok = Some(tok);
             consumed_end = end;
@@ -1592,7 +1435,7 @@ fn parse_repair_value(
     // Try anchored tool, city/location, or person name if no standard slot matched
     if parsed_tok.is_none() && allow_person_tool {
         let val_slice = &phrase[off..];
-        if let Some(tool) = match_prefix(val_slice, KNOWN_TOOLS) {
+        if let Some(tool) = match_prefix(val_slice, &tables.known_tools) {
             let t_end = off + tool.len();
             let next_ok = phrase[t_end..]
                 .chars()
@@ -1613,12 +1456,15 @@ fn parse_repair_value(
                 });
                 consumed_end = t_end;
             }
-        } else if let Some(city) = match_prefix(val_slice, CITIES) {
+        } else if let Some(city) = match_prefix(val_slice, &tables.cities) {
             let c_end = off + city.len();
             let tail = phrase[c_end..].trim();
             if tail.is_empty()
                 || matches!(tail, "出发" | "开会" | "出差" | "发货" | "发车" | "吧" | "啊")
-                || REPAIR_NEGATION_TAILS.iter().any(|nt| tail.starts_with(nt))
+                || tables
+                    .negation_tails
+                    .iter()
+                    .any(|nt| tail.starts_with(nt.as_str()))
             {
                 parsed_tok = Some(SlotToken {
                     family: SlotFamily::Location,
@@ -1681,9 +1527,10 @@ fn parse_repair_value(
     let tail_trimmed = tail_in_phrase.trim_start();
 
     // Detect semantic negation of the repair itself ("后天也不行", "明天也不对").
-    let is_negated_tail = REPAIR_NEGATION_TAILS
+    let is_negated_tail = tables
+        .negation_tails
         .iter()
-        .any(|nt| tail_trimmed.starts_with(nt));
+        .any(|nt| tail_trimmed.starts_with(nt.as_str()));
 
     // If the repair phrase contains an echoed trailing verb like "广州是上午10点到", consume "到".
     if !is_negated_tail && anchor.is_some() && tail_trimmed == "到" {
@@ -2291,8 +2138,10 @@ fn find_backref_matches(haystack: &str, needle: &str, mask: &ProtectionMask) -> 
 }
 
 fn try_scenario_11_backref(raw: &str, mask: &ProtectionMask) -> Option<SelfRepairOutput> {
+    let brain = active_brain();
     let mut hit_cue: Option<(usize, &str)> = None;
-    for &cue in BACKREF_CUES {
+    for cue_s in &brain.repair.backref_cues {
+        let cue = cue_s.as_str();
         if let Some(pos) = raw.find(cue) {
             if !mask.overlaps(&(pos..pos + cue.len())) {
                 hit_cue = Some((pos, cue));
@@ -2686,12 +2535,14 @@ fn try_unit_elided_anchor_repair(
     mask: &ProtectionMask,
     input: &CorrectionInput<'_>,
 ) -> Option<SelfRepairOutput> {
+    let brain = active_brain();
+    let tables = &brain.repair;
     let end_punct = after
         .find(|c: char| matches!(c, '，' | ',' | '。' | '！' | '!' | '；' | ';' | '\n'))
         .unwrap_or(after.len());
     let phrase = &after[..end_punct];
     let (anc_opt, off) = {
-        let (static_anc, s_off) = strip_optional_anchor_prefix(phrase);
+        let (static_anc, s_off) = strip_optional_anchor_prefix(phrase, tables);
         let static_has_num = static_anc.is_some()
             && phrase[s_off..]
                 .trim_start()
@@ -2719,8 +2570,8 @@ fn try_unit_elided_anchor_repair(
                 let mut clean_anc = pfx;
                 let mut val_off = rel;
                 let mut stripped = false;
-                for &conn in ANCHOR_CONNECTORS {
-                    if let Some(s) = pfx.strip_suffix(conn) {
+                for conn in &tables.anchor_connectors {
+                    if let Some(s) = pfx.strip_suffix(conn.as_str()) {
                         if !s.is_empty() {
                             clean_anc = s;
                             stripped = true;
@@ -2729,8 +2580,8 @@ fn try_unit_elided_anchor_repair(
                     }
                 }
                 if !stripped {
-                    for &conn in ANCHOR_CONNECTORS {
-                        if phrase[val_off..].starts_with(conn) {
+                    for conn in &tables.anchor_connectors {
+                        if phrase[val_off..].starts_with(conn.as_str()) {
                             val_off += conn.len();
                             break;
                         }
@@ -2763,7 +2614,11 @@ fn try_unit_elided_anchor_repair(
         return None;
     }
     let tail_trimmed = val_slice[num_end..].trim_start();
-    if REPAIR_NEGATION_TAILS.iter().any(|nt| tail_trimmed.starts_with(nt)) {
+    if tables
+        .negation_tails
+        .iter()
+        .any(|nt| tail_trimmed.starts_with(nt.as_str()))
+    {
         return None;
     }
     if !tail_trimmed.is_empty() {
@@ -2797,9 +2652,10 @@ fn try_unit_elided_anchor_repair(
     }
 
     let target = matching[0];
-    let unit_suffix = UNITS
+    let unit_suffix = tables
+        .units
         .iter()
-        .copied()
+        .map(String::as_str)
         .find(|u| target.text.ends_with(u))
         .unwrap_or("");
     if unit_suffix.is_empty() {
@@ -2932,7 +2788,11 @@ pub fn apply_self_repairs(raw: &str, input: &CorrectionInput<'_>) -> SelfRepairO
     if cue.core_cue == "不对"
         && !cue.has_preceding_sep
         && !cue.has_leading_filler
-        && !UNITS.iter().any(|u| left.ends_with(u))
+        && !active_brain()
+            .repair
+            .units
+            .iter()
+            .any(|u| left.ends_with(u.as_str()))
     {
         return SelfRepairOutput {
             text: raw.to_string(),
