@@ -8,6 +8,10 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use shion_type_lib::correction::unicode_pack::{
+    decode_pack_u14_verified, encode_pack_u14, encode_pack_u14_signed, inspect_pack_u14,
+    set_eval_pack_override, wrap_u14_lines, HlLexiconPackSpec, SHION_U14_PREFIX,
+};
 use shion_type_lib::correction::{CorrectionEngine, CorrectionInput};
 use shion_type_lib::domain::{
     count_content_units, is_dictation_output_truncated, post_clean_dictation_output,
@@ -17,6 +21,7 @@ use shion_type_lib::fact_guard::extract_protected_facts;
 
 const DEFAULT_REPAIR_LAB_DIR: &str = "benchmarks/repair-lab/ShionType-RepairLab";
 const DEFAULT_AUDIO32_PATH: &str = "benchmarks/hl_suite/shion_bench_32_audio.jsonl";
+const DEFAULT_DEV_SCENARIOS_PATH: &str = "benchmarks/hl_suite/dev_16scenarios.jsonl";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -31,6 +36,10 @@ fn main() {
         "repair-lab" => cmd_repair_lab(rest),
         "scenarios" => cmd_scenarios(rest),
         "audio32" => cmd_audio32(rest),
+        "pack" => cmd_pack(rest),
+        "unpack" => cmd_unpack(rest),
+        "inspect" => cmd_inspect(rest),
+        "verify-pack" => cmd_verify_pack(rest),
         other => Err(format!("Unknown subcommand: {other}")),
     };
 
@@ -46,7 +55,11 @@ fn print_usage() {
         "Usage:
   shion_hl_bench repair-lab [--strict-round1 | --full-16] [--repair-lab-dir <path>] [--detail]
   shion_hl_bench scenarios --data <path> [--detail] [--label <name>] [--no-samples]
-  shion_hl_bench audio32 [--engine <qwen3_17b|qwen3_06b|sensevoice|all>] [--data <path>] [--detail]"
+  shion_hl_bench audio32 [--engine <qwen3_17b|qwen3_06b|sensevoice|all>] [--data <path>] [--detail]
+  shion_hl_bench pack --input <rules.json> [--output <pack.u14>] [--emit-rust <out.rs>] [--hmac-key <secret>] [--verify-roundtrip]
+  shion_hl_bench unpack --input <pack.u14> --output <rules.json> [--hmac-key <secret>]
+  shion_hl_bench inspect --pack <file-or-SHION1-string> [--hmac-key <secret>]
+  shion_hl_bench verify-pack --pack <file-or-SHION1-string> [--mode <overlay|replace>] [--scenarios <jsonl>] [--repair-lab-dir <dir>] [--hmac-key <secret>]"
     );
 }
 
@@ -1948,4 +1961,500 @@ fn detect_repetition_loop(tokens: &[String]) -> bool {
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Subcommands 4-7: SHION-U14 Unicode Rule & Weight Pack Toolchain
+// ---------------------------------------------------------------------------
+
+fn load_pack_text_arg(arg: &str) -> Result<String, String> {
+    let trimmed = arg.trim();
+    if trimmed.starts_with(SHION_U14_PREFIX) {
+        return Ok(trimmed.to_string());
+    }
+    let path = resolve_repo_path(trimmed);
+    fs::read_to_string(&path).map_err(|e| format!("failed to read pack {}: {e}", path.display()))
+}
+
+fn emit_rust_u14_module(
+    out_path: &Path,
+    spec: &HlLexiconPackSpec,
+    wrapped_u14: &str,
+    sha256_hex: &str,
+    u14_chars: usize,
+    raw_bytes: usize,
+    compressed_bytes: usize,
+    unique_strings: usize,
+    scoring_u14: &str,
+) -> Result<(), String> {
+    let mut rust = String::with_capacity(wrapped_u14.len() + 1024);
+    rust.push_str("//! Auto-generated built-in SHION-U14 Unicode lexicon & quantized-weight pack.\n");
+    rust.push_str("//! Source of truth: `src-tauri/assets/hl_lexicon_rules.json`\n");
+    rust.push_str("//! Regenerate with:\n");
+    rust.push_str("//! `cargo run --release --manifest-path src-tauri/Cargo.toml --features hl-bench --bin shion_hl_bench -- pack --input src-tauri/assets/hl_lexicon_rules.json --emit-rust src-tauri/src/correction/builtin_lexicon_u14.rs --verify-roundtrip`\n");
+    rust.push_str("//!\n");
+    rust.push_str(&format!(
+        "//! Pack: `{}` v{} | rules={} homophone + {} translit + {} acronyms + {} verbs\n",
+        spec.pack_id,
+        spec.pack_version,
+        spec.homophone_rules.len(),
+        spec.translit_rules.len(),
+        spec.spaced_acronyms.len(),
+        spec.jinbu_verbs.len(),
+    ));
+    rust.push_str(&format!(
+        "//! Payload: {} unique strings | raw={} B -> deflate={} B -> {} CJK-14bit chars ({} B UTF-8 / {} B UTF-16)\n",
+        unique_strings,
+        raw_bytes,
+        compressed_bytes,
+        u14_chars,
+        SHION_U14_PREFIX.len() + u14_chars * 3,
+        SHION_U14_PREFIX.len() * 2 + u14_chars * 2,
+    ));
+    rust.push_str(&format!(
+        "//! Mode-A ScoringWeights U14: `{}` | SHA-256: `{}`\n\n",
+        scoring_u14, sha256_hex
+    ));
+    rust.push_str("pub const BUILTIN_LEXICON_U14: &str = concat!(\n");
+    for line in wrapped_u14.lines() {
+        rust.push_str("    \"");
+        rust.push_str(line);
+        rust.push_str("\",\n");
+    }
+    rust.push_str(");\n");
+
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    fs::write(out_path, rust.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", out_path.display()))
+}
+
+fn cmd_pack(args: &[String]) -> Result<(), String> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut emit_rust_path: Option<PathBuf> = None;
+    let mut hmac_key: Option<String> = None;
+    let mut verify_roundtrip = false;
+    let mut wrap_width: usize = 80;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                let v = args.get(i).ok_or("--input requires a JSON file path")?;
+                input_path = Some(resolve_repo_path(v));
+            }
+            "--output" => {
+                i += 1;
+                let v = args.get(i).ok_or("--output requires a path")?;
+                output_path = Some(PathBuf::from(v));
+            }
+            "--emit-rust" => {
+                i += 1;
+                let v = args.get(i).ok_or("--emit-rust requires a path")?;
+                emit_rust_path = Some(PathBuf::from(v));
+            }
+            "--hmac-key" => {
+                i += 1;
+                let v = args.get(i).ok_or("--hmac-key requires a secret string")?;
+                hmac_key = Some(v.clone());
+            }
+            "--width" => {
+                i += 1;
+                let v = args.get(i).ok_or("--width requires a number")?;
+                wrap_width = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --width: {v}"))?;
+            }
+            "--verify-roundtrip" => verify_roundtrip = true,
+            other => return Err(format!("unknown flag for pack: {other}")),
+        }
+        i += 1;
+    }
+
+    let input_path = input_path.ok_or("pack requires --input <rules.json>")?;
+    let json_text = fs::read_to_string(&input_path)
+        .map_err(|e| format!("failed to read {}: {e}", input_path.display()))?;
+    let spec: HlLexiconPackSpec = serde_json::from_str(&json_text)
+        .map_err(|e| format!("failed to parse JSON {}: {e}", input_path.display()))?;
+
+    let encoded = match &hmac_key {
+        Some(key) => encode_pack_u14_signed(&spec, key.as_bytes())?,
+        None => encode_pack_u14(&spec)?,
+    };
+    let wrapped = wrap_u14_lines(&encoded, wrap_width);
+    let decoded = decode_pack_u14_verified(&wrapped, hmac_key.as_deref().map(str::as_bytes))?;
+
+    if verify_roundtrip && decoded.spec != spec {
+        return Err("SHION-U14 round-trip verification FAILED: decoded spec differs from input JSON".to_string());
+    }
+
+    if let Some(ref out_p) = output_path {
+        if let Some(parent) = out_p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(out_p, format!("{wrapped}\n").as_bytes())
+            .map_err(|e| format!("failed to write {}: {e}", out_p.display()))?;
+    }
+
+    let sw_u14 = decoded
+        .spec
+        .scoring_weights
+        .unwrap_or_default()
+        .to_unicode_u14();
+
+    if let Some(ref rust_p) = emit_rust_path {
+        emit_rust_u14_module(
+            rust_p,
+            &decoded.spec,
+            &wrapped,
+            &decoded.sha256_hex,
+            decoded.u14_chars,
+            decoded.raw_binary_bytes,
+            decoded.compressed_bytes,
+            decoded.unique_strings,
+            &sw_u14,
+        )?;
+    }
+
+    let report = inspect_pack_u14(&wrapped)?;
+    println!("=== SHION-U14 Pack Compiled Successfully ===");
+    println!(
+        "pack_id={} v{} signed={} sha256={}",
+        report.pack_id, report.pack_version, report.signed, report.sha256_hex
+    );
+    println!(
+        "rules: {} homophone + {} translit + {} acronyms + {} jinbu_verbs (unique_strings={})",
+        report.homophone_rule_count,
+        report.translit_rule_count,
+        report.spaced_acronym_count,
+        report.jinbu_verb_count,
+        report.unique_strings
+    );
+    println!(
+        "size: json={} B -> raw_bin={} B -> deflate={} B -> {} CJK-14bit chars ({} B UTF-8 / {} B UTF-16)",
+        json_text.len(),
+        report.raw_binary_bytes,
+        report.compressed_bytes,
+        report.u14_chars,
+        report.u14_utf8_bytes,
+        report.u14_utf16_bytes
+    );
+    println!(
+        "mode-A weights: global=`{}` | homophone_ribbon={} chars (`{}...`)",
+        report.scoring_weights_u14,
+        report.homophone_weights_ribbon_chars,
+        report.homophone_weights_ribbon_preview
+    );
+    if verify_roundtrip {
+        println!("round-trip check: PASS (100% lossless exact spec match)");
+    }
+    if output_path.is_none() && emit_rust_path.is_none() {
+        println!("\n{wrapped}");
+    }
+    Ok(())
+}
+
+fn cmd_unpack(args: &[String]) -> Result<(), String> {
+    let mut input_arg: Option<String> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut hmac_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--input" => {
+                i += 1;
+                input_arg = Some(args.get(i).ok_or("--input requires a pack path or SHION1 string")?.clone());
+            }
+            "--output" => {
+                i += 1;
+                output_path = Some(PathBuf::from(args.get(i).ok_or("--output requires a JSON path")?));
+            }
+            "--hmac-key" => {
+                i += 1;
+                hmac_key = Some(args.get(i).ok_or("--hmac-key requires a secret")?.clone());
+            }
+            other => return Err(format!("unknown flag for unpack: {other}")),
+        }
+        i += 1;
+    }
+
+    let input_arg = input_arg.ok_or("unpack requires --input <pack.u14>")?;
+    let output_path = output_path.ok_or("unpack requires --output <rules.json>")?;
+    let pack_text = load_pack_text_arg(&input_arg)?;
+    let decoded = decode_pack_u14_verified(&pack_text, hmac_key.as_deref().map(str::as_bytes))?;
+    let json = serde_json::to_string_pretty(&decoded.spec)
+        .map_err(|e| format!("failed to serialize JSON: {e}"))?;
+    fs::write(&output_path, format!("{json}\n").as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", output_path.display()))?;
+    println!(
+        "Unpacked {} v{} (sha256={}) -> {} ({} homophone, {} translit)",
+        decoded.spec.pack_id,
+        decoded.spec.pack_version,
+        decoded.sha256_hex,
+        output_path.display(),
+        decoded.spec.homophone_rules.len(),
+        decoded.spec.translit_rules.len()
+    );
+    Ok(())
+}
+
+fn cmd_inspect(args: &[String]) -> Result<(), String> {
+    let mut pack_arg: Option<String> = None;
+    let mut hmac_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pack" => {
+                i += 1;
+                pack_arg = Some(args.get(i).ok_or("--pack requires a path or SHION1 string")?.clone());
+            }
+            "--hmac-key" => {
+                i += 1;
+                hmac_key = Some(args.get(i).ok_or("--hmac-key requires a secret")?.clone());
+            }
+            other if pack_arg.is_none() && !other.starts_with("--") => {
+                pack_arg = Some(other.to_string());
+            }
+            other => return Err(format!("unknown flag for inspect: {other}")),
+        }
+        i += 1;
+    }
+
+    let pack_arg = pack_arg.ok_or("inspect requires --pack <file-or-SHION1-string>")?;
+    let pack_text = load_pack_text_arg(&pack_arg)?;
+    let _verified = decode_pack_u14_verified(&pack_text, hmac_key.as_deref().map(str::as_bytes))?;
+    let report = inspect_pack_u14(&pack_text)?;
+    let pretty = serde_json::to_string_pretty(&report)
+        .map_err(|e| format!("failed to format report: {e}"))?;
+    println!("{pretty}");
+    Ok(())
+}
+
+fn eval_scenarios_totals(data_path: &Path) -> Result<(ScenarioBucket, Vec<u64>), String> {
+    let cases: Vec<ScenarioCase> = read_jsonl(data_path)?;
+    let mut total = ScenarioBucket::default();
+    let mut lat_us = Vec::new();
+    for c in &cases {
+        if c.frames.is_empty() {
+            return Err(format!("case {} has no frames", c.id));
+        }
+        total.cases += 1;
+        let style = parse_punct_style(&c.punctuation_style);
+        let mut frame_outputs = Vec::with_capacity(c.frames.len());
+        let mut all_ok = true;
+        let mut last_escalated = false;
+
+        for (j, fr) in c.frames.iter().enumerate() {
+            let is_final = j + 1 == c.frames.len();
+            let input = CorrectionInput {
+                raw: &fr.raw,
+                is_final,
+                app_context: c.app_context.as_deref(),
+                user_hotwords: &c.hotwords,
+                memory: None,
+                enable_itn: c.enable_itn,
+                enable_thousands_sep: c.enable_thousands_sep,
+                enable_24h_time: c.enable_24h_time,
+                enable_spoken_punct: c.enable_spoken_punct,
+                enable_structured_list: c.enable_structured_list,
+                punctuation_style: style,
+                allow_chained_repairs: c.allow_chained_repairs,
+                allow_decimal_repairs: c.allow_decimal_repairs,
+            };
+            let t0 = Instant::now();
+            let outcome = CorrectionEngine::run(&input);
+            lat_us.push(t0.elapsed().as_micros() as u64);
+            total.total_frames += 1;
+            if outcome.fact_guard_revoked {
+                total.revoked_frames += 1;
+            }
+            if is_final {
+                last_escalated = outcome.needs_llm_escalation;
+            }
+            let alts = if is_final { &c.accept_alts[..] } else { &[] };
+            if matches_want(&outcome.text, &fr.want, alts) {
+                total.correct_frames += 1;
+            } else {
+                all_ok = false;
+            }
+            let expect_def = fr.expect_defer.unwrap_or(c.expect_defer);
+            if expect_def {
+                total.defer_total += 1;
+                if outcome.deferred && outcome.text == fr.raw {
+                    total.defer_pass += 1;
+                }
+            }
+            frame_outputs.push(outcome.text);
+        }
+
+        let last_fr = c.frames.last().unwrap();
+        let last_pred = frame_outputs.last().unwrap();
+        let final_ok = matches_want(last_pred, &last_fr.want, &c.accept_alts);
+        if final_ok {
+            total.final_exact += 1;
+        }
+        if all_ok {
+            total.all_frames += 1;
+        }
+        if !c.is_negative_keep && !c.expect_defer && last_fr.raw != last_fr.want {
+            total.pos_total += 1;
+            if final_ok {
+                total.pos_exact += 1;
+            }
+            if final_ok || last_escalated {
+                total.pos_or_esc += 1;
+            }
+        }
+        if c.is_negative_keep {
+            total.neg_total += 1;
+            if *last_pred != last_fr.raw {
+                total.neg_harmed += 1;
+            }
+        }
+        if !c.keep.is_empty() {
+            total.keep_total += 1;
+            if c.keep.iter().any(|k| !last_pred.contains(k.as_str())) {
+                total.keep_lost += 1;
+            }
+        }
+    }
+    Ok((total, lat_us))
+}
+
+fn cmd_verify_pack(args: &[String]) -> Result<(), String> {
+    let mut pack_arg: Option<String> = None;
+    let mut replace_mode = false;
+    let mut scenarios_path = resolve_repo_path(DEFAULT_DEV_SCENARIOS_PATH);
+    let mut repair_lab_dir: Option<PathBuf> = None;
+    let mut hmac_key: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--pack" => {
+                i += 1;
+                pack_arg = Some(args.get(i).ok_or("--pack requires a path or SHION1 string")?.clone());
+            }
+            "--mode" => {
+                i += 1;
+                let mode = args.get(i).ok_or("--mode requires overlay or replace")?;
+                replace_mode = match mode.as_str() {
+                    "overlay" => false,
+                    "replace" => true,
+                    other => return Err(format!("invalid --mode '{other}' (expected overlay or replace)")),
+                };
+            }
+            "--scenarios" => {
+                i += 1;
+                scenarios_path = resolve_repo_path(args.get(i).ok_or("--scenarios requires a path")?);
+            }
+            "--repair-lab-dir" => {
+                i += 1;
+                repair_lab_dir = Some(resolve_repo_path(args.get(i).ok_or("--repair-lab-dir requires a path")?));
+            }
+            "--hmac-key" => {
+                i += 1;
+                hmac_key = Some(args.get(i).ok_or("--hmac-key requires a secret")?.clone());
+            }
+            other => return Err(format!("unknown flag for verify-pack: {other}")),
+        }
+        i += 1;
+    }
+
+    let pack_arg = pack_arg.ok_or("verify-pack requires --pack <file-or-SHION1-string>")?;
+    let pack_text = load_pack_text_arg(&pack_arg)?;
+    let decoded = decode_pack_u14_verified(&pack_text, hmac_key.as_deref().map(str::as_bytes))?;
+
+    println!(
+        "=== SHION-U14 Zero-Regression Gate: {} v{} (mode={}, sha256={}) ===",
+        decoded.spec.pack_id,
+        decoded.spec.pack_version,
+        if replace_mode { "replace" } else { "overlay" },
+        &decoded.sha256_hex[..16]
+    );
+
+    if !scenarios_path.exists() {
+        return Err(format!("scenarios dataset not found: {}", scenarios_path.display()));
+    }
+
+    // 1. Baseline built-in evaluation
+    set_eval_pack_override(None);
+    let (base, mut base_lat) = eval_scenarios_totals(&scenarios_path)?;
+    let base_p50 = percentile_u64(&mut base_lat, 0.50);
+
+    // 2. Candidate pack hot-loaded evaluation
+    let st = set_eval_pack_override(Some((decoded.spec.clone(), replace_mode)));
+    let (cand, mut cand_lat) = eval_scenarios_totals(&scenarios_path)?;
+    let cand_p50 = percentile_u64(&mut cand_lat, 0.50);
+
+    println!(
+        "Loaded runtime pack: {} homophone + {} translit + {} acronyms | Mode-A weights=`{}`",
+        st.homophone_rule_count,
+        st.translit_rule_count,
+        st.spaced_acronym_count,
+        st.scoring_weights_u14
+    );
+    println!(
+        "Baseline : exact={}/{} | negHarm={}/{} | keepLost={}/{} | revoked={} | P50={}us",
+        base.final_exact, base.cases, base.neg_harmed, base.neg_total, base.keep_lost, base.keep_total, base.revoked_frames, base_p50
+    );
+    println!(
+        "Candidate: exact={}/{} | negHarm={}/{} | keepLost={}/{} | revoked={} | P50={}us",
+        cand.final_exact, cand.cases, cand.neg_harmed, cand.neg_total, cand.keep_lost, cand.keep_total, cand.revoked_frames, cand_p50
+    );
+
+    let mut gate_errors: Vec<String> = Vec::new();
+    if cand.neg_harmed > base.neg_harmed {
+        gate_errors.push(format!(
+            "neg_keep_harm regressed: {} -> {}",
+            base.neg_harmed, cand.neg_harmed
+        ));
+    }
+    if cand.keep_lost > base.keep_lost {
+        gate_errors.push(format!(
+            "keep_lost regressed: {} -> {}",
+            base.keep_lost, cand.keep_lost
+        ));
+    }
+    if cand.revoked_frames > 0 {
+        gate_errors.push(format!("fact_guard_revoked non-zero: {}", cand.revoked_frames));
+    }
+    if cand.final_exact < base.final_exact {
+        gate_errors.push(format!(
+            "final_exact regressed: {}/{} -> {}/{}",
+            base.final_exact, base.cases, cand.final_exact, cand.cases
+        ));
+    }
+
+    if let Some(rl_dir) = repair_lab_dir {
+        if rl_dir.exists() {
+            println!("Running RepairLab strict-round1 with candidate pack hot-loaded...");
+            cmd_repair_lab(&[
+                "--strict-round1".to_string(),
+                "--repair-lab-dir".to_string(),
+                rl_dir.to_string_lossy().to_string(),
+            ])?;
+        }
+    }
+
+    // Restore built-in state.
+    set_eval_pack_override(None);
+
+    if !gate_errors.is_empty() {
+        return Err(format!(
+            "VERIFY-PACK GATE FAILED:\n  - {}",
+            gate_errors.join("\n  - ")
+        ));
+    }
+    println!("VERIFY-PACK GATE: PASS (zero regression, safe for deployment)");
+    Ok(())
 }

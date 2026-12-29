@@ -125,6 +125,11 @@ pub fn run() {
             commands::memory::set_active_focus_project,
             commands::memory::update_personal_style_profile,
             commands::memory::clear_personal_memory,
+            commands::system::get_hl_pack_status,
+            commands::system::inspect_hl_pack_u14,
+            commands::system::apply_personal_hl_pack,
+            commands::system::clear_personal_hl_pack,
+            commands::system::export_active_hl_pack_u14,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ShionType");

@@ -3861,6 +3861,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "cpal",
+ "flate2",
  "hmac 0.12.1",
  "pbkdf2 0.12.2",
  "pinyin",

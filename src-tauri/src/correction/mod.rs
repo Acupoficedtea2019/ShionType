@@ -1,9 +1,11 @@
+mod builtin_lexicon_u14;
 pub mod disfluency;
 pub mod normalize_format;
 pub mod phonetic_lexicon;
 pub mod protection;
 pub mod self_repair;
 pub mod types;
+pub mod unicode_pack;
 
 use std::time::Instant;
 
